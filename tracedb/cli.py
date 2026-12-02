@@ -18,6 +18,17 @@ def sniff(full: str, meta: dict) -> dict:
     return meta
 
 
+def _ask_remote(host: str, a) -> int:
+    """Run `ask` on TRACEDB_ASK_HOST, a box next to the store with the index prefetched. A machine on a slow link
+    (a laptop: ~1 MB/s to S3) cannot keep 0.2-1 GB index generations current; there one ask took minutes."""
+    import shlex, subprocess
+    args = ["ask", *a.text, "--limit", str(a.limit)] + (["--no-page"] if a.no_page else []) + \
+        (["--json"] if getattr(a, "json", False) else [])
+    cmd = ("set -a; [ -f ~/.config/tracedb/env ] && . ~/.config/tracedb/env; set +a; "
+           "T=$(command -v tracedb || echo ~/.local/bin/tracedb); exec \"$T\" " + shlex.join(args))
+    return subprocess.call(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tracedb")
     ap.add_argument("--store", default=os.environ.get("TRACEDB_STORE"))
@@ -120,6 +131,11 @@ def main(argv=None):
                 d = get_blob(st, a.path, a.start, a.end, a.max_bytes)
                 (open(a.out, "wb") if a.out else sys.stdout.buffer).write(d)
         elif a.cmd == "ask":
+            host = os.environ.get("TRACEDB_ASK_HOST")
+            if host and not a.index_store:
+                rc = _ask_remote(host, a)
+                if rc != 255:  # 255 = ssh itself failed: answer locally instead
+                    return rc
             from .ask import ask, render
             r = ask(st, " ".join(a.text), a.limit, not a.no_page, open_store(a.index_store) if a.index_store else None)
             try:

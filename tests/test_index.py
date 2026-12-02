@@ -175,3 +175,32 @@ def test_prefetch_downloads_current_and_prunes_stale(tmp_path):
     r = prefetch(st)
     assert r["downloaded"] == r["gens"] >= 1 and not os.path.exists(stale)
     assert prefetch(st)["downloaded"] == 0                      # idempotent
+
+
+def test_query_skips_big_uncached_generation_then_prefetch_fills_it(tmp_path, monkeypatch):
+    st, work = mk(tmp_path)
+    build_index(st, st, jobs=1, work=work); st.sync()
+    monkeypatch.setenv("TRACEDB_INDEX_LAZY", "0")
+    monkeypatch.setenv("TRACEDB_INDEX_INLINE_MAX", "1")         # every generation counts as too big to fetch inline
+    ix = IndexSet.open(st)
+    assert ix.search("vllm oom") == [] and ix.skipped              # the query returns at once instead of downloading
+    prefetch(st)
+    assert not [f for f in os.listdir(st.dir) if f.endswith(".tmp")]
+    h = IndexSet.open(st).search("vllm oom")
+    assert h[0]["path"] == "traces/codex/a.jsonl"
+
+
+def test_ask_runs_on_ask_host(tmp_path, monkeypatch):
+    import subprocess
+    from tracedb import cli
+    seen = {}
+
+    def call(argv):
+        seen["argv"] = argv
+        return 0
+    monkeypatch.setenv("TRACEDB_ASK_HOST", "lane-host")
+    monkeypatch.setattr(subprocess, "call", call)
+    assert cli.main(["--store", str(tmp_path / "s"), "ask", "where is", "x's page", "--limit", "3"]) == 0
+    argv = seen["argv"]
+    assert argv[:2] == ["ssh", "-o"] and "lane-host" in argv
+    assert "ask 'where is' 'x'\"'\"'s page' --limit 3" in argv[-1]

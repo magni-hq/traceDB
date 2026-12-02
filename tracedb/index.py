@@ -523,16 +523,33 @@ def _have_apsw() -> bool:
         return False
 
 
+class NotCached(Exception):
+    """A generation too big to download inside a query and not prefetched yet: the query skips it."""
+
+
 def _open_gen(st: Store, key: str):
-    """-> (connection, lazy-or-None). Lazy via apsw if available, else bounded-memory download cached by content hash."""
+    """-> (connection, lazy-or-None). Lazy via apsw if available, else the prefetched copy cached by content hash.
+    A query downloads a missing generation itself only up to TRACEDB_INDEX_INLINE_MAX bytes (default 64 MB): after a
+    merge, 0.2-1 GB generations over a slow link stalled every query for minutes (2026-12-02); prefetch owns those."""
     if _have_apsw():
         return _open_lazy_conn(st, key)
     e = st.locate(key)
     local = os.path.join(st.dir, "idx-" + e["sha"][:16] + ".sqlite")
     if not os.path.exists(local):
-        st.read_to_file(key, local + ".tmp")
-        os.replace(local + ".tmp", local)
+        if e["size"] > int(os.environ.get("TRACEDB_INDEX_INLINE_MAX", 64 << 20)):
+            raise NotCached(key)
+        _download(st, key, local)
     return sqlite3.connect(f"file:{local}?mode=ro", uri=True), None
+
+
+def _download(st: Store, key: str, local: str) -> None:
+    tmp = f"{local}.{os.getpid()}.tmp"  # per process: a query and the prefetch timer never truncate each other's file
+    try:
+        st.read_to_file(key, tmp)
+        os.replace(tmp, local)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def prefetch(st: Store, index_store: Store | None = None) -> dict:
@@ -552,8 +569,7 @@ def prefetch(st: Store, index_store: Store | None = None) -> dict:
         local = os.path.join(ist.dir, "idx-" + e["sha"][:16] + ".sqlite")
         keep.add(os.path.basename(local))
         if not os.path.exists(local):
-            ist.read_to_file(g["key"], local + ".tmp")
-            os.replace(local + ".tmp", local)
+            _download(ist, g["key"], local)
             got += 1
     freed = 0
     for f in os.listdir(ist.dir):
@@ -604,6 +620,7 @@ class IndexSet:
     def __init__(self, manifest: dict, index_store: Store, data_store: Store):
         self.man, self.ist, self.dst = manifest, index_store, data_store
         self._conns: dict = {}
+        self.skipped: set = set()  # generations this query left out: not prefetched and too big to fetch inline
 
     @classmethod
     def open(cls, index_store: Store, data_store: Store | None = None) -> "IndexSet | None":
@@ -635,7 +652,11 @@ class IndexSet:
         return s
 
     def _gen_hits(self, g, q, prefix, n):
-        c = self._conn(g)
+        try:
+            c = self._conn(g)
+        except NotCached:
+            self.skipped.add(g["key"])
+            return []
         lo, hi, flo, fhi = 1, 1 << 62, 0, 1 << 62
         if prefix:
             r = c.execute("SELECT min(first), max(last), min(id), max(id) FROM files WHERE path>=? AND path<?",

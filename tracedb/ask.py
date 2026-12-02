@@ -308,6 +308,8 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
     q = " | ".join(queries)
 
     out = {"question": question, "query": q, "hits": ranked, "timing": timing}
+    if ix is not None and ix.skipped:
+        timing["index_skipped_gens"] = len(ix.skipped)
     if {w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS:
         t = time.time()
         out["live"] = live_summary(store)
@@ -327,6 +329,8 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
 
 def render(r: dict) -> str:
     L = [f"# ask: {r['question']}   (query: {r['query']}; {r['timing'].get('total')} s)"]
+    if r["timing"].get("index_skipped_gens"):
+        L.append(f"(full text partial: {r['timing']['index_skipped_gens']} index generations not prefetched here yet)")
     lv = r.get("live")
     if lv:
         L += ["", "## live state (read from pb-orch now when reachable, else its published snapshots; see ops/stallwatch)"]
