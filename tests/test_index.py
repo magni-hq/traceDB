@@ -200,6 +200,7 @@ def test_ask_runs_on_ask_host(tmp_path, monkeypatch):
         return 0
     monkeypatch.setenv("TRACEDB_ASK_HOST", "lane-host")
     monkeypatch.setattr(subprocess, "call", call)
+    monkeypatch.setattr(cli, "open_store", lambda *a, **k: pytest.fail("a remote ask must not open the local store"))
     assert cli.main(["--store", str(tmp_path / "s"), "ask", "where is", "x's page", "--limit", "3"]) == 0
     argv = seen["argv"]
     assert argv[:2] == ["ssh", "-o"] and "lane-host" in argv
