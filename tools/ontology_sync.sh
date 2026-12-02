@@ -4,7 +4,7 @@
 #   1. pull the published ontology into $ONTOLOGY_DIR (what `ontolagni find` and `tracedb ask` read)
 #   2. tracedb index prefetch: download new search-index generations, delete ones the manifest dropped
 set -euo pipefail
-[ -f ~/.config/tracedb/env ] && { set -a; . ~/.config/tracedb/env; set +a; }
+[ -f ~/.config/tracedb/env ] && { set -a; . ~/.config/tracedb/env; [ -f ~/.config/tracedb/env.local ] && . ~/.config/tracedb/env.local; set +a; }
 O=${ONTOLOGY_DIR:-$HOME/ontology}; mkdir -p "$O"
 CANON=${ONTOLOGY_DESTS:-${TRACEDB_STORE%/*}/ontology/}; CANON=${CANON%% *}
 AWS=$(command -v aws || echo "$HOME/.local/bin/aws")
