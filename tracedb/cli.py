@@ -93,17 +93,26 @@ def main(argv=None):
         if a.cmd == "sync":
             out(st.sync())
         elif a.cmd == "put":
-            st.sync()
-            root = os.path.abspath(a.root)
-            meta = json.loads(a.meta)
-            def gen():
-                if os.path.isfile(root):
-                    yield (a.prefix + os.path.basename(root), root, sniff(root, meta)); return
-                for dp, _, fs in os.walk(root):
-                    for f in fs:
-                        full = os.path.join(dp, f)
-                        yield (a.prefix + os.path.relpath(full, root), full, sniff(full, meta))
-            t = time.time(); r = st.put(gen()); r["secs"] = round(time.time() - t, 2); out(r)
+            from . import ingest_lock as IL
+            try:
+                lk = IL.acquire()          # TRACEDB_INGEST_LOCK (unset: no lock); skipped when an ancestor holds it
+            except IL.LockTimeout as e:
+                out({"error": "ingest lock timeout", "detail": str(e), "rc": IL.RC_LOCK_TIMEOUT}); return IL.RC_LOCK_TIMEOUT
+            try:
+                st.sync()
+                root = os.path.abspath(a.root)
+                meta = json.loads(a.meta)
+                def gen():
+                    if os.path.isfile(root):
+                        yield (a.prefix + os.path.basename(root), root, sniff(root, meta)); return
+                    for dp, _, fs in os.walk(root):
+                        for f in fs:
+                            full = os.path.join(dp, f)
+                            yield (a.prefix + os.path.relpath(full, root), full, sniff(full, meta))
+                t = time.time(); r = st.put(gen()); r["secs"] = round(time.time() - t, 2); out(r)
+            finally:
+                if lk is not None:
+                    os.close(lk)
         elif a.cmd == "locate":
             st.sync_if_stale(); out(st.locate(a.path) or {"error": "not found"})
         elif a.cmd == "ls":
