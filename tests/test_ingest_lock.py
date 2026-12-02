@@ -123,6 +123,20 @@ class IngestLock(unittest.TestCase):
             os.kill(keeper, 9)
             os.waitpid(keeper, 0)
 
+    def test_9_an_ancestor_flock_on_another_file_is_not_the_ingest_lock(self):
+        # this test process (an ancestor of the put) holds a flock on a DIFFERENT file and an open, UNLOCKED fd on the
+        # ingest file, while a non-ancestor holds the ingest lock: put must wait (the device + inode match is what counts)
+        other = os.open(str(self.d / "other.lock"), os.O_RDWR | os.O_CREAT)
+        fcntl.flock(other, fcntl.LOCK_EX)
+        self.holder(30)
+        plain = os.open(self.lock, os.O_RDWR)
+        try:
+            r, dt = self.put({"TRACEDB_INGEST_LOCK": self.lock, "TRACEDB_INGEST_LOCK_WAIT": "1"})
+            self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        finally:
+            os.close(plain)
+            os.close(other)
+
     def test_8_no_machine_path_in_the_module(self):  # this repository holds no machine path
         src = (ROOT / "tracedb" / "ingest_lock.py").read_text()
         self.assertIsNone(re.search(r"[\"'](?:/home/|/Users/|/root/|~/)", src))     # no absolute / home path literal
