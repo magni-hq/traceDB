@@ -1,0 +1,132 @@
+"""tracedb put takes the ingest lock itself (TRACEDB_INGEST_LOCK); re-entrant for an ANCESTOR holder; a timeout -> rc 75.
+Real processes and real flock(2) on a temp lock file; a local directory store, so no network."""
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PUT = [sys.executable, "-c", "import sys; from tracedb.cli import main; sys.exit(main(sys.argv[1:]))"]
+HOLD_PY = ("import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX); "
+           "print('held', flush=True); time.sleep(float(sys.argv[2]))")
+
+
+class IngestLock(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="tdb-lock."))
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.lock = str(self.d / "ingest.lock")
+        (self.d / "src").mkdir()
+        (self.d / "src" / "a.txt").write_text("x\n")
+        self.env = {**os.environ, "PYTHONPATH": str(ROOT), "TRACEDB_STORE": str(self.d / "store")}
+        self.env.pop("TRACEDB_INGEST_LOCK", None)
+        self.kids = []
+        self.addCleanup(self._reap)
+
+    def _reap(self):
+        for p in self.kids:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+    def holder(self, seconds):
+        p = subprocess.Popen([sys.executable, "-c", HOLD_PY, self.lock, str(seconds)], stdout=subprocess.PIPE, text=True)
+        self.kids.append(p)
+        self.assertEqual(p.stdout.readline().strip(), "held")
+        return p
+
+    def put(self, env_extra=None, argv_prefix=(), timeout=60):
+        env = {**self.env, **(env_extra or {})}
+        t0 = time.monotonic()
+        r = subprocess.run([*argv_prefix, *PUT, "put", str(self.d / "src"), "--prefix", "t/"], env=env, capture_output=True,
+                           text=True, timeout=timeout)
+        return r, time.monotonic() - t0
+
+    def test_1_unset_means_no_lock(self):
+        self.holder(30)
+        r, dt = self.put()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["added"], 1)
+        self.assertLess(dt, 15)
+
+    def test_1b_unset_takes_no_lock_at_all(self):                 # no default path anywhere: acquire() is a no-op
+        code = ("import os, sys, json; sys.path.insert(0, sys.argv[1]); os.environ.pop('TRACEDB_INGEST_LOCK', None); "
+                "from tracedb import ingest_lock as IL; print(json.dumps(IL.acquire()))")
+        home = self.d / "home"; home.mkdir()
+        r = subprocess.run([sys.executable, "-c", code, str(ROOT)], env={**self.env, "HOME": str(home)}, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(r.stdout.strip(), "null", r.stderr)
+        self.assertEqual(list(home.rglob("*")), [])                # nothing created under HOME either
+
+    def test_2_two_concurrent_holders_serialize(self):
+        code = ("import os, sys, time, json; sys.path.insert(0, sys.argv[2]); from tracedb import ingest_lock as IL; "
+                "fd = IL.acquire(sys.argv[1], 30); t0 = time.time(); time.sleep(1.0); t1 = time.time(); os.close(fd); "
+                "print(json.dumps([t0, t1]))")
+        ps = [subprocess.Popen([sys.executable, "-c", code, self.lock, str(ROOT)], stdout=subprocess.PIPE, text=True)
+              for _ in range(2)]
+        self.kids += ps
+        iv = sorted(json.loads(p.communicate(timeout=60)[0]) for p in ps)
+        self.assertGreaterEqual(iv[1][0], iv[0][1] - 0.01, iv)    # the second starts after the first released
+
+    def test_3_the_literal_wrapper_form_does_not_wait(self):  # flock -w 900 L timeout 1800 tracedb put
+        r, dt = self.put({"TRACEDB_INGEST_LOCK": self.lock, "TRACEDB_INGEST_LOCK_WAIT": "5"},
+                         argv_prefix=("flock", "-w", "900", self.lock, "timeout", "1800"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertLess(dt, 5)
+
+    def test_4_a_non_ancestor_holder_makes_put_wait(self):
+        self.holder(2.5)
+        r, dt = self.put({"TRACEDB_INGEST_LOCK": self.lock, "TRACEDB_INGEST_LOCK_WAIT": "30"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertGreaterEqual(dt, 2.0)
+
+    def test_5_a_timeout_is_the_named_rc(self):
+        self.holder(30)
+        r, dt = self.put({"TRACEDB_INGEST_LOCK": self.lock, "TRACEDB_INGEST_LOCK_WAIT": "1"})
+        self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["error"], "ingest lock timeout")
+
+    def test_6_a_locker_that_exited_is_no_ancestor(self):  # the PID in /proc/locks is gone
+        code = ("import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX); "
+                "pid = os.fork()\nif pid == 0:\n    os.setsid(); n = os.open(os.devnull, os.O_RDWR); os.dup2(n, 1); os.dup2(n, 2); "
+                "time.sleep(30); os._exit(0)\nprint(pid, flush=True)")
+        p = subprocess.run([sys.executable, "-c", code, self.lock], capture_output=True, text=True, timeout=10)
+        keeper = int(p.stdout.strip())                             # the locker exited; its child keeps the fd (and the lock)
+        try:
+            r, dt = self.put({"TRACEDB_INGEST_LOCK": self.lock, "TRACEDB_INGEST_LOCK_WAIT": "1"})
+            self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        finally:
+            os.kill(keeper, 9)
+
+    def test_7_an_ancestor_listed_as_holder_but_without_the_fd_is_not_trusted(self):   # the 'reused PID' case
+        # this test process locks, hands the fd to a forked keeper, closes its own: /proc/locks still names THIS pid (an
+        # ancestor of the put) as the holder, but it holds no fd on the file -> put must wait, not skip
+        fd = os.open(self.lock, os.O_RDWR | os.O_CREAT)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        keeper = os.fork()
+        if keeper == 0:
+            os.setsid()
+            time.sleep(30)
+            os._exit(0)
+        os.close(fd)
+        try:
+            r, dt = self.put({"TRACEDB_INGEST_LOCK": self.lock, "TRACEDB_INGEST_LOCK_WAIT": "1"})
+            self.assertEqual(r.returncode, 75, r.stdout + r.stderr)
+        finally:
+            os.kill(keeper, 9)
+            os.waitpid(keeper, 0)
+
+    def test_8_no_machine_path_in_the_module(self):  # this repository holds no machine path
+        src = (ROOT / "tracedb" / "ingest_lock.py").read_text()
+        self.assertIsNone(re.search(r"[\"'](?:/home/|/Users/|/root/|~/)", src))     # no absolute / home path literal
+
+
+if __name__ == "__main__":
+    unittest.main()
