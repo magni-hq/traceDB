@@ -76,6 +76,11 @@ def main(argv=None):
     p.add_argument("--jobs", type=int, default=4); p.add_argument("--work")
     p.add_argument("--min-deltas", type=int, default=2, help="merge: do nothing below this many delta generations")
     a = ap.parse_args(argv)
+    if a.cmd == "ask" and os.environ.get("TRACEDB_ASK_HOST") and not a.index_store:
+        # before open_store: the local catalog's write lock (held while a slow-link sync runs) must not delay a remote ask
+        rc = _ask_remote(os.environ["TRACEDB_ASK_HOST"], a)
+        if rc != 255:  # 255 = ssh itself failed: answer locally instead
+            return rc
     if not a.store:
         print("set --store or TRACEDB_STORE", file=sys.stderr); return 1
     if a.cmd == "health":
@@ -131,11 +136,6 @@ def main(argv=None):
                 d = get_blob(st, a.path, a.start, a.end, a.max_bytes)
                 (open(a.out, "wb") if a.out else sys.stdout.buffer).write(d)
         elif a.cmd == "ask":
-            host = os.environ.get("TRACEDB_ASK_HOST")
-            if host and not a.index_store:
-                rc = _ask_remote(host, a)
-                if rc != 255:  # 255 = ssh itself failed: answer locally instead
-                    return rc
             from .ask import ask, render
             r = ask(st, " ".join(a.text), a.limit, not a.no_page, open_store(a.index_store) if a.index_store else None)
             try:
