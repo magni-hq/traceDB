@@ -10,4 +10,5 @@ CANON=${ONTOLOGY_DESTS:-${TRACEDB_STORE%/*}/ontology/}; CANON=${CANON%% *}
 AWS=$(command -v aws || echo "$HOME/.local/bin/aws")
 "$AWS" s3 sync "$CANON" "$O/" --only-show-errors --exclude 'catalog.jsonl.gz'
 TDB=$(command -v tracedb || echo "$HOME/tracedb-work/venv/bin/tracedb")
-nice "$TDB" index prefetch
+# A machine whose asks run on TRACEDB_ASK_HOST does not keep its own index copy (a slow link never catches up).
+[ -n "${TRACEDB_ASK_HOST:-}" ] || nice "$TDB" index prefetch
