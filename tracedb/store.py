@@ -171,7 +171,11 @@ class Store:
 
         Several processes share the catalog. Segments are downloaded and verified before the write lock is taken, and
         what is missing is decided again under the lock, so a process that waited for another's sync (or its full
-        rebuild after a compaction) applies only what is still missing, usually nothing."""
+        rebuild after a compaction) applies only what is still missing, usually nothing.
+
+        HEAD is read again under the lock and the plan is made from that list. A list read before the lock can be
+        older than what another process already applied to the shared catalog; applying it took the "compaction
+        replaced segments" path and turned rows back to older versions (the 2026-12-04 lost-put bug)."""
         self._last_sync = time.time()
         with self._lock:
             ids = self._segment_ids()
@@ -182,6 +186,7 @@ class Store:
             blobs = self._fetch_segments(plan[1])
             self.db.begin_write()
             try:
+                ids = self._segment_ids()  # fresh under the lock: never plan from a list older than the catalog
                 rebuild, new = self._missing(ids) or (False, [])
                 known = None
                 if rebuild:
@@ -347,16 +352,22 @@ class Store:
 
     def compact(self, retries: int = 20) -> dict:
         """Merge all segments into one. Old segments stay (orphans) until GC; HEAD flip is atomic.
-        The CAS uses the etag seen at the sync that built the snapshot, so a segment committed meanwhile
-        makes the CAS fail and we re-merge, instead of silently dropping that segment."""
+
+        The merged segment is built from the segments listed in the HEAD whose etag the CAS uses (applied in HEAD
+        order, the last row per path wins), never from the local catalog: the catalog is shared by every process on
+        the machine and is only a cache, so a row another process turned back there must not reach HEAD. A segment
+        committed meanwhile makes the CAS fail and we re-merge, instead of silently dropping that segment."""
+        blobs: dict = {}
         for _ in range(retries):
-            with self._lock:
-                self.sync()
-                etag = self._head_etag
-                rows = []
-                for r in self.db.execute("SELECT path,sha,size,meta,exts FROM entries ORDER BY path"):
-                    rows.append({"p": r[0], "h": r[1], "n": r[2], "m": json.loads(r[3]), "e": json.loads(r[4])})
-            seg = zlib.compress("\n".join(json.dumps(self._wire_row(r), separators=(",", ":")) for r in rows).encode(), 1)
+            raw, etag = self.b.get_head()
+            ids = json.loads(raw)["segments"] if raw else []
+            blobs.update(self._fetch_segments([i for i in ids if i not in blobs]))
+            rows: dict = {}
+            for i in ids:
+                for line in zlib.decompress(blobs[i]).splitlines():
+                    if line:
+                        rows[json.loads(line)["p"]] = line
+            seg = zlib.compress(b"\n".join(rows[p] for p in sorted(rows)), 1)
             sid = _sha(seg)
             self.b.put_if_absent(f"segments/{sid}.seg", seg)
             try:
