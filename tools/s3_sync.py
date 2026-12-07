@@ -3,7 +3,12 @@
 used `aws s3 sync` (the aws CLI offers TLS 1.0-1.3). usage: s3_sync.py s3://bucket/prefix/ DIR [--exclude GLOB ...]
 
 An object is fetched when the local file is missing, its size differs, or the object is newer than the local file
-(the aws s3 sync rule for downloads). Files are written to a temp name and renamed; nothing is deleted locally."""
+(the aws s3 sync rule for downloads). Files are written to a temp name and renamed; nothing is deleted locally.
+
+Every destination is checked to stay inside the root at plan time, before its directories are made, and again right
+before the write (the temp file opens with O_NOFOLLOW). Named residual: a process with write access to the root that
+swaps a PARENT directory for a symlink between that last check and the open can still redirect one write (O_NOFOLLOW
+covers the final path component only)."""
 import argparse
 import fnmatch
 import os
@@ -55,9 +60,10 @@ def sync(src, root, excludes=(), client=None):
         objs += [(o, o["Key"][len(prefix):]) for o in page.get("Contents", [])]
     todo = plan(objs, root, excludes)
     for key, rel, dest in todo:
-        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-        dest = safe_dest(root, rel)                       # again, right before the write: a dir swapped for a symlink
-        tmp = dest + ".s3sync.tmp"                        # since the plan is refused here
+        dest = safe_dest(root, rel)                       # again, BEFORE any mkdir or write: a dir swapped for a
+        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)   # symlink since the plan is refused here
+        dest = safe_dest(root, rel)                       # and after the mkdir, right before the open
+        tmp = dest + ".s3sync.tmp"
         body = c.get_object(Bucket=bucket, Key=key)["Body"]
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
         with os.fdopen(fd, "wb") as f:

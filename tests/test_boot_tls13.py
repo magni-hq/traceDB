@@ -367,6 +367,44 @@ def test_s3_sync_refuses_an_over_long_segment_before_any_write(tmp_path):
     assert list(root.iterdir()) == []
 
 
+def test_s3_sync_makes_no_directory_outside_the_root(tmp_path):
+    """A parent swapped for a symlink after the plan: refused BEFORE any directory is made through it."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir(); outside.mkdir()
+    s3_sync = _sync()
+    real_plan = s3_sync.plan
+
+    def plan_then_swap(*a, **k):
+        out = real_plan(*a, **k)
+        (root / "d").symlink_to(outside)
+        return out
+    s3_sync.plan = plan_then_swap
+    try:
+        with pytest.raises(SystemExit, match="resolves outside"):
+            s3_sync.sync("s3://b/pfx/", str(root), client=FakeS3({"pfx/d/sub/deeper/escape.txt": b"evil"}))
+    finally:
+        s3_sync.plan = real_plan
+    assert list(outside.iterdir()) == []                                         # not even an empty directory
+
+
+def test_s3_sync_rechecks_after_making_directories(tmp_path, monkeypatch):
+    """A parent swapped for a symlink WHILE the directories are made: refused before the open."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir(); (outside / "sub").mkdir(parents=True)
+    s3_sync = _sync()
+    real_makedirs = os.makedirs
+
+    def makedirs_then_swap(p, *a, **k):
+        real_makedirs(p, *a, **k)
+        if (root / "d").is_dir() and not (root / "d").is_symlink():
+            (root / "d").rename(tmp_path / "moved")
+            (root / "d").symlink_to(outside)
+    monkeypatch.setattr(s3_sync.os, "makedirs", makedirs_then_swap)
+    with pytest.raises(SystemExit, match="resolves outside"):
+        s3_sync.sync("s3://b/pfx/", str(root), client=FakeS3({"pfx/d/sub/escape.txt": b"evil"}))
+    assert list((outside / "sub").iterdir()) == []
+
+
 def test_s3_sync_rechecks_right_before_each_write(tmp_path):
     """A subdir swapped for a symlink after the plan (a local race) is refused at write time."""
     root, outside = tmp_path / "root", tmp_path / "outside"
