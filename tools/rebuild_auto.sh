@@ -61,8 +61,10 @@ PY
   DESCRIBE=$PWD/describe.json DOCS=$PWD/stage/config=config/ bash traceDB/tools/rebuild_ontology.sh
   # best effort: redeploy the human wiki on the wiki box via SSM (no inbound port)
   # (the command itself runs the wiki box's own aws CLI: that hop is outside this host's TLS floor)
-  venv/bin/python traceDB/tools/tls13_client.py ssm-run us-east-2 i-0c3596d24601850cf \
-    "aws s3 cp s3://$BUCKET/ontology/wiki/index.html /srv/ontolagni-wiki/index.html" || echo "wiki redeploy skipped"
+  if [ -n "${WIKI_INSTANCE_ID:-}" ]; then      # the wiki host's instance id: machine-local config, never in the repo
+    venv/bin/python traceDB/tools/tls13_client.py ssm-run us-east-2 "$WIKI_INSTANCE_ID" \
+      "aws s3 cp s3://$BUCKET/ontology/wiki/index.html /srv/ontolagni-wiki/index.html" || echo "wiki redeploy skipped"
+  else echo "wiki redeploy skipped (WIKI_INSTANCE_ID not set)"; fi
 fi
 
 if [ "${CLEAN_SCRATCH:-0}" = 1 ]; then
