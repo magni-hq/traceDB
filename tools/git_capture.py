@@ -27,16 +27,23 @@ SKIPLOG = os.path.join(WORK, "logs", "git-capture-skips.jsonl")
 TMPDIR = os.path.join(WORK, "tmp-bundles")
 PRUNE = {"node_modules", "Library", ".cache", "venv", ".venv", "site-packages", ".Trash", "repo-backups", ".npm", ".cargo",
          ".rustup", ".pyenv", ".nvm", ".bun", ".local", "Pictures", "Movies", "Music", "Downloads", ".homebrew", ".git"}
+# machine-local additions (account-named home dirs), never spelled in the public tree: GITCAP_RELEVANT_EXTRA /
+# GITCAP_IRRELEVANT_EXTRA = '|'-separated literal names (each escaped)
+def _extra(var, lead):
+    names = [re.escape(x) for x in os.environ.get(var, "").split("|") if x.strip()]
+    return (lead + "|".join(names) + ("|" if lead == "" else "")) if names else ""
+_EXTRA_RELEVANT = _extra("GITCAP_RELEVANT_EXTRA", "")
+_EXTRA_IRRELEVANT = _extra("GITCAP_IRRELEVANT_EXTRA", "|")
 # relevant = path relative to ~ matches (LLM inference/optimisation, RSI, tracedb, kvm, challenge, qwen*, etc.)
 RELEVANT = re.compile(r"(^|/)(?:inference-experiment|ten-percent|tenpct|MMF|kittens-vm|kvm|qwen|north-star|northstar|okc|cuda-intel|"
                       r"ultraquant|uq-|uqm-|rdf2|daw-in-reaper|cakebench|video-readme-maker|personal-website|traceDB|ontolagni|"
                       r"recursive-dflash2|readme-lm|magni|muse-|neurosurgeon|deepswe|bundle-bench|b300-work|l12-work|bobliu-os|"
-                      r"flapping-airplanes|all-git|amd-experiments|tgt|opt|wt|wt-[a-z0-9-]+|work|tp-[a-z0-9]+|bobliuuu|Bobliuuu|"
+                      r"flapping-airplanes|all-git|amd-experiments|tgt|opt|wt|wt-[a-z0-9-]+|work|tp-[a-z0-9]+|" + _EXTRA_RELEVANT +
                       r"nvim-in-nvim|swarm|dflash)[^/]*(/|$)", re.I)
 IRRELEVANT = re.compile(r"(^|/)(\.asdf|\.codex/\.tmp|\.claude/plugins|\.dlt|airflow|lage|doom-src|doomgeneric|DMC100-Doom|StudioProjects|"
                         r"Launcher|Brush|holyc-benchmark|CAAP-LLM|intern-challenge[^/]*|test|cutlass-ref|rustlings|boids|shopify|"
                         r"GitHub/(?!personal-website|amd-experiments)[^/]*|libuv|neovim|nvim-port|kilo-src|google-project-program-argocd|"
-                        r"waterloo-voice|wl-work|src|2026-27-Bobliuuu)(/|$)")
+                        r"waterloo-voice|wl-work|src" + _EXTRA_IRRELEVANT + r")(/|$)")
 
 
 def sh(args, cwd=None, timeout=300, text=True, check=False):

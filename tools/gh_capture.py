@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture every GitHub repo of an owner (default Bobliuuu) into the tracedb store at repos/<name>/.git-bundle/ (restore_repo.sh layout).
+"""Capture every GitHub repo of an owner (--owner, else env TRACEDB_GH_OWNER, else the organization magni-hq) into the tracedb store at repos/<name>/.git-bundle/ (restore_repo.sh layout).
 usage: gh_capture.py [--owner O] [--force] [--only NAME] [--list FILE]
 Source list: `gh repo list` (plus optional srcs-github.txt, one owner/name per line). A repo is re-captured only when its pushedAt
 changed (state/gh-capture.json). Each repo is mirror-cloned into ~/tracedb-work/gh-cache/<name>.git, captured, and the clone deleted.
@@ -11,7 +11,7 @@ from tracedb.store import open_store
 
 def main():
     a = sys.argv[1:]
-    owner = a[a.index("--owner") + 1] if "--owner" in a else "Bobliuuu"
+    owner = a[a.index("--owner") + 1] if "--owner" in a else (os.environ.get("TRACEDB_GH_OWNER", "").strip() or "magni-hq")
     only = a[a.index("--only") + 1] if "--only" in a else None
     force = "--force" in a
     state_f = os.path.join(G.WORK, "state", "gh-capture.json")

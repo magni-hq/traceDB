@@ -4,7 +4,7 @@ project:
   name: traceDB
   emoji: "🗄️"
   tagline: "A fast, byte-budgeted, content-addressed store for agent traces and research data, over S3 or a local directory"
-  repo: Bobliuuu/traceDB
+  repo: magni-hq/traceDB
 hero:
   title: traceDB
   subtitle: "agents get the bytes they asked for, and never more"
@@ -18,8 +18,8 @@ badges:
   - {label: tests, message: "{{ n.tests }} passing", color: 3ddc97}
   - {label: S3 pull, message: "1 request per directory", color: 27c8e8, logo: amazons3}
   - {label: byte budget, message: "8 MiB default", color: f2c14e}
-  - {label: release, message: v0.3.1, color: 27c8e8, logo: github, link: "https://github.com/Bobliuuu/traceDB/releases/tag/v0.3.1"}
-  - {label: pairs with, message: ontolagni, color: ff6b6b, link: "https://github.com/Bobliuuu/ontolagni"}
+  - {label: release, message: v0.3.1, color: 27c8e8, logo: github, link: "https://github.com/magni-hq/traceDB/releases/tag/v0.3.1"}
+  - {label: pairs with, message: ontolagni, color: ff6b6b, link: "https://github.com/magni-hq/ontolagni"}
 nav:
   - {emoji: "🎬", label: Video, anchor: video}
   - {emoji: "🚀", label: Quick use, anchor: quick-use}
@@ -72,7 +72,7 @@ intro: |
   packed into a few large immutable, content-addressed objects on **S3 (or a local directory)**, a local catalog knows where every byte lives, and
   **every read is capped by a byte budget** so an agent can never accidentally pull a 4 GB log into its context.
 
-  It pairs with [ontolagni](https://github.com/Bobliuuu/ontolagni): *ontolagni says where data is, traceDB fetches it.*
+  It pairs with [ontolagni](https://github.com/magni-hq/ontolagni): *ontolagni says where data is, traceDB fetches it.*
   The design notes are in [DESIGN.md](DESIGN.md); this page summarises what is measured in [`bench/results/`](bench/results).
 
 video:
@@ -365,4 +365,4 @@ repo_map:
   - {path: README.spec.yml, desc: "drives the README and the video"}
   - {path: video/, desc: "explainer mp4, poster, preview gif, subtitles", generated: true}
   - {path: assets/, desc: "generated hero and chart SVGs", generated: true}
-footer: "Generated with [video-readme-maker](https://github.com/Bobliuuu/video-readme-maker)."
+footer: "Generated with [video-readme-maker](https://github.com/magni-hq/video-readme-maker)."
