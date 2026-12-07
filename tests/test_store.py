@@ -1,6 +1,7 @@
 import json, os, random, threading, time
 import pytest
 from tracedb import Store, LocalBackend, BudgetExceeded, NotFound
+from tracedb.backend import CASConflict
 
 
 @pytest.fixture
@@ -94,8 +95,14 @@ def test_concurrent_writers_lose_nothing(tmp_path):
     def w(i):
         for j in range(5):
             stores[i].put([(f"w{i}/f{j}", f"{i}-{j}".encode() * 50, None)])
-    ts = [threading.Thread(target=w, args=(i,)) for i in range(8)]
-    [t.start() for t in ts]; [t.join() for t in ts]
+    errs = []                                       # a writer whose put raised must fail the test, not vanish
+    old, threading.excepthook = threading.excepthook, lambda a: errs.append(f"{a.exc_type.__name__}: {a.exc_value}")
+    try:
+        ts = [threading.Thread(target=w, args=(i,)) for i in range(8)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+    finally:
+        threading.excepthook = old
+    assert errs == []
     chk = Store(be, cache_dir=str(tmp_path / "chk"), name="chk"); chk.sync()
     assert chk.count() == 40
     assert all(chk.read(f"w{i}/f{j}") == f"{i}-{j}".encode() * 50 for i in range(8) for j in range(5))
@@ -164,3 +171,63 @@ def test_sync_after_foreign_compaction_upserts_only_changes(tmp_path):
     assert sorted(applied) == sorted(p for p, _ in items[8:])
     assert a.count() == 12 and all(a.read(p) == x for p, x in items)
     assert {r[0] for r in a.db.execute("SELECT id FROM segs")} == set(json.loads(b.get("HEAD"))["segments"])
+
+
+class _ConflictingBackend(LocalBackend):
+    """cas_head conflicts the first `n` times, then behaves."""
+    def __init__(self, root, n):
+        super().__init__(root); self.left, self.tries = n, 0
+
+    def cas_head(self, data, etag):
+        self.tries += 1
+        if self.left > 0:
+            self.left -= 1
+            raise CASConflict()
+        return super().cas_head(data, etag)
+
+
+def test_put_outlasts_more_than_twenty_cas_conflicts(tmp_path, monkeypatch):
+    import tracedb.store as S
+    waits = []
+    monkeypatch.setattr(S, "_sleep", waits.append)
+    be = _ConflictingBackend(str(tmp_path / "b"), 45)
+    st = Store(be, cache_dir=str(tmp_path / "c"), name="w")
+    st.put([("a", b"x" * 100, None)])                 # the old loop raised after 20 conflicts
+    assert be.tries == 46 and len(waits) == 45
+    assert all(0 <= w <= S.CAS_BACKOFF_CAP_S for w in waits) and max(waits) > S.CAS_BACKOFF_BASE_S
+    assert st.read("a") == b"x" * 100
+
+
+def test_put_raises_once_tries_and_budget_are_spent(tmp_path, monkeypatch):
+    import tracedb.store as S
+    monkeypatch.setattr(S, "_sleep", lambda s: None)
+    monkeypatch.setattr(S, "CAS_BUDGET_S", 0.0)
+    be = _ConflictingBackend(str(tmp_path / "b"), 10 ** 9)
+    st = Store(be, cache_dir=str(tmp_path / "c"), name="w")
+    with pytest.raises(RuntimeError, match="HEAD CAS kept conflicting"):
+        st.put([("a", b"x", None)], retries=7)
+    assert be.tries == 7                              # the retry count still bounds it when the budget is 0
+
+
+def test_compact_outlasts_more_than_twenty_cas_conflicts(tmp_path, monkeypatch):
+    import tracedb.store as S
+    monkeypatch.setattr(S, "_sleep", lambda s: None)
+    be = _ConflictingBackend(str(tmp_path / "b"), 0)
+    st = Store(be, cache_dir=str(tmp_path / "c"), name="w")
+    for i in range(3):
+        st.put([(f"p{i}", b"y" * 50, None)])
+    be.left, be.tries = 30, 0
+    st.compact()
+    assert be.tries == 31 and len(json.loads(be.get("HEAD"))["segments"]) == 1
+    assert all(st.read(f"p{i}") == b"y" * 50 for i in range(3))
+
+
+@pytest.mark.parametrize("raw,ok", [(None, 60.0), ("", 60.0), ("5", 5.0), ("0", 0.0), ("abc", None), ("-1", None),
+                                    ("inf", None), ("nan", None)])
+def test_cas_budget_is_parsed_once_and_named_when_malformed(raw, ok):
+    import tracedb.store as S
+    if ok is None:
+        with pytest.raises(ValueError, match="TRACEDB_CAS_BUDGET_S"):
+            S._parse_cas_budget(raw)
+    else:
+        assert S._parse_cas_budget(raw) == ok
