@@ -237,3 +237,24 @@ def test_refuses_a_client_without_a_pool_ssl_context():
     c._endpoint.http_session._manager.connection_pool_kw["ssl_context"] = None
     with pytest.raises(RuntimeError, match="cannot set the TLS 1.3 floor"):
         tls13_floor(c)
+
+
+def test_put_file_on_a_crt_optimized_host_stays_on_the_floored_client(monkeypatch, tmp_path):
+    """On the instance types awscrt is optimized for, boto3's 'auto' picks the CRT transfer client, whose own TLS
+    skips the floor. put_file must use the classic client there too: its ClientHello offers TLS 1.3 only."""
+    awscrt_s3 = pytest.importorskip("awscrt.s3")
+    import boto3.s3.transfer as bt
+    monkeypatch.setattr(awscrt_s3, "is_optimized_for_system", lambda: True)
+    assert bt._should_use_crt(bt.TransferConfig()), "precondition: 'auto' would pick the CRT client on this host"
+    made = []
+    real = bt.create_transfer_manager
+    monkeypatch.setattr(bt, "create_transfer_manager", lambda *a, **k: made.append(real(*a, **k)) or made[-1])
+    cap = HelloCapture()
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", f"https://127.0.0.1:{cap.port}")
+    be = S3Backend("bkt")
+    monkeypatch.setattr(be, "size", lambda key: None)
+    f = tmp_path / "blob"
+    f.write_bytes(b"x" * 1024)
+    _swallow(lambda: be.put_file("k", str(f)))
+    assert made and type(made[0]).__module__ == "s3transfer.manager"
+    assert cap.wait() == [TLS13]

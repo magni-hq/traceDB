@@ -216,7 +216,8 @@ class S3Backend(Backend):
         if self.size(key) is not None:
             return False
         self.c.upload_file(path, self.bucket, self._k(key), Config=TransferConfig(
-            multipart_threshold=64 << 20, multipart_chunksize=64 << 20, max_concurrency=16))
+            multipart_threshold=64 << 20, multipart_chunksize=64 << 20, max_concurrency=16,
+            preferred_transfer_client="classic"))      # never the CRT client: its own TLS skips the 1.3 floor
         return True
 
     def warm(self, n):

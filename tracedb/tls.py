@@ -7,6 +7,10 @@ proxy manager on first use (none exists before the first request; a client that 
 refused). tls13_floor() raises the floor on the existing context and on every later one, so the
 ClientHello offers TLS 1.3 only and a TLS 1.2-only peer (or a downgrade) fails the handshake.
 
+Managed transfers (upload_file) must pin preferred_transfer_client="classic": on the instance types
+awscrt is optimized for, boto3's default ("auto") switches to the CRT client, which makes its own TLS
+connections outside these contexts and so outside the floor.
+
 If botocore's internals ever change shape, tls13_floor() raises instead of returning a client without
 the floor.
 """
