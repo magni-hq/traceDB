@@ -137,7 +137,9 @@ def live_summary(store) -> dict:
         acts: dict = {}
         for x in W.get("seats", []):
             acts.setdefault(x.get("action", "?"), []).append(x.get("seat", "?"))
-        bad = [f"{u['unit']}: {u.get('result')}" for u in W.get("units", []) if u.get("result") not in ("success", None)]
+        # rows are systemd units ({unit}) or stale-output checks ({output}, since 2026-12): name either
+        bad = [f"{u.get('unit') or u.get('output') or '?'}: {u.get('result')}" for u in W.get("units", [])
+               if u.get("result") not in ("success", None)]
         out["stallwatch"] = {"source": src["stallwatch"], "age": _age(W.get("at", "")),
                              "seats_by_action": {a: (len(v), v[:10]) for a, v in sorted(acts.items(), key=lambda kv: -len(kv[1]))},
                              "failed_units": bad}
@@ -312,7 +314,10 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         timing["index_skipped_gens"] = len(ix.skipped)
     if {w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS:
         t = time.time()
-        out["live"] = live_summary(store)
+        try:  # live state is an extra: a drifted status file must never cost the answer
+            out["live"] = live_summary(store)
+        except Exception as e:
+            out["live"] = {"error": f"{type(e).__name__}: {e}"}
         timing["live"] = round(time.time() - t, 2)
     if page:
         for c in ranked[:3]:  # inline the best hit that has a page: the answer is usually on it
@@ -343,6 +348,8 @@ def render(r: dict) -> str:
             L += [f"  - {a}: {n}  {', '.join(v)}{' ...' if n > len(v) else ''}" for a, (n, v) in w["seats_by_action"].items()]
             if w["failed_units"]:
                 L.append("  failed timer units: " + "; ".join(w["failed_units"]))
+        if "error" in lv:
+            L.append(f"live state unavailable: {lv['error']}")
         if "ec2" in lv:
             L.append(f"EC2 instances ({lv['ec2']['source']}, {lv['ec2']['age']}):")
             L += [f"  - {x}" for x in lv["ec2"]["instances"]]
