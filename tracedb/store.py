@@ -8,7 +8,7 @@ Read path: local catalog (SQLite, point lookup ~10-50us) -> coalesced ranged GET
 Every read is byte-budgeted so an agent can never accidentally pull a huge amount.
 """
 from __future__ import annotations
-import hashlib, json, logging, os, re, sqlite3, threading, time, zlib
+import hashlib, json, logging, os, random, re, sqlite3, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
@@ -20,6 +20,33 @@ log = logging.getLogger("tracedb.store")
 
 PACK_TARGET = 32 << 20
 SEG_COMPACT_AT = 64
+# HEAD CAS under contention: retry with exponential backoff + full jitter until BOTH the attempt count and the time budget
+# are spent. A fixed 10 ms x 20 gave up after ~200 ms, so 8 parallel writers on one box raised 'HEAD CAS kept conflicting'.
+CAS_BACKOFF_BASE_S, CAS_BACKOFF_CAP_S = 0.01, 1.0
+_sleep = time.sleep          # tests replace it to run many tries without waiting
+
+
+def _parse_cas_budget(raw: Optional[str]) -> float:
+    """TRACEDB_CAS_BUDGET_S, read once at import: a malformed value fails here, by name, not mid-put under contention."""
+    if raw is None or raw == "":
+        return 60.0
+    try:
+        v = float(raw)
+    except ValueError:
+        raise ValueError(f"TRACEDB_CAS_BUDGET_S={raw!r} is not a number of seconds") from None
+    if not (v >= 0 and v != float("inf")):
+        raise ValueError(f"TRACEDB_CAS_BUDGET_S={raw!r} must be a finite number >= 0")
+    return v
+
+
+CAS_BUDGET_S = _parse_cas_budget(os.environ.get("TRACEDB_CAS_BUDGET_S"))
+
+
+def _cas_backoff(attempt: int, t0: float, retries: int) -> None:
+    """Sleep before the next HEAD CAS try, or raise once `retries` tries AND the time budget are both used up."""
+    if attempt + 1 >= retries and time.monotonic() - t0 >= CAS_BUDGET_S:
+        raise RuntimeError(f"HEAD CAS kept conflicting ({attempt + 1} tries, {time.monotonic() - t0:.1f} s)")
+    _sleep(random.uniform(0, min(CAS_BACKOFF_CAP_S, CAS_BACKOFF_BASE_S * 2 ** min(attempt, 20))))
 MAX_EXTENTS = 64  # past this an append rewrites the file as one extent (bounds per-read request fan-out)
 DEFAULT_BUDGET = int(os.environ.get("TRACEDB_MAX_BYTES", 8 << 20))
 COALESCE_GAP = int(os.environ.get("TRACEDB_GAP", 64 << 10))
@@ -325,7 +352,8 @@ class Store:
         sid = _sha(seg)
         if not self.b.put_if_absent(f"segments/{sid}.seg", seg):
             self.b.touch(f"segments/{sid}.seg")
-        for _ in range(retries):
+        t0, attempt = time.monotonic(), 0
+        while True:
             raw, etag = self.b.get_head()
             segs = json.loads(raw)["segments"] if raw else []
             if sid not in segs:
@@ -334,9 +362,8 @@ class Store:
                 self.b.cas_head(json.dumps({"v": 1, "segments": segs, "ts": time.time()}).encode(), etag)
                 break
             except CASConflict:
-                time.sleep(0.01)
-        else:
-            raise RuntimeError("HEAD CAS kept conflicting")
+                _cas_backoff(attempt, t0, retries)
+                attempt += 1
         self.sync()
         if len(segs) >= SEG_COMPACT_AT:
             try:
@@ -349,7 +376,8 @@ class Store:
         """Merge all segments into one. Old segments stay (orphans) until GC; HEAD flip is atomic.
         The CAS uses the etag seen at the sync that built the snapshot, so a segment committed meanwhile
         makes the CAS fail and we re-merge, instead of silently dropping that segment."""
-        for _ in range(retries):
+        t0, attempt = time.monotonic(), 0
+        while True:
             with self._lock:
                 self.sync()
                 etag = self._head_etag
@@ -363,9 +391,8 @@ class Store:
                 self.b.cas_head(json.dumps({"v": 1, "segments": [sid], "ts": time.time()}).encode(), etag)
                 break
             except CASConflict:
-                time.sleep(0.01)
-        else:
-            raise RuntimeError("HEAD CAS kept conflicting")
+                _cas_backoff(attempt, t0, retries)
+                attempt += 1
         self.sync()
         return {"entries": len(rows), "segment": sid}
 
