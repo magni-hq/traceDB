@@ -16,7 +16,7 @@ set -euo pipefail
 [ "${TRACEDB_KEYLESS:-0}" = 1 ] || export AWS_PROFILE=${AWS_PROFILE:-lab}   # keyless box (instance role): no profile
 BIN=${TRACEDB_VENV:-$HOME/tracedb-work/venv}/bin
 HERE=$(cd "$(dirname "$0")" && pwd)
-aws13() { "$BIN/python" "$HERE/aws13.py" "$@"; }   # AWS over TLS 1.3 only (the aws CLI offers 1.0-1.3)
+tls13c() { "$BIN/python" "$HERE/tls13_client.py" "$@"; }   # AWS over TLS 1.3 only (the aws CLI offers 1.0-1.3)
 W=${ONTO_WORK:-$HOME/tracedb-work/onto-build}
 BUCKET_URL=${TRACEDB_STORE%/*}            # s3://bucket
 # where the ontology is published: first = canonical, the rest mirrors (all get the same CAS publish)
@@ -29,8 +29,8 @@ step "1 catalog"
 "$T" export-catalog --out catalog.jsonl; wc -l < catalog.jsonl
 
 step "2 previous ontology (carried)"
-aws13 get "${CANON}ontology.jsonl" prev/ontology.jsonl 2>/dev/null || : > prev/ontology.jsonl
-aws13 get "${CANON}meta.json" prev/meta.json 2>/dev/null || echo '{}' > prev/meta.json
+tls13c get "${CANON}ontology.jsonl" prev/ontology.jsonl 2>/dev/null || : > prev/ontology.jsonl
+tls13c get "${CANON}meta.json" prev/meta.json 2>/dev/null || echo '{}' > prev/meta.json
 
 step "3 inputs"
 SSHCFG=$(mktemp); chmod 600 "$SSHCFG"; trap 'rm -f "$SSHCFG"' EXIT
@@ -52,9 +52,9 @@ if [ "${NO_PUBLISH:-0}" != 1 ]; then
   step "5 publish (compare-and-swap; carries + re-applies every overlays/*.jsonl written by other tools)"
   # shellcheck disable=SC2086
   "$O" --dir ontology publish --to "$DESTS"
-  for d in $DESTS; do for f in out/catalog.jsonl.gz extra/*; do [ -f "$f" ] && aws13 put "$f" "$d$(basename "$f")"; done; done
+  for d in $DESTS; do for f in out/catalog.jsonl.gz extra/*; do [ -f "$f" ] && tls13c put "$f" "$d$(basename "$f")"; done; done
   # store copy = exactly what was published to canonical (incl. other writers' overlay nodes)
-  rm -rf pub; mkdir -p pub; aws13 sync-down "$CANON" pub/ --exclude 'overlays/*'
+  rm -rf pub; mkdir -p pub; tls13c sync-down "$CANON" pub/ --exclude 'overlays/*'
   "$T" put pub --prefix ontology/
 fi
 step "done ($W/out)"

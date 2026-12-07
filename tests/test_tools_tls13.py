@@ -1,5 +1,5 @@
-"""tools/*.sh reach AWS only through tools/aws13.py (the floored client) or the bootstrap helpers: no aws CLI network
-call is left. Each aws13 subcommand offers TLS 1.3 only on the wire; its S3 / STS / SSM / CloudWatch calls are checked
+"""tools/*.sh reach AWS only through tools/tls13_client.py (the floored client) or the bootstrap helpers: no aws CLI network
+call is left. Each tls13_client subcommand offers TLS 1.3 only on the wire; its S3 / STS / SSM / CloudWatch calls are checked
 against a fake client (rm runs only on a scratch prefix inside the fake, never a real one)."""
 import datetime, io, os, re, subprocess, sys
 from pathlib import Path
@@ -11,7 +11,7 @@ from test_tls13_floor import TLS13, HelloCapture, aws_env  # noqa: F401
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
 sys.path.insert(0, str(TOOLS))
-import aws13  # noqa: E402
+import tls13_client as T13  # noqa: E402
 
 AWS_NET = re.compile(r"\baws\s+(s3\s+(cp|sync|ls|mv|rm|mb|rb)|s3api|sts|secretsmanager|ssm|ec2|cloudwatch|kms|iam)\b")
 SUBCOMMANDS = {"get", "put", "put-dir", "sync-down", "ls", "rm", "whoami", "ssm-run", "metric"}
@@ -29,11 +29,11 @@ def test_no_aws_cli_network_call_in_any_tool_script(path):
     assert bad == []
 
 
-def test_every_aws13_use_in_the_scripts_is_a_real_subcommand():
+def test_every_tls13_client_use_in_the_scripts_is_a_real_subcommand():
     uses = []
     for p in TOOLS.glob("*.sh"):
         for l in code_lines(p):
-            uses += re.findall(r"aws13(?:\.py\"?)?\s+([a-z-]+)", l)
+            uses += re.findall(r"(?:tls13_client\.py\"?|tls13c)\s+([a-z-]+)", l)
     assert uses and set(uses) <= SUBCOMMANDS, set(uses) - SUBCOMMANDS
     assert set(uses) == SUBCOMMANDS                                               # every subcommand has a caller
 
@@ -57,7 +57,7 @@ def test_each_subcommand_offers_tls13_only(tmp_path, service, argv):
     env.update({ENDPOINT_ENV[service]: f"https://127.0.0.1:{cap.port}", "AWS_MAX_ATTEMPTS": "1",
                 "PYTHONDONTWRITEBYTECODE": "1"})
     argv = [a.format(f=tmp_path / "f", d=tmp_path / "d", o=tmp_path / "o") for a in argv]
-    subprocess.run([sys.executable, str(TOOLS / "aws13.py"), *argv], env=env, capture_output=True, timeout=60)
+    subprocess.run([sys.executable, str(TOOLS / "tls13_client.py"), *argv], env=env, capture_output=True, timeout=60)
     assert cap.wait() == [TLS13]
 
 
@@ -101,14 +101,14 @@ class Fake:
 @pytest.fixture
 def fake(monkeypatch):
     f, seen = Fake(), []
-    monkeypatch.setattr(aws13, "client", lambda service, region=None: seen.append((service, region)) or f)
+    monkeypatch.setattr(T13, "client", lambda service, region=None: seen.append((service, region)) or f)
     f.seen = seen
     return f
 
 
 def test_rm_deletes_only_under_a_scratch_prefix_the_test_made(fake):
     fake.objs.update({"scratch-test-x/a": b"1", "scratch-test-x/b/c": b"2", "keep/a": b"3", "scratch-test-xy": b"4"})
-    aws13.main(["rm", "s3://bkt/scratch-test-x/", "--recursive"])
+    T13.main(["rm", "s3://bkt/scratch-test-x/", "--recursive"])
     assert sorted(fake.objs) == ["keep/a", "scratch-test-xy"]
 
 
@@ -116,24 +116,24 @@ def test_rm_deletes_only_under_a_scratch_prefix_the_test_made(fake):
 def test_rm_refuses_a_whole_bucket(fake, url):
     fake.objs["keep/a"] = b"1"
     with pytest.raises(SystemExit):
-        aws13.main(["rm", url, "--recursive"])
+        T13.main(["rm", url, "--recursive"])
     assert fake.objs == {"keep/a": b"1"}
 
 
 def test_rm_needs_recursive(fake):
     fake.objs["scratch-test-x/a"] = b"1"
     with pytest.raises(SystemExit):
-        aws13.main(["rm", "s3://bkt/scratch-test-x/"])
+        T13.main(["rm", "s3://bkt/scratch-test-x/"])
     assert fake.objs == {"scratch-test-x/a": b"1"}
 
 
 def test_put_get_and_content_type(fake, tmp_path, capsysbinary):
     (tmp_path / "hb.json").write_bytes(b'{"ok":1}')
-    aws13.main(["put", str(tmp_path / "hb.json"), "s3://bkt/health/heartbeat.json", "--content-type", "application/json"])
+    T13.main(["put", str(tmp_path / "hb.json"), "s3://bkt/health/heartbeat.json", "--content-type", "application/json"])
     assert fake.calls[-1] == ("put", "health/heartbeat.json", {"ContentType": "application/json"})
-    aws13.main(["get", "s3://bkt/health/heartbeat.json", str(tmp_path / "back.json")])
-    assert (tmp_path / "back.json").read_bytes() == b'{"ok":1}' and not list(tmp_path.glob("*.aws13.tmp"))
-    aws13.main(["get", "s3://bkt/health/heartbeat.json", "-"])
+    T13.main(["get", "s3://bkt/health/heartbeat.json", str(tmp_path / "back.json")])
+    assert (tmp_path / "back.json").read_bytes() == b'{"ok":1}' and not list(tmp_path.glob("*.T13.tmp"))
+    T13.main(["get", "s3://bkt/health/heartbeat.json", "-"])
     assert capsysbinary.readouterr().out == b'{"ok":1}'
 
 
@@ -141,51 +141,51 @@ def test_put_dir_keys_mirror_the_tree(fake, tmp_path):
     (tmp_path / "s" / "src").mkdir(parents=True)
     (tmp_path / "s" / "SETUP.md").write_text("a")
     (tmp_path / "s" / "src" / "traceDB.bundle").write_text("b")
-    aws13.main(["put-dir", str(tmp_path / "s") + "/", "s3://bkt/setup"])
+    T13.main(["put-dir", str(tmp_path / "s") + "/", "s3://bkt/setup"])
     assert sorted(fake.objs) == ["setup/SETUP.md", "setup/src/traceDB.bundle"]
 
 
 def test_ls_lists_every_object_under_the_prefix(fake, capsys):
     fake.objs.update({"p/a": b"12", "p/b/c": b"3", "q/x": b"9"})
-    aws13.main(["ls", "s3://bkt/p/"])
+    T13.main(["ls", "s3://bkt/p/"])
     assert capsys.readouterr().out.splitlines() == ["2026-12-07 01:02:03          2 p/a", "2026-12-07 01:02:03          1 p/b/c"]
 
 
 def test_sync_down_keeps_the_root_guard(fake, tmp_path):
     fake.objs.update({"o/a-first": b"1", "o/z/../../escape": b"2"})                # the good key is listed first
     with pytest.raises(SystemExit, match="REFUSED"):
-        aws13.main(["sync-down", "s3://bkt/o/", str(tmp_path / "out"), "--exclude", "x"])
+        T13.main(["sync-down", "s3://bkt/o/", str(tmp_path / "out"), "--exclude", "x"])
     assert not (tmp_path / "escape").exists()
     assert not (tmp_path / "out" / "a-first").exists()                          # refused before ANY write
 
 
 def test_whoami_ssm_metric(fake, capsys):
-    aws13.main(["whoami", "Account"]); aws13.main(["whoami"])
+    T13.main(["whoami", "Account"]); T13.main(["whoami"])
     assert capsys.readouterr().out.splitlines() == ["123456789012", "arn:aws:sts::123456789012:assumed-role/r/i"]
     with pytest.raises(SystemExit):
-        aws13.main(["whoami", "UserId"])
-    aws13.main(["ssm-run", "us-east-2", "i-0c", "echo hi"])
+        T13.main(["whoami", "UserId"])
+    T13.main(["ssm-run", "us-east-2", "i-0c", "echo hi"])
     assert fake.calls[-1] == ("ssm", {"InstanceIds": ["i-0c"], "DocumentName": "AWS-RunShellScript",
                                       "Parameters": {"commands": ["echo hi"]}})
-    aws13.main(["metric", "us-east-1", "Tracedb/Sync", "SyncOK", "1"])
+    T13.main(["metric", "us-east-1", "Tracedb/Sync", "SyncOK", "1"])
     assert fake.calls[-1] == ("metric", {"Namespace": "Tracedb/Sync", "MetricData": [{"MetricName": "SyncOK", "Value": 1.0}]})
     assert ("ssm", "us-east-2") in fake.seen and ("cloudwatch", "us-east-1") in fake.seen
 
 
 def test_client_is_floored():
     import ssl
-    c = aws13.client("s3", "us-east-1")
+    c = T13.client("s3", "us-east-1")
     assert c._endpoint.http_session._manager.connection_pool_kw["ssl_context"].minimum_version == ssl.TLSVersion.TLSv1_3
 
 
 def test_unknown_or_malformed_command_refused(fake):
     for argv in (["cp", "a", "b"], ["get", "s3://bkt/k"], ["put", "f", "s3://bkt/k", "--acl", "x"], ["get", "notS3", "-"]):
         with pytest.raises(SystemExit):
-            aws13.main(argv)
+            T13.main(argv)
 
 
 def test_the_remote_exemption_is_exactly_the_one_ssm_command():
     hits = [(p.name, i, l) for p in TOOLS.glob("*.sh") for i, l in enumerate(p.read_text().splitlines()) if REMOTE_ONLY in l]
     assert len(hits) == 1 and hits[0][0] == "rebuild_auto.sh"
     prev = (TOOLS / "rebuild_auto.sh").read_text().splitlines()[hits[0][1] - 1]
-    assert "aws13.py ssm-run" in prev
+    assert "tls13_client.py ssm-run" in prev
