@@ -48,7 +48,7 @@ s3get() {  # s3get s3://bucket/key DEST   (DEST "-" = stdout)
   aws s3 presign "$1" --expires-in 300 \
     | python3 -c 'import sys
 u = sys.stdin.read().strip()
-if not u.startswith("https://") or "\"" in u or "\n" in u:
+if not u.startswith("https://") or any(c in u for c in "\"\\\r\n"):
     sys.exit("s3get: presign gave no https URL")
 print("url = \"%s\"" % u)' \
     | curl --tlsv1.3 --proto =https -fsS -K - -o "$2"
@@ -81,9 +81,15 @@ s = json.loads(json.loads(sys.stdin.read())["SecretString"]); g = lambda *ks: ne
 kid, sec = g("AccessKeyId", "aws_access_key_id", "access_key_id"), g("SecretAccessKey", "aws_secret_access_key", "secret_access_key")
 assert kid and sec, "secret must hold AccessKeyId + SecretAccessKey"
 p = os.path.expanduser("~/.aws/credentials"); os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+os.chmod(os.path.dirname(p), 0o700)
 c = configparser.RawConfigParser(); c.read(p)
 c[sys.argv[1]] = {"aws_access_key_id": kid, "aws_secret_access_key": sec}
-fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); c.write(os.fdopen(fd, "w")); os.replace(p + ".tmp", p)
+try:
+    os.unlink(p + ".tmp")                                  # a leftover tmp file keeps its old mode: never reuse it
+except FileNotFoundError:
+    pass
+fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600); os.fchmod(fd, 0o600)
+c.write(os.fdopen(fd, "w")); os.replace(p + ".tmp", p)
 print("wrote profile", sys.argv[1], "(key not shown)")' "$4"
 }
 # --- end secret_to_profile ---

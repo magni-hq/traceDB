@@ -19,6 +19,8 @@ def safe_dest(root, rel):
     segs = rel.split("/")
     if rel.startswith("/") or "\\" in rel or any(s in ("", ".", "..") for s in segs):
         raise SystemExit(f"s3_sync: REFUSED: object key remainder {rel!r} is not a plain relative path")
+    if any(len(s.encode()) > 255 for s in segs):
+        raise SystemExit(f"s3_sync: REFUSED: object key remainder {rel!r} has a segment longer than 255 bytes")
     real_root = os.path.realpath(root)
     dest = os.path.join(real_root, *segs)
     if os.path.commonpath([real_root, os.path.realpath(dest)]) != real_root:
@@ -54,9 +56,11 @@ def sync(src, root, excludes=(), client=None):
     todo = plan(objs, root, excludes)
     for key, rel, dest in todo:
         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-        tmp = dest + ".s3sync.tmp"
+        dest = safe_dest(root, rel)                       # again, right before the write: a dir swapped for a symlink
+        tmp = dest + ".s3sync.tmp"                        # since the plan is refused here
         body = c.get_object(Bucket=bucket, Key=key)["Body"]
-        with open(tmp, "wb") as f:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as f:
             for chunk in iter(lambda: body.read(1 << 20), b""):
                 f.write(chunk)
         os.replace(tmp, dest)
