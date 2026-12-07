@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AWS calls over TLS 1.3 only (tracedb.tls), for the tools that used the aws CLI (it offers TLS 1.0-1.3).
 
-    tls13_client.py get S3URL DEST|-                     one object (DEST - = stdout)
+    tls13_client.py get S3URL DEST|-                     one object (DEST - = stdout); exit 3 = the object does not exist
     tls13_client.py put FILE S3URL [--content-type CT]   one object
     tls13_client.py put-dir DIR S3PREFIX                 every file under DIR (aws s3 cp --recursive, upload)
     tls13_client.py sync-down S3PREFIX DIR [--exclude G] download-only sync (tools/s3_sync.py rules)
@@ -43,8 +43,15 @@ def main(argv=None):
         raise SystemExit(__doc__)
     cmd, args = a[0], a[1:]
     if cmd == "get" and len(args) == 2:
+        from botocore.exceptions import ClientError
         b, k = split(args[0])
-        body = client("s3").get_object(Bucket=b, Key=k)["Body"]
+        try:
+            body = client("s3").get_object(Bucket=b, Key=k)["Body"]
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
+                print(f"tls13_client: no such object {args[0]}", file=sys.stderr)
+                raise SystemExit(3)            # distinct: callers may start from empty on THIS only
+            raise
         out = sys.stdout.buffer if args[1] == "-" else open(args[1] + ".tls13.tmp", "wb")
         for chunk in iter(lambda: body.read(1 << 20), b""):
             out.write(chunk)
