@@ -39,13 +39,19 @@ mkdir -p "$HOME/.local/bin" "$HOME/.config/tracedb"
 
 # --- tls13 helpers: AWS calls over TLS 1.3 only (identical in bootstrap.sh and box_bootstrap.sh) ---
 # aws CLI v2 offers TLS 1.0-1.3 and has no minimum-version setting, so no request goes through it: the CLI only
-# presigns S3 URLs (local signing) and exports credentials; curl --tlsv1.3 does the network part. Credentials go
-# from `aws configure export-credentials` through a pipe into curl's config on stdin (-K -): never argv (ps), a
-# shell variable, a file or a log.
+# presigns S3 URLs (local signing) and exports credentials; curl --tlsv1.3 does the network part. Credentials and
+# presigned URLs go through a pipe into curl's config on stdin (-K -): never argv (ps), a shell variable, a file or
+# a log. Named limit: with a login / SSO profile, export-credentials may refresh its token over the CLI's own TLS.
 s3get() {  # s3get s3://bucket/key DEST   (DEST "-" = stdout)
-  local u; u=$(aws s3 presign "$1" --expires-in 300) || return 1
-  case "$u" in https://*) ;; *) echo "s3get: presign gave no https URL" >&2; return 1;; esac
-  curl --tlsv1.3 --proto =https -fsS -o "$2" "$u"
+  # The presigned URL carries the key id, the session token and a live signature: it goes to curl's config on stdin,
+  # never argv or a shell variable.
+  aws s3 presign "$1" --expires-in 300 \
+    | python3 -c 'import sys
+u = sys.stdin.read().strip()
+if not u.startswith("https://") or "\"" in u or "\n" in u:
+    sys.exit("s3get: presign gave no https URL")
+print("url = \"%s\"" % u)' \
+    | curl --tlsv1.3 --proto =https -fsS -K - -o "$2"
 }
 aws13() {  # aws13 PROFILE SERVICE REGION CURL-ARGS... URL   -> response body on stdout (SigV4 by curl)
   local prof=$1 svc=$2 reg=$3; shift 3
