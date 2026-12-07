@@ -24,8 +24,8 @@ if pgrep -f "(^|/)(ingest|ingest_blobs|vault_ingest|git_capture)\.py" >/dev/null
 FREE_GB=$(df -g ~ | awk 'NR==2{print $4}'); if [ "${FREE_GB:-0}" -lt 25 ]; then log "only ${FREE_GB}G free disk; skip"; exit 0; fi
 
 # credentials: long-lived `tracedb` profile if it works, else lab; no prompts when expired
-if aws configure list-profiles 2>/dev/null | grep -qx tracedb && aws sts get-caller-identity --profile tracedb >/dev/null 2>&1; then export AWS_PROFILE=tracedb
-elif aws sts get-caller-identity --profile lab >/dev/null 2>&1; then export AWS_PROFILE=lab
+if aws configure list-profiles 2>/dev/null | grep -qx tracedb && AWS_PROFILE=tracedb venv/bin/python traceDB/tools/aws13.py whoami >/dev/null 2>&1; then export AWS_PROFILE=tracedb
+elif AWS_PROFILE=lab venv/bin/python traceDB/tools/aws13.py whoami >/dev/null 2>&1; then export AWS_PROFILE=lab
 else log "AWS credentials expired/missing: run  aws login --profile lab  (skipping cycle)"; exit 2; fi
 log "profile $AWS_PROFILE"
 export TRACEDB_STORE=s3://tracedb-all-618283574049-us-east-1/store VAULT_STORE=s3://tracedb-vault-618283574049-us-east-1/store
