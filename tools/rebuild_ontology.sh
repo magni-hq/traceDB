@@ -15,6 +15,8 @@ set -euo pipefail
 : "${TRACEDB_STORE:?set TRACEDB_STORE}" "${VAULT_STORE:?set VAULT_STORE}"
 [ "${TRACEDB_KEYLESS:-0}" = 1 ] || export AWS_PROFILE=${AWS_PROFILE:-lab}   # keyless box (instance role): no profile
 BIN=${TRACEDB_VENV:-$HOME/tracedb-work/venv}/bin
+HERE=$(cd "$(dirname "$0")" && pwd)
+tls13c() { "$BIN/python" "$HERE/tls13_client.py" "$@"; }   # AWS over TLS 1.3 only (the aws CLI offers 1.0-1.3)
 W=${ONTO_WORK:-$HOME/tracedb-work/onto-build}
 BUCKET_URL=${TRACEDB_STORE%/*}            # s3://bucket
 # where the ontology is published: first = canonical, the rest mirrors (all get the same CAS publish)
@@ -27,8 +29,18 @@ step "1 catalog"
 "$T" export-catalog --out catalog.jsonl; wc -l < catalog.jsonl
 
 step "2 previous ontology (carried)"
-aws s3 cp "${CANON}ontology.jsonl" prev/ontology.jsonl --only-show-errors || : > prev/ontology.jsonl
-aws s3 cp "${CANON}meta.json" prev/meta.json --only-show-errors || echo '{}' > prev/meta.json
+# --- fetch_or_default: the default ONLY when the object does not exist (exit 3); any other failure stops the rebuild ---
+fetch_or_default() {  # fetch_or_default S3URL DEST DEFAULT-LINE ("" = an empty file)
+  local rc=0; tls13c get "$1" "$2" || rc=$?
+  if [ $rc -eq 3 ]; then
+    if [ -n "$3" ]; then echo "$3" > "$2"; else : > "$2"; fi
+  elif [ $rc -ne 0 ]; then
+    echo "previous ontology: cannot read $1 (rc $rc): refusing to start from an empty carried copy" >&2; exit $rc
+  fi
+}
+# --- end fetch_or_default ---
+fetch_or_default "${CANON}ontology.jsonl" prev/ontology.jsonl ""
+fetch_or_default "${CANON}meta.json" prev/meta.json '{}'
 
 step "3 inputs"
 SSHCFG=$(mktemp); chmod 600 "$SSHCFG"; trap 'rm -f "$SSHCFG"' EXIT
@@ -50,9 +62,9 @@ if [ "${NO_PUBLISH:-0}" != 1 ]; then
   step "5 publish (compare-and-swap; carries + re-applies every overlays/*.jsonl written by other tools)"
   # shellcheck disable=SC2086
   "$O" --dir ontology publish --to "$DESTS"
-  for d in $DESTS; do for f in out/catalog.jsonl.gz extra/*; do [ -f "$f" ] && aws s3 cp "$f" "$d$(basename "$f")" --only-show-errors; done; done
+  for d in $DESTS; do for f in out/catalog.jsonl.gz extra/*; do [ -f "$f" ] && tls13c put "$f" "$d$(basename "$f")"; done; done
   # store copy = exactly what was published to canonical (incl. other writers' overlay nodes)
-  rm -rf pub; mkdir -p pub; aws s3 sync "$CANON" pub/ --only-show-errors --exclude 'overlays/*'
+  rm -rf pub; mkdir -p pub; tls13c sync-down "$CANON" pub/ --exclude 'overlays/*'
   "$T" put pub --prefix ontology/
 fi
 step "done ($W/out)"

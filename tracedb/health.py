@@ -9,10 +9,10 @@ def _bucket(store: str) -> str:
 
 
 def check(store: str, max_age_h: float = 3.0) -> tuple:
-    import boto3
+    from .tls import s3_client
     b = _bucket(store)
     try:
-        raw = boto3.client("s3").get_object(Bucket=b, Key="health/heartbeat.json")["Body"].read()
+        raw = s3_client().get_object(Bucket=b, Key="health/heartbeat.json")["Body"].read()
         hb = json.loads(raw)
     except Exception as e:  # noqa: BLE001
         return 3, {"error": f"cannot read health/heartbeat.json: {type(e).__name__}: {str(e)[:120]}"}

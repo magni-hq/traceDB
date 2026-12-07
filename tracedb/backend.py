@@ -154,10 +154,11 @@ class S3Backend(Backend):
                  region: Optional[str] = None, pool: int = 32):
         import boto3
         from botocore.config import Config
+        from .tls import s3_client
         sess = boto3.Session(profile_name=profile, region_name=region)
-        self.c = sess.client("s3", config=Config(max_pool_connections=pool,
-                                                 retries={"max_attempts": 5, "mode": "adaptive"},
-                                                 tcp_keepalive=True))
+        self.c = s3_client(sess, config=Config(max_pool_connections=pool,
+                                               retries={"max_attempts": 5, "mode": "adaptive"},
+                                               tcp_keepalive=True))
         self.bucket = bucket
         self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
 
@@ -215,7 +216,8 @@ class S3Backend(Backend):
         if self.size(key) is not None:
             return False
         self.c.upload_file(path, self.bucket, self._k(key), Config=TransferConfig(
-            multipart_threshold=64 << 20, multipart_chunksize=64 << 20, max_concurrency=16))
+            multipart_threshold=64 << 20, multipart_chunksize=64 << 20, max_concurrency=16,
+            preferred_transfer_client="classic"))      # never the CRT client: its own TLS skips the 1.3 floor
         return True
 
     def warm(self, n):
