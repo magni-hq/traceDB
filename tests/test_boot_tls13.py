@@ -38,7 +38,7 @@ case "$1 $2" in
 esac
 """)
     (d / "aws").chmod(0o755)
-    (d / "presign.url").write_text(presign_url + "\n")
+    (d / "presign.url").write_text(presign_url + "\n", newline="")
     real = shutil.which("curl")
     (d / "curl").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{d}/curl.argv"\nexec "{real}" "$@"\n')
     (d / "curl").chmod(0o755)
@@ -249,7 +249,7 @@ def test_s3_sync_plan():
     assert got == ["small", "old", "missing"]
 
 
-PRESIGN_TOKEN = "IQoJb3JpZ2luX2VjEXAMPLEPRESIGNTOKEN"
+PRESIGN_TOKEN = "".join(["fake", "presign", os.urandom(8).hex()])               # built at run time, never a literal
 
 
 def presigned(base):
@@ -269,8 +269,10 @@ def test_s3get_presigned_url_never_reaches_argv(tmp_path, https, cert):
     assert PRESIGN_TOKEN not in r.stderr
 
 
-def test_s3get_refuses_a_presign_with_a_quote(tmp_path):
-    fake_aws(tmp_path, 'https://127.0.0.1:9/k" -o /tmp/x "')
+@pytest.mark.parametrize("bad", ['https://127.0.0.1:9/k" -o /tmp/x "', "https://127.0.0.1:9/k\\t", "https://127.0.0.1:9/k\rx",
+                                 "https://127.0.0.1:9/k\noutput = /tmp/elsewhere"], ids=["quote", "backslash", "cr", "newline"])
+def test_s3get_refuses_a_presign_that_could_break_the_curl_config(tmp_path, bad):
+    fake_aws(tmp_path, bad)
     r = run_helper(tmp_path, "s3get s3://b/k -")
     assert r.returncode != 0 and "presign gave no https URL" in r.stderr
 
@@ -336,3 +338,50 @@ def test_s3_sync_writes_inside_and_keeps_local_files(tmp_path):
     got = _sync().sync("s3://b/pfx/", str(root), client=FakeS3({"pfx/a/b.txt": b"B", "pfx/c.txt": b"C"}))
     assert sorted(got) == ["a/b.txt", "c.txt"]
     assert (root / "a" / "b.txt").read_bytes() == b"B" and (root / "local-only.txt").read_text() == "mine"
+
+
+def _secret_server(https):
+    resp = json.dumps({"SecretString": json.dumps({"AccessKeyId": KEY_ID, "SecretAccessKey": KEY_SECRET})})
+    return https({"/": (200, resp.encode())})
+
+
+def test_a_leftover_0644_tmp_file_never_makes_the_credentials_0644(tmp_path, https, cert):
+    url = _secret_server(https)
+    fake_aws(tmp_path)
+    aws = tmp_path / "home" / ".aws"
+    aws.mkdir(parents=True, mode=0o755)
+    aws.chmod(0o755)                                                             # a pre-existing 0755 dir
+    (aws / "credentials.tmp").write_text("leftover")
+    (aws / "credentials.tmp").chmod(0o644)
+    r = run_helper(tmp_path, 'secret_to_profile lab s us-east-1 lab-key', {"CURL_CA_BUNDLE": cert[0], "SECRETS_URL": url + "/"})
+    assert r.returncode == 0, r.stderr
+    assert oct((aws / "credentials").stat().st_mode & 0o777) == "0o600"
+    assert oct(aws.stat().st_mode & 0o777) == "0o700"
+
+
+def test_s3_sync_refuses_an_over_long_segment_before_any_write(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    with pytest.raises(SystemExit, match="longer than 255 bytes"):
+        _sync().sync("s3://b/pfx/", str(root), client=FakeS3({"pfx/ok.txt": b"ok", "pfx/" + "a" * 256: b"x"}))
+    assert list(root.iterdir()) == []
+
+
+def test_s3_sync_rechecks_right_before_each_write(tmp_path):
+    """A subdir swapped for a symlink after the plan (a local race) is refused at write time."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir(); outside.mkdir()
+    s3_sync = _sync()
+    real_plan = s3_sync.plan
+
+    def plan_then_swap(*a, **k):
+        out = real_plan(*a, **k)
+        (root / "d").symlink_to(outside)                                         # after the check, before the write
+        return out
+    s3_sync.plan = plan_then_swap
+    try:
+        with pytest.raises(SystemExit, match="resolves outside"):
+            s3_sync.sync("s3://b/pfx/", str(root), client=FakeS3({"pfx/d/escape.txt": b"evil"}))
+    finally:
+        s3_sync.plan = real_plan
+    assert list(outside.iterdir()) == []

@@ -18,7 +18,7 @@ s3get() {  # s3get s3://bucket/key DEST   (DEST "-" = stdout)
   aws s3 presign "$1" --expires-in 300 \
     | python3 -c 'import sys
 u = sys.stdin.read().strip()
-if not u.startswith("https://") or "\"" in u or "\n" in u:
+if not u.startswith("https://") or any(c in u for c in "\"\\\r\n"):
     sys.exit("s3get: presign gave no https URL")
 print("url = \"%s\"" % u)' \
     | curl --tlsv1.3 --proto =https -fsS -K - -o "$2"
