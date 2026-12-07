@@ -16,7 +16,17 @@ import tls13_client as T13  # noqa: E402
 AWS_NET = re.compile(r"\baws\s+(s3\s+(cp|sync|ls|mv|rm|mb|rb)|s3api|sts|secretsmanager|ssm|ec2|cloudwatch|kms|iam)\b")
 SUBCOMMANDS = {"get", "put", "put-dir", "sync-down", "ls", "rm", "whoami", "ssm-run", "metric"}
 # the one aws CLI string left: the command SSM runs ON the wiki box (that box's CLI; named limit in rebuild_auto.sh)
-REMOTE_ONLY = '"aws s3 cp s3://$BUCKET/ontology/wiki/index.html /srv/ontolagni-wiki/index.html"'
+def _remote_only():
+    """The one aws CLI string left: the command SSM runs ON the wiki host (that host's CLI; named limit in
+    rebuild_auto.sh). Read from the script (the quoted argument on the line after the ssm-run call), never spelled here."""
+    lines = (TOOLS / "rebuild_auto.sh").read_text().splitlines()
+    i = next(n for n, l in enumerate(lines) if "tls13_client.py ssm-run" in l)
+    m = re.search(r'("aws s3 cp [^"]+")', lines[i + 1])
+    assert m, "the remote command is not on the line after ssm-run"
+    return m.group(1)
+
+
+REMOTE_ONLY = _remote_only()
 
 
 def code_lines(p):

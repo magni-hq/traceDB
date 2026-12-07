@@ -108,8 +108,10 @@ def test_no_aws_cli_network_call_and_every_curl_is_tls13(path):
 
 @pytest.mark.parametrize("path", SCRIPTS, ids=lambda p: p.name)
 def test_no_clone_from_a_personal_account(path):
-    assert "github.com/Bobliuuu" not in path.read_text()
-    assert "raw.githubusercontent.com/Bobliuuu" not in path.read_text()
+    owners = set(re.findall(r"github(?:usercontent)?\.com/([A-Za-z0-9_.-]+)/", path.read_text()))
+    assert owners <= {"magni-hq"}, owners                                       # every GitHub URL is the org's
+    if path.name == "box_bootstrap.sh":
+        assert owners == {"magni-hq"}                                          # it clones: the check is not vacuous
 
 
 # wire: what each helper offers
