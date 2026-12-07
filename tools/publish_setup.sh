@@ -27,8 +27,8 @@ for R in traceDB ontolagni; do
   git -C "$D" archive --format=tar.gz -o "$S/setup/src/$R.tar.gz" HEAD
   echo "$R: $BR $(git -C "$D" rev-parse --short HEAD)"
 done
-aws s3 cp --recursive "$S/setup/" "$SETUP_S3/" --only-show-errors
+"${TRACEDB_VENV:-$HOME/tracedb-work/venv}/bin/python" "$HERE/tls13_client.py" put-dir "$S/setup/" "$SETUP_S3/"
 "$T" put "$S/setup" --prefix setup/
 mkdir -p "${ONTO_WORK:-$HOME/tracedb-work/onto-build}/extra"
 cp "$S/setup/SETUP.md" "${ONTO_WORK:-$HOME/tracedb-work/onto-build}/extra/SETUP.md"
-aws s3 ls --recursive "$SETUP_S3/"
+"${TRACEDB_VENV:-$HOME/tracedb-work/venv}/bin/python" "$HERE/tls13_client.py" ls "$SETUP_S3/"

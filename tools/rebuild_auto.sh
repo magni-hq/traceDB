@@ -29,7 +29,7 @@ exec > >(tee -a "$LOG") 2>&1
 step() { echo; echo "=== $(date -u +%H:%M:%S) $*"; }
 
 step "0 preflight"
-aws sts get-caller-identity --query Account --output text >/dev/null || { echo "AWS expired: aws login --profile lab"; exit 1; }
+venv/bin/python traceDB/tools/tls13_client.py whoami Account >/dev/null || { echo "AWS expired: aws login --profile lab"; exit 1; }
 if pgrep -f "ingest(_blobs)?\.py|vault_ingest\.py" >/dev/null; then echo "an ingest is still running; wait for it"; exit 1; fi
 df -h ~ | tail -1
 
@@ -60,12 +60,13 @@ PY
   # build + verify + CAS publish to every $ONTOLOGY_DESTS (box registry, skills, other writers' overlays kept)
   DESCRIBE=$PWD/describe.json DOCS=$PWD/stage/config=config/ bash traceDB/tools/rebuild_ontology.sh
   # best effort: redeploy the human wiki on the wiki box via SSM (no inbound port)
-  aws ssm send-command --region us-east-2 --instance-ids i-0c3596d24601850cf --document-name AWS-RunShellScript \
-    --parameters "commands=[\"aws s3 cp s3://$BUCKET/ontology/wiki/index.html /srv/ontolagni-wiki/index.html\"]" --query Command.CommandId --output text || echo "wiki redeploy skipped"
+  # (the command itself runs the wiki box's own aws CLI: that hop is outside this host's TLS floor)
+  venv/bin/python traceDB/tools/tls13_client.py ssm-run us-east-2 i-0c3596d24601850cf \
+    "aws s3 cp s3://$BUCKET/ontology/wiki/index.html /srv/ontolagni-wiki/index.html" || echo "wiki redeploy skipped"
 fi
 
 if [ "${CLEAN_SCRATCH:-0}" = 1 ]; then
   step "5 remove scratch-opt/"
-  aws s3 rm --recursive "s3://$BUCKET/scratch-opt/" --only-show-errors
+  venv/bin/python traceDB/tools/tls13_client.py rm "s3://$BUCKET/scratch-opt/" --recursive
 fi
 step "done"
