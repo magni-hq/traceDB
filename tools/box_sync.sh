@@ -65,12 +65,12 @@ $T verify | head -c 300 || true
 log "== 5 ontology"
 LASTO=state/last-ontology; NOW=$(date +%s)
 if [ "${FORCE_ONTOLOGY:-0}" = 1 ] || [ ! -f $LASTO ] || [ $((NOW - $(cat $LASTO))) -gt ${ONTOLOGY_EVERY_S:-3600} ]; then  # a rebuild is ~40 s (pb-orch, 2026-11-26): new projects show in find within the hour
-  $PY $TL/aws13.py get "${TRACEDB_STORE%/*}/setup/describe.json" describe.json 2>/dev/null || true
+  $PY $TL/tls13_client.py get "${TRACEDB_STORE%/*}/setup/describe.json" describe.json 2>/dev/null || true
   if DESCRIBE=$PWD/describe.json bash $TL/rebuild_ontology.sh; then echo $NOW > $LASTO; else log "ontology rc=$?"; fail=1; fi
 else log "skip (built $(( (NOW - $(cat $LASTO))/60 )) min ago)"; fi
 
 if [ $fail = 0 ]; then
   bash $HB ok "full cycle"
-  $PY $TL/aws13.py metric us-east-1 Tracedb/Sync SyncOK 1 || log "metric failed"
+  $PY $TL/tls13_client.py metric us-east-1 Tracedb/Sync SyncOK 1 || log "metric failed"
   log "OK"
 else bash $HB alert "cycle finished with errors (see log)"; log "finished WITH ERRORS"; exit 1; fi
