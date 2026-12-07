@@ -29,8 +29,18 @@ step "1 catalog"
 "$T" export-catalog --out catalog.jsonl; wc -l < catalog.jsonl
 
 step "2 previous ontology (carried)"
-tls13c get "${CANON}ontology.jsonl" prev/ontology.jsonl 2>/dev/null || : > prev/ontology.jsonl
-tls13c get "${CANON}meta.json" prev/meta.json 2>/dev/null || echo '{}' > prev/meta.json
+# --- fetch_or_default: the default ONLY when the object does not exist (exit 3); any other failure stops the rebuild ---
+fetch_or_default() {  # fetch_or_default S3URL DEST DEFAULT-LINE ("" = an empty file)
+  local rc=0; tls13c get "$1" "$2" || rc=$?
+  if [ $rc -eq 3 ]; then
+    if [ -n "$3" ]; then echo "$3" > "$2"; else : > "$2"; fi
+  elif [ $rc -ne 0 ]; then
+    echo "previous ontology: cannot read $1 (rc $rc): refusing to start from an empty carried copy" >&2; exit $rc
+  fi
+}
+# --- end fetch_or_default ---
+fetch_or_default "${CANON}ontology.jsonl" prev/ontology.jsonl ""
+fetch_or_default "${CANON}meta.json" prev/meta.json '{}'
 
 step "3 inputs"
 SSHCFG=$(mktemp); chmod 600 "$SSHCFG"; trap 'rm -f "$SSHCFG"' EXIT

@@ -76,6 +76,11 @@ class Fake:
         return P()
 
     def get_object(self, Bucket, Key):
+        from botocore.exceptions import ClientError
+        if Key == "denied":
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "GetObject")
+        if Key not in self.objs:
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "missing"}}, "GetObject")
         return {"Body": io.BytesIO(self.objs[Key])}
 
     def put_object(self, Bucket, Key, Body, **kw):
@@ -189,3 +194,68 @@ def test_the_remote_exemption_is_exactly_the_one_ssm_command():
     assert len(hits) == 1 and hits[0][0] == "rebuild_auto.sh"
     prev = (TOOLS / "rebuild_auto.sh").read_text().splitlines()[hits[0][1] - 1]
     assert "tls13_client.py ssm-run" in prev
+
+
+def test_get_exits_3_only_when_the_object_does_not_exist(fake, tmp_path):
+    with pytest.raises(SystemExit) as e:
+        T13.main(["get", "s3://bkt/missing", str(tmp_path / "x")])
+    assert e.value.code == 3 and not (tmp_path / "x").exists()
+    from botocore.exceptions import ClientError
+    with pytest.raises(ClientError):                                            # any other failure is NOT exit 3
+        T13.main(["get", "s3://bkt/denied", str(tmp_path / "x")])
+    assert not (tmp_path / "x").exists()
+
+
+def test_get_other_failure_exits_1_from_the_command_line(tmp_path):
+    """A TLS-floor refusal / denied / unreachable store: exit 1 (never 3), so callers do not start from empty."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
+    env.update(AWS_ENDPOINT_URL_S3="https://127.0.0.1:9", AWS_ACCESS_KEY_ID="AKIDTEST", AWS_SECRET_ACCESS_KEY="t",
+               AWS_DEFAULT_REGION="us-east-1", AWS_MAX_ATTEMPTS="1", AWS_EC2_METADATA_DISABLED="true",
+               PYTHONDONTWRITEBYTECODE="1")
+    r = subprocess.run([sys.executable, str(TOOLS / "tls13_client.py"), "get", "s3://bkt/k", str(tmp_path / "x")],
+                       env=env, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "tls13_client:" in r.stderr
+
+
+def _fetch_or_default(tmp_path, stub_rc, default):
+    s = (TOOLS / "rebuild_ontology.sh").read_text()
+    m = re.search(r"^# --- fetch_or_default:.*?^# --- end fetch_or_default ---$", s, re.S | re.M)
+    assert m, "fetch_or_default block missing"
+    dest = tmp_path / "prev.jsonl"
+    dest.write_text("before\n")
+    script = (f"set -u\ntls13c() {{ [ {stub_rc} -eq 0 ] && echo fetched > \"$3\"; return {stub_rc}; }}\n"
+              + m.group(0) + f"\nfetch_or_default s3://b/ontology.jsonl {dest} '{default}'\necho CONTINUED\n")
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+    return r, dest.read_text()
+
+
+@pytest.mark.parametrize("default,want", [("", ""), ("{}", "{}\n")], ids=["ontology-empty", "meta-braces"])
+def test_rebuild_starts_from_the_default_only_when_the_object_is_missing(tmp_path, default, want):
+    r, text = _fetch_or_default(tmp_path, 3, default)
+    assert r.returncode == 0 and "CONTINUED" in r.stdout and text == want
+
+
+@pytest.mark.parametrize("rc", [1, 2, 255])
+def test_rebuild_stops_on_any_other_get_failure(tmp_path, rc):
+    r, text = _fetch_or_default(tmp_path, rc, "")
+    assert r.returncode == rc and "CONTINUED" not in r.stdout
+    assert "refusing to start from an empty carried copy" in r.stderr
+    assert text == "before\n"                                                  # the carried copy is NOT emptied
+
+
+def test_rebuild_keeps_a_fetched_copy(tmp_path):
+    r, text = _fetch_or_default(tmp_path, 0, "")
+    assert r.returncode == 0 and "CONTINUED" in r.stdout
+
+
+def test_rebuild_ontology_uses_fetch_or_default_for_both_carried_files():
+    s = (TOOLS / "rebuild_ontology.sh").read_text()
+    assert 'fetch_or_default "${CANON}ontology.jsonl" prev/ontology.jsonl ""' in s
+    assert "fetch_or_default \"${CANON}meta.json\" prev/meta.json '{}'" in s
+    assert "2>/dev/null || : > prev/ontology.jsonl" not in s
+
+
+def test_sync_down_honours_exclude(fake, tmp_path):
+    fake.objs.update({"o/a": b"1", "o/overlays/x.jsonl": b"2", "o/catalog.jsonl.gz": b"3"})
+    T13.main(["sync-down", "s3://bkt/o/", str(tmp_path / "out"), "--exclude", "overlays/*", "--exclude", "catalog.jsonl.gz"])
+    assert sorted(p.relative_to(tmp_path / "out").as_posix() for p in (tmp_path / "out").rglob("*") if p.is_file()) == ["a"]
