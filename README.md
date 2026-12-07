@@ -6,7 +6,7 @@
 
 **A fast, byte-budgeted, content-addressed store for agent traces and research data, over S3 or a local directory**
 
-![python: 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab?logo=python&logoColor=white) ![dependencies: zero (boto3 optional)](https://img.shields.io/badge/dependencies-zero%20%28boto3%20optional%29-3ddc97) ![tests: 52 passing](https://img.shields.io/badge/tests-52%20passing-3ddc97) ![S3 pull: 1 request per directory](https://img.shields.io/badge/S3%20pull-1%20request%20per%20directory-27c8e8?logo=amazons3&logoColor=white) ![byte budget: 8 MiB default](https://img.shields.io/badge/byte%20budget-8%20MiB%20default-f2c14e) [![release: v0.3.1](https://img.shields.io/badge/release-v0.3.1-27c8e8?logo=github&logoColor=white)](https://github.com/Bobliuuu/traceDB/releases/tag/v0.3.1) [![pairs with: ontolagni](https://img.shields.io/badge/pairs%20with-ontolagni-ff6b6b)](https://github.com/Bobliuuu/ontolagni)
+![python: 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab?logo=python&logoColor=white) ![dependencies: zero (boto3 optional)](https://img.shields.io/badge/dependencies-zero%20%28boto3%20optional%29-3ddc97) ![tests: 52 passing](https://img.shields.io/badge/tests-52%20passing-3ddc97) ![S3 pull: 1 request per directory](https://img.shields.io/badge/S3%20pull-1%20request%20per%20directory-27c8e8?logo=amazons3&logoColor=white) ![byte budget: 8 MiB default](https://img.shields.io/badge/byte%20budget-8%20MiB%20default-f2c14e) [![release: v0.3.1](https://img.shields.io/badge/release-v0.3.1-27c8e8?logo=github&logoColor=white)](https://github.com/magni-hq/traceDB/releases/tag/v0.3.1) [![pairs with: ontolagni](https://img.shields.io/badge/pairs%20with-ontolagni-ff6b6b)](https://github.com/magni-hq/ontolagni)
 
 [🎬 Video](#video) · [🚀 Quick use](#quick-use) · [📊 Results](#results) · [🧩 How it works](#how-it-works) · [🔎 Search index](#search-index) · [⚠️ Gaps](#caveats) · [🗺️ Repo map](#repo-map)
 
@@ -23,7 +23,7 @@
 packed into a few large immutable, content-addressed objects on **S3 (or a local directory)**, a local catalog knows where every byte lives, and
 **every read is capped by a byte budget** so an agent can never accidentally pull a 4 GB log into its context.
 
-It pairs with [ontolagni](https://github.com/Bobliuuu/ontolagni): *ontolagni says where data is, traceDB fetches it.*
+It pairs with [ontolagni](https://github.com/magni-hq/ontolagni): *ontolagni says where data is, traceDB fetches it.*
 The design notes are in [DESIGN.md](DESIGN.md); this page summarises what is measured in [`bench/results/`](bench/results).
 
 <a id="quick-use"></a>
@@ -203,4 +203,4 @@ Machine auto-syncs write snapshots (`home/ssh/`, ...) to the vault; only `keys` 
 
 ---
 
-<div align="center"><sub>Generated with [video-readme-maker](https://github.com/Bobliuuu/video-readme-maker).</sub></div>
+<div align="center"><sub>Generated with [video-readme-maker](https://github.com/magni-hq/video-readme-maker).</sub></div>

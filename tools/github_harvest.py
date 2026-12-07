@@ -11,17 +11,30 @@ HOME = os.path.expanduser("~"); WORK = f"{HOME}/boxharvest/github-20261112"; STA
 LOGS = f"{HOME}/tracedb-work/logs"; MAXKB = 5 * 1024 * 1024
 sys.path.insert(0, f"{HOME}/tracedb-work"); sys.path.insert(0, f"{HOME}/tracedb-work/traceDB")
 
-INCLUDE = {  # explicit: owner/repo -> reason
- "Bobliuuu": "MMF amd-experiments allgit cakebench daw-in-daw deepswe-north homelab-config kvm neurosurgeon-bench north-star ontolagni open-flapping-airplanes personal-website personal-website-old personal-website-old-changes qwen-os qwenagent qwengl qweninqwen qwentensor qwentpu readme-lm recursive-dflash2 smol-ram ten-percent-challenge traceDB ultraquant-more video-readme-maker Bobliuuu jerryzhu.github.io".split(),
- "DeusExperiments": "*", "legendyxu": "*", "me50": ["Bobliuuu"],
- "amw720386": "MMF RewindGPU block-gtq-webgpu cuda-for-intel forge gemma4-inference-repro llm.c north-star okc-decode-layer openwebui-forge qrllm recursive-dflash2 ten-percent-challenge ten-percent-challenge-lab Portfolio InteractivePortfolio amw720386".split(),
- "arnoldxuuu": "inference-experiment magazine magazine-pre-clean okc-muse-spark rsi-system magni-website".split(),
-}
+# Which accounts / repos to harvest and which logins to clone with: machine-local config, never in the public tree.
+# JSON at TRACEDB_GH_HARVEST_CONFIG (default ~/.config/tracedb/github-harvest.json):
+#   {"include": {"<owner>": "*" | ["<repo>", ...] | "<repo> <repo> ..."}, "auth_accounts": ["<login>", ...]}
+CONFIG = os.environ.get("TRACEDB_GH_HARVEST_CONFIG", os.path.join(HOME, ".config", "tracedb", "github-harvest.json"))
+
+
+def load_config():
+    if not os.path.exists(CONFIG):
+        sys.exit(f"github_harvest: no config at {CONFIG} (set TRACEDB_GH_HARVEST_CONFIG); nothing harvested")
+    c = json.load(open(CONFIG))
+    inc = {o: (v.split() if isinstance(v, str) and v != "*" else v) for o, v in (c.get("include") or {}).items()}
+    acc = list(c.get("auth_accounts") or [])
+    if not inc or not acc:
+        sys.exit(f"github_harvest: {CONFIG} needs non-empty 'include' and 'auth_accounts'")
+    return inc, acc
+
+
 KW = re.compile(r"llm|inference|kernel|cuda|speculative|quant|rsi\b|qwen|tracedb|ontolagni", re.I)
 
 def sh(cmd, **k): return subprocess.run(cmd, capture_output=True, text=True, **k)
 
 def relevance():
+    global INCLUDE
+    INCLUDE, _ = load_config()
     rows = json.load(open(f"{WORK}/repos-full.json")); inc, skip = [], []
     for r in rows:
         o, n = r["full"].split("/"); sel = INCLUDE.get(o)
@@ -42,7 +55,7 @@ def one(r):
     if r["size"] > MAXKB: return {"repo": full, "status": "skipped-gt5GB"}
     os.makedirs(d, exist_ok=True); mir = f"{WORK}/mirror/{o}__{n}.git"; shutil.rmtree(mir, ignore_errors=True)
     meta = {"repo": full, "fork": r["fork"], "private": r.get("priv", r.get("private"))}
-    for acct in ("Bobliuuu", "jerry-prism"):
+    for acct in load_config()[1]:
         tok = sh(["gh", "auth", "token", "-u", acct]).stdout.strip()
         c = subprocess.run(["git", "-c", "credential.helper=", "-c", f"http.extraheader=Authorization: Basic " + __import__("base64").b64encode(f"x-access-token:{tok}".encode()).decode(),
                             "clone", "--mirror", "-q", f"https://github.com/{full}.git", mir], capture_output=True, text=True)

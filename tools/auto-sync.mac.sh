@@ -61,7 +61,7 @@ if [ -n "$CH" ]; then
 fi
 if [ -f srcs4-vault.txt ]; then step vault-extra; withlock $PY vault_ingest.py --all $(cat srcs4-vault.txt) || fail=1; fi
 step git-capture;  $PY $T/git_capture.py ${GITCAP_ARGS:-} || { log "git_capture rc=$?"; fail=1; }   # takes the lock itself, per write
-step gh-capture;   $PY $T/gh_capture.py || { log "gh_capture rc=$?"; fail=1; }   # all github.com/Bobliuuu repos (+ srcs-github.txt) -> repos/<name>/.git-bundle; clones deleted after capture
+step gh-capture;   $PY $T/gh_capture.py || { log "gh_capture rc=$?"; fail=1; }   # all magni-hq repos, or $TRACEDB_GH_OWNER's (+ srcs-github.txt) -> repos/<name>/.git-bundle; clones deleted after capture
 cat $LISTS | tr ' ' '\n' | grep = | awk '!s[$0]++' > srcs-all.txt
 step rebuild;  withlock bash $T/rebuild_auto.sh || { log "rebuild rc=$?"; fail=1; }
 if [ $fail = 0 ]; then mv "$NEWSTAMP" "$STAMP"; log "OK stamp advanced"; heartbeat ok "full run"; else log "finished WITH ERRORS; stamp not advanced (next run re-checks)"; alert "finished WITH ERRORS, stamp not advanced; see $LOG"; fi
