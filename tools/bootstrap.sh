@@ -37,13 +37,58 @@ export PATH="$HOME/.local/bin:$PATH"
 OS=$(uname -s); ARCH=$(uname -m)
 mkdir -p "$HOME/.local/bin" "$HOME/.config/tracedb"
 
+# --- tls13 helpers: AWS calls over TLS 1.3 only (identical in bootstrap.sh and box_bootstrap.sh) ---
+# aws CLI v2 offers TLS 1.0-1.3 and has no minimum-version setting, so no request goes through it: the CLI only
+# presigns S3 URLs (local signing) and exports credentials; curl --tlsv1.3 does the network part. Credentials go
+# from `aws configure export-credentials` through a pipe into curl's config on stdin (-K -): never argv (ps), a
+# shell variable, a file or a log.
+s3get() {  # s3get s3://bucket/key DEST   (DEST "-" = stdout)
+  local u; u=$(aws s3 presign "$1" --expires-in 300) || return 1
+  case "$u" in https://*) ;; *) echo "s3get: presign gave no https URL" >&2; return 1;; esac
+  curl --tlsv1.3 --proto =https -fsS -o "$2" "$u"
+}
+aws13() {  # aws13 PROFILE SERVICE REGION CURL-ARGS... URL   -> response body on stdout (SigV4 by curl)
+  local prof=$1 svc=$2 reg=$3; shift 3
+  aws configure export-credentials ${prof:+--profile "$prof"} --format process \
+    | python3 -c 'import json, sys
+c = json.load(sys.stdin)
+print("user = \"%s:%s\"" % (c["AccessKeyId"], c["SecretAccessKey"]))
+if c.get("SessionToken"):
+    print("header = \"x-amz-security-token: %s\"" % c["SessionToken"])' \
+    | curl --tlsv1.3 --proto =https -fsS -K - --aws-sigv4 "aws:amz:$reg:$svc" "$@"
+}
+sts_who() {  # sts_who PROFILE REGION FIELD   (FIELD Account | Arn) -> that field of GetCallerIdentity
+  aws13 "$1" sts "$2" -d 'Action=GetCallerIdentity&Version=2011-06-15' "${STS_URL:-https://sts.$2.amazonaws.com/}" \
+    | python3 -c 'import re, sys
+m = re.search(r"<%s>([^<]+)</%s>" % (sys.argv[1], sys.argv[1]), sys.stdin.read())
+print(m.group(1)) if m else sys.exit(1)' "$3"
+}
+# --- end tls13 helpers ---
+# --- secret_to_profile: Secrets Manager key -> ~/.aws/credentials profile, over TLS 1.3 only ---
+secret_to_profile() {  # secret_to_profile LOGIN-PROFILE SECRET-ID REGION KEY-PROFILE
+  aws13 "$1" secretsmanager "$3" -H 'Content-Type: application/x-amz-json-1.1' -H 'X-Amz-Target: secretsmanager.GetSecretValue' \
+    -d "$(python3 -c 'import json, sys; print(json.dumps({"SecretId": sys.argv[1]}))' "$2")" \
+    "${SECRETS_URL:-https://secretsmanager.$3.amazonaws.com/}" \
+    | python3 -c '
+import configparser, json, os, sys
+s = json.loads(json.loads(sys.stdin.read())["SecretString"]); g = lambda *ks: next((s[k] for k in ks if s.get(k)), None)
+kid, sec = g("AccessKeyId", "aws_access_key_id", "access_key_id"), g("SecretAccessKey", "aws_secret_access_key", "secret_access_key")
+assert kid and sec, "secret must hold AccessKeyId + SecretAccessKey"
+p = os.path.expanduser("~/.aws/credentials"); os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+c = configparser.RawConfigParser(); c.read(p)
+c[sys.argv[1]] = {"aws_access_key_id": kid, "aws_secret_access_key": sec}
+fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); c.write(os.fdopen(fd, "w")); os.replace(p + ".tmp", p)
+print("wrote profile", sys.argv[1], "(key not shown)")' "$4"
+}
+# --- end secret_to_profile ---
+
 step "1 AWS CLI"
 if ! command -v aws >/dev/null; then
   if [ "$OS" = Darwin ]; then
     command -v brew >/dev/null && brew install awscli || die "install the AWS CLI v2 (brew install awscli), then re-run"
   else
     T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-    curl -fsSL -o "$T/awscli.zip" "https://awscli.amazonaws.com/awscli-exe-linux-${ARCH}.zip"
+    curl --tlsv1.3 --proto =https -fsSL -o "$T/awscli.zip" "https://awscli.amazonaws.com/awscli-exe-linux-${ARCH}.zip"
     python3 - "$T/awscli.zip" "$T" <<'PY'
 import sys, zipfile, os
 z = zipfile.ZipFile(sys.argv[1])
@@ -63,7 +108,7 @@ step "2 AWS credentials (source: ${AWS_CRED_SOURCE:-login}, profile $PROFILE)"
 #                       Read once (needs any working credential the first time, e.g. the login), written to profile
 #                       ${PROFILE}-key in ~/.aws/credentials (0600, never printed), then that profile is used from then on.
 KEYPROF="${PROFILE}-key"
-ok() { aws sts get-caller-identity --profile "$1" --query Account --output text 2>/dev/null; }
+ok() { sts_who "$1" "$REGION" Account 2>/dev/null; }
 aws configure get region --profile "$PROFILE" >/dev/null 2>&1 || aws configure set region "$REGION" --profile "$PROFILE"
 SRC=${AWS_CRED_SOURCE:-login}
 if [ "${SRC%%:*}" = secret ] && ok "$KEYPROF"; then PROFILE=$KEYPROF
@@ -76,16 +121,7 @@ else
   fi
   if [ "${SRC%%:*}" = secret ]; then
     SID=${SRC#secret:}; SREG=${SID##*@}; [ "$SREG" = "$SID" ] && SREG=$REGION; SID=${SID%@*}
-    aws secretsmanager get-secret-value --profile "$PROFILE" --region "$SREG" --secret-id "$SID" --query SecretString --output text \
-      | python3 -c '
-import configparser, json, os, sys
-s = json.loads(sys.stdin.read()); g = lambda *ks: next((s[k] for k in ks if s.get(k)), None)
-kid, sec = g("AccessKeyId", "aws_access_key_id", "access_key_id"), g("SecretAccessKey", "aws_secret_access_key", "secret_access_key")
-assert kid and sec, "secret must hold AccessKeyId + SecretAccessKey"
-p = os.path.expanduser("~/.aws/credentials"); c = configparser.RawConfigParser(); c.read(p)
-c[sys.argv[1]] = {"aws_access_key_id": kid, "aws_secret_access_key": sec}
-fd = os.open(p + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); c.write(os.fdopen(fd, "w")); os.replace(p + ".tmp", p)
-print("wrote profile", sys.argv[1], "(key not shown)")' "$KEYPROF"
+    secret_to_profile "$PROFILE" "$SID" "$SREG" "$KEYPROF"
     aws configure set region "$REGION" --profile "$KEYPROF"
     ok "$KEYPROF" >/dev/null && PROFILE=$KEYPROF || die "the key from secret $SID does not authenticate"
   fi
@@ -94,7 +130,7 @@ export AWS_PROFILE=$PROFILE
 echo "using AWS profile $AWS_PROFILE"
 
 step "3 config"
-NEW=$(mktemp); aws s3 cp "$SETUP_S3/bootstrap.env" "$NEW" --only-show-errors
+NEW=$(mktemp); s3get "$SETUP_S3/bootstrap.env" "$NEW"
 if [ -f "$ENV_FILE" ] && ! cmp -s "$NEW" "$ENV_FILE"; then cp -p "$ENV_FILE" "$ENV_FILE.bak-$(date +%Y%m%dT%H%M%S)"; fi
 mv "$NEW" "$ENV_FILE"; chmod 644 "$ENV_FILE"
 set -a; . "$ENV_FILE"; set +a
@@ -108,7 +144,7 @@ python3 -c 'import sys; assert sys.version_info >= (3, 10), sys.version' || die 
 [ -x "$VENV/bin/python" ] || python3 -m venv --without-pip "$VENV"
 if ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
   W=$(mktemp -d); whl="$W/$PIP_WHEEL_NAME"
-  curl -fsSL -o "$whl" "$PIP_WHEEL_URL"
+  curl --tlsv1.3 --proto =https -fsSL -o "$whl" "$PIP_WHEEL_URL"
   echo "$PIP_WHEEL_SHA256  $whl" | sha256sum -c - 2>/dev/null || echo "$PIP_WHEEL_SHA256  $whl" | shasum -a 256 -c -
   "$VENV/bin/python" "$whl/pip" install --quiet "$whl"; rm -rf "$W"
 fi
@@ -119,7 +155,7 @@ mkdir -p "$CODE"
 for R in traceDB ontolagni; do
   D="$CODE/$R"; U=$(eval echo "\${GIT_$(echo "$R" | tr '[:lower:]' '[:upper:]'):-}")  # bash 3.2 (macOS) safe
   if command -v git >/dev/null; then
-    B=$(mktemp); aws s3 cp "$SETUP_S3/src/$R.bundle" "$B" --only-show-errors
+    B=$(mktemp); s3get "$SETUP_S3/src/$R.bundle" "$B"
     BR=$(git bundle list-heads "$B" | awk '{print $2}' | sed 's#refs/heads/##' | head -1)
     if [ ! -d "$D/.git" ]; then
       git clone -q -b "$BR" "$B" "$D" && git -C "$D" remote set-url origin "${U:-$B}"
@@ -135,7 +171,7 @@ for R in traceDB ontolagni; do
     fi
     rm -f "$B"
   elif [ ! -d "$D" ]; then
-    mkdir -p "$D"; aws s3 cp "$SETUP_S3/src/$R.tar.gz" - --only-show-errors | tar -xz -C "$D"; echo "$R: unpacked (no git)"
+    mkdir -p "$D"; s3get "$SETUP_S3/src/$R.tar.gz" - | tar -xz -C "$D"; echo "$R: unpacked (no git)"
   fi
 done
 
@@ -188,7 +224,7 @@ step "10 skills pull"
 step "11 ontology -> ${ONTOLOGY_DIR:-$HOME/ontology}"
 O=${ONTOLOGY_DIR:-$HOME/ontology}; mkdir -p "$O"
 CANON=${ONTOLOGY_DESTS:-${TRACEDB_STORE%/*}/ontology/}; CANON=${CANON%% *}   # first destination is canonical
-aws s3 sync "$CANON" "$O/" --only-show-errors --exclude 'catalog.jsonl.gz' --exclude 'overlays/*'
+"$VENV/bin/python" "$CODE/traceDB/tools/s3_sync.py" "$CANON" "$O/" --exclude 'catalog.jsonl.gz' --exclude 'overlays/*'
 ONTOLOGY_DIR="$O" "$HOME/.local/bin/ontolagni" --dir "$O" find skills --limit 3 | head -c 300; echo
 
 step "12 boxes"
