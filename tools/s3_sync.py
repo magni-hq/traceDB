@@ -13,13 +13,27 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from tracedb.tls import s3_client  # noqa: E402
 
 
+def safe_dest(root, rel):
+    """root/rel, or SystemExit (refused by name) when rel could leave root: absolute, a '..' / '.' / empty segment,
+    a backslash, or a real path outside root (a symlinked directory inside root included)."""
+    segs = rel.split("/")
+    if rel.startswith("/") or "\\" in rel or any(s in ("", ".", "..") for s in segs):
+        raise SystemExit(f"s3_sync: REFUSED: object key remainder {rel!r} is not a plain relative path")
+    real_root = os.path.realpath(root)
+    dest = os.path.join(real_root, *segs)
+    if os.path.commonpath([real_root, os.path.realpath(dest)]) != real_root:
+        raise SystemExit(f"s3_sync: REFUSED: object key remainder {rel!r} resolves outside {root}")
+    return dest
+
+
 def plan(objects, root, excludes):
-    """[(key, rel, dest)] for the listed objects ({Key, Size, LastModified}) this sync must download."""
+    """[(key, rel, dest)] for the listed objects ({Key, Size, LastModified}) this sync must download. Every key is
+    checked first: one that could write outside root refuses the whole sync before any file is written."""
     out = []
     for o, rel in objects:
         if not rel or rel.endswith("/") or any(fnmatch.fnmatch(rel, g) for g in excludes):
             continue
-        dest = os.path.join(root, rel)
+        dest = safe_dest(root, rel)
         try:
             st = os.stat(dest)
             if st.st_size == o["Size"] and st.st_mtime >= o["LastModified"].timestamp():

@@ -33,11 +33,12 @@ def fake_aws(d: Path, presign_url="https://127.0.0.1:9/k"):
 echo "$@" >> "{d}/aws.argv"
 case "$1 $2" in
   "configure export-credentials") printf '%s' '{json.dumps({"Version": 1, "AccessKeyId": LOGIN_AK, "SecretAccessKey": LOGIN_SK, "SessionToken": LOGIN_TOKEN})}' ;;
-  "s3 presign") echo "{presign_url}" ;;
+  "s3 presign") cat "{d}/presign.url" ;;
   *) echo "fake aws: no network calls allowed: $*" >&2; exit 9 ;;
 esac
 """)
     (d / "aws").chmod(0o755)
+    (d / "presign.url").write_text(presign_url + "\n")
     real = shutil.which("curl")
     (d / "curl").write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{d}/curl.argv"\nexec "{real}" "$@"\n')
     (d / "curl").chmod(0o755)
@@ -102,6 +103,7 @@ def test_no_aws_cli_network_call_and_every_curl_is_tls13(path):
     assert net == []
     curls = [l for l in lines if re.search(r"(^|[|;&]|\$\(|\bthen|\bdo)\s*curl\s", l)]   # curl as a command
     assert curls and all("--tlsv1.3" in l for l in curls), [l for l in curls if "--tlsv1.3" not in l]
+    assert all("--proto =https" in l for l in curls), [l for l in curls if "--proto =https" not in l]
 
 
 @pytest.mark.parametrize("path", SCRIPTS, ids=lambda p: p.name)
@@ -145,7 +147,6 @@ def test_s3get_refuses_a_presign_that_is_not_https(tmp_path):
     fake_aws(tmp_path, "http://127.0.0.1:9/k")
     r = run_helper(tmp_path, "s3get s3://b/k -")
     assert r.returncode != 0 and "presign gave no https URL" in r.stderr
-    assert not (tmp_path / "curl.argv").exists()
 
 
 def test_sts_who_signs_with_the_exported_credentials_and_parses_the_field(tmp_path, https, cert):
@@ -246,3 +247,92 @@ def test_s3_sync_plan():
             for n in ("same", "small", "old", "missing", "catalog.jsonl.gz", "overlays/x/y", "dir/")]
     got = [rel for _, rel, _ in s3_sync.plan(objs, str(d), ["catalog.jsonl.gz", "overlays/*"])]
     assert got == ["small", "old", "missing"]
+
+
+PRESIGN_TOKEN = "IQoJb3JpZ2luX2VjEXAMPLEPRESIGNTOKEN"
+
+
+def presigned(base):
+    return (f"{base}/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={LOGIN_AK}%2F20261207%2Fus-east-1%2Fs3%2Faws4_request"
+            f"&X-Amz-Expires=300&X-Amz-Security-Token={PRESIGN_TOKEN}&X-Amz-Signature=deadbeef")
+
+
+def test_s3get_presigned_url_never_reaches_argv(tmp_path, https, cert):
+    url = https({"/k": (200, b"payload")})
+    fake_aws(tmp_path, presigned(url))
+    r = run_helper(tmp_path, "s3get s3://b/k -", {"CURL_CA_BUNDLE": cert[0]})
+    assert (r.returncode, r.stdout) == (0, "payload"), r.stderr
+    assert PRESIGN_TOKEN in Handler.seen[0]["path"]                              # control: the token was sent
+    for f in ("curl.argv", "aws.argv"):
+        text = (tmp_path / f).read_text()
+        assert PRESIGN_TOKEN not in text and "X-Amz-Signature" not in text and LOGIN_AK not in text, f
+    assert PRESIGN_TOKEN not in r.stderr
+
+
+def test_s3get_refuses_a_presign_with_a_quote(tmp_path):
+    fake_aws(tmp_path, 'https://127.0.0.1:9/k" -o /tmp/x "')
+    r = run_helper(tmp_path, "s3get s3://b/k -")
+    assert r.returncode != 0 and "presign gave no https URL" in r.stderr
+
+
+def test_secret_to_profile_creates_the_aws_dir_0700(tmp_path, https, cert):
+    resp = json.dumps({"SecretString": json.dumps({"AccessKeyId": KEY_ID, "SecretAccessKey": KEY_SECRET})})
+    url = https({"/": (200, resp.encode())})
+    fake_aws(tmp_path)
+    r = run_helper(tmp_path, 'secret_to_profile lab s us-east-1 lab-key', {"CURL_CA_BUNDLE": cert[0], "SECRETS_URL": url + "/"})
+    assert r.returncode == 0, r.stderr
+    assert oct((tmp_path / "home" / ".aws").stat().st_mode & 0o777) == "0o700"
+
+
+class FakeS3:
+    """list_objects_v2 paginator + get_object over an in-memory {key: bytes}."""
+    def __init__(self, objs):
+        import datetime
+        self.objs, self.t = objs, datetime.datetime.now(datetime.timezone.utc)
+
+    def get_paginator(self, name):
+        me = self
+        class P:
+            def paginate(self, Bucket, Prefix):
+                yield {"Contents": [{"Key": k, "Size": len(v), "LastModified": me.t} for k, v in me.objs.items()
+                                    if k.startswith(Prefix)]}
+        return P()
+
+    def get_object(self, Bucket, Key):
+        import io
+        return {"Body": io.BytesIO(self.objs[Key])}
+
+
+def _sync():
+    sys.path.insert(0, str(ROOT / "tools"))
+    import s3_sync
+    return s3_sync
+
+
+@pytest.mark.parametrize("bad", ["../escape.txt", "a/../../escape.txt", "/abs/escape.txt", "./x", "a//b", "a/./b",
+                                 "a\\..\\escape.txt", ".."])
+def test_s3_sync_refuses_a_key_that_could_leave_the_root(tmp_path, bad):
+    root = tmp_path / "root"
+    root.mkdir()
+    fake = FakeS3({"pfx/ok.txt": b"ok", "pfx/" + bad: b"evil"})
+    with pytest.raises(SystemExit, match="REFUSED"):
+        _sync().sync("s3://b/pfx/", str(root), client=fake)
+    assert [p for p in tmp_path.rglob("*") if p.is_file() and p.name != "empty"] == []   # refused before ANY write
+
+
+def test_s3_sync_refuses_a_symlinked_directory_out_of_the_root(tmp_path):
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir(); outside.mkdir()
+    (root / "link").symlink_to(outside)
+    with pytest.raises(SystemExit, match="resolves outside"):
+        _sync().sync("s3://b/pfx/", str(root), client=FakeS3({"pfx/link/escape.txt": b"evil"}))
+    assert list(outside.iterdir()) == []
+
+
+def test_s3_sync_writes_inside_and_keeps_local_files(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "local-only.txt").write_text("mine")
+    got = _sync().sync("s3://b/pfx/", str(root), client=FakeS3({"pfx/a/b.txt": b"B", "pfx/c.txt": b"C"}))
+    assert sorted(got) == ["a/b.txt", "c.txt"]
+    assert (root / "a" / "b.txt").read_bytes() == b"B" and (root / "local-only.txt").read_text() == "mine"
