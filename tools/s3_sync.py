@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Download-only sync of an S3 prefix into a local directory over TLS 1.3 only (tracedb.tls), for the places that
+used `aws s3 sync` (the aws CLI offers TLS 1.0-1.3). usage: s3_sync.py s3://bucket/prefix/ DIR [--exclude GLOB ...]
+
+An object is fetched when the local file is missing, its size differs, or the object is newer than the local file
+(the aws s3 sync rule for downloads). Files are written to a temp name and renamed; nothing is deleted locally."""
+import argparse
+import fnmatch
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from tracedb.tls import s3_client  # noqa: E402
+
+
+def plan(objects, root, excludes):
+    """[(key, rel, dest)] for the listed objects ({Key, Size, LastModified}) this sync must download."""
+    out = []
+    for o, rel in objects:
+        if not rel or rel.endswith("/") or any(fnmatch.fnmatch(rel, g) for g in excludes):
+            continue
+        dest = os.path.join(root, rel)
+        try:
+            st = os.stat(dest)
+            if st.st_size == o["Size"] and st.st_mtime >= o["LastModified"].timestamp():
+                continue
+        except FileNotFoundError:
+            pass
+        out.append((o["Key"], rel, dest))
+    return out
+
+
+def sync(src, root, excludes=(), client=None):
+    assert src.startswith("s3://"), "source must be s3://bucket/prefix/"
+    bucket, _, prefix = src[5:].partition("/")
+    c = client or s3_client()
+    objs = []
+    for page in c.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+        objs += [(o, o["Key"][len(prefix):]) for o in page.get("Contents", [])]
+    todo = plan(objs, root, excludes)
+    for key, rel, dest in todo:
+        os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+        tmp = dest + ".s3sync.tmp"
+        body = c.get_object(Bucket=bucket, Key=key)["Body"]
+        with open(tmp, "wb") as f:
+            for chunk in iter(lambda: body.read(1 << 20), b""):
+                f.write(chunk)
+        os.replace(tmp, dest)
+    return [rel for _, rel, _ in todo]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("src")
+    ap.add_argument("dest")
+    ap.add_argument("--exclude", action="append", default=[])
+    a = ap.parse_args(argv)
+    got = sync(a.src, a.dest, a.exclude)
+    print(f"s3_sync: {len(got)} file(s) downloaded into {a.dest}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
