@@ -53,7 +53,7 @@ if not u.startswith("https://") or any(c in u for c in "\"\\\r\n"):
 print("url = \"%s\"" % u)' \
     | curl --tlsv1.3 --proto =https -fsS -K - -o "$2"
 }
-tls13c() {  # aws13 PROFILE SERVICE REGION CURL-ARGS... URL   -> response body on stdout (SigV4 by curl)
+aws13() {  # aws13 PROFILE SERVICE REGION CURL-ARGS... URL   -> response body on stdout (SigV4 by curl)
   local prof=$1 svc=$2 reg=$3; shift 3
   aws configure export-credentials ${prof:+--profile "$prof"} --format process \
     | python3 -c 'import json, sys
