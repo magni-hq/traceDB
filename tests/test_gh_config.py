@@ -83,10 +83,15 @@ def _harvest(monkeypatch, cfg):
     return importlib.import_module("github_harvest")
 
 
-def test_harvest_refuses_without_its_config(monkeypatch, tmp_path):
+def test_harvest_without_config_is_the_organization_only(monkeypatch, tmp_path):
     H = _harvest(monkeypatch, tmp_path / "missing.json")
-    with pytest.raises(SystemExit, match="no config at"):
-        H.load_config()
+    assert H.load_config() == ({"magni-hq": "*"}, [None])                      # None = gh's current login
+
+
+def test_harvest_token_call_uses_the_login_only_when_named(monkeypatch, tmp_path):
+    H = _harvest(monkeypatch, tmp_path / "missing.json")
+    src = (TOOLS / "github_harvest.py").read_text()
+    assert '["gh", "auth", "token"] + (["-u", acct] if acct else [])' in src
 
 
 def test_harvest_reads_accounts_from_its_config(monkeypatch, tmp_path):

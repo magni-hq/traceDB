@@ -11,15 +11,17 @@ HOME = os.path.expanduser("~"); WORK = f"{HOME}/boxharvest/github-20261112"; STA
 LOGS = f"{HOME}/tracedb-work/logs"; MAXKB = 5 * 1024 * 1024
 sys.path.insert(0, f"{HOME}/tracedb-work"); sys.path.insert(0, f"{HOME}/tracedb-work/traceDB")
 
-# Which accounts / repos to harvest and which logins to clone with: machine-local config, never in the public tree.
-# JSON at TRACEDB_GH_HARVEST_CONFIG (default ~/.config/tracedb/github-harvest.json):
+# Which accounts / repos to harvest and which logins to clone with. Default: every repo of the organization magni-hq,
+# cloned with the gh CLI's current login. A machine-local JSON at TRACEDB_GH_HARVEST_CONFIG (default
+# ~/.config/tracedb/github-harvest.json) replaces it:
 #   {"include": {"<owner>": "*" | ["<repo>", ...] | "<repo> <repo> ..."}, "auth_accounts": ["<login>", ...]}
 CONFIG = os.environ.get("TRACEDB_GH_HARVEST_CONFIG", os.path.join(HOME, ".config", "tracedb", "github-harvest.json"))
+DEFAULT_INCLUDE = {"magni-hq": "*"}
 
 
 def load_config():
     if not os.path.exists(CONFIG):
-        sys.exit(f"github_harvest: no config at {CONFIG} (set TRACEDB_GH_HARVEST_CONFIG); nothing harvested")
+        return dict(DEFAULT_INCLUDE), [None]                                    # None = gh's current login
     c = json.load(open(CONFIG))
     inc = {o: (v.split() if isinstance(v, str) and v != "*" else v) for o, v in (c.get("include") or {}).items()}
     acc = list(c.get("auth_accounts") or [])
@@ -56,7 +58,7 @@ def one(r):
     os.makedirs(d, exist_ok=True); mir = f"{WORK}/mirror/{o}__{n}.git"; shutil.rmtree(mir, ignore_errors=True)
     meta = {"repo": full, "fork": r["fork"], "private": r.get("priv", r.get("private"))}
     for acct in load_config()[1]:
-        tok = sh(["gh", "auth", "token", "-u", acct]).stdout.strip()
+        tok = sh(["gh", "auth", "token"] + (["-u", acct] if acct else [])).stdout.strip()
         c = subprocess.run(["git", "-c", "credential.helper=", "-c", f"http.extraheader=Authorization: Basic " + __import__("base64").b64encode(f"x-access-token:{tok}".encode()).decode(),
                             "clone", "--mirror", "-q", f"https://github.com/{full}.git", mir], capture_output=True, text=True)
         if c.returncode == 0: break
