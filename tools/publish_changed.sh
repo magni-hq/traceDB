@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# publish_changed.sh -- run by ops-publish.timer on pb-orch every 10 min: republish the ops runbook and the user's
+# publish_changed.sh -- run by ops-publish.timer on the ops host every 10 min: republish the ops runbook and the user's
 # memory (tools/publish_ops.py) to traceDB + the ontology when their source pages changed since the last publish.
 # Sources: ~/tracedb-work/ops/<topic>/README.md, ~/tracedb-work/memory/laptop/*.md (pushed by the laptop's
 # memory-push.timer). Takes the team ingest lock (ops/tracedb-ingest). Idempotent; a failed publish retries next run.
@@ -23,7 +23,7 @@ for root in ops memory; do
   # changes the digest too, so it costs one extra (idempotent) publish, never a missed one.
   dig="$dig-$(served "$root")"
   if [ "$dig" = "$(cat "$STATE/$root.digest" 2>/dev/null)" ]; then echo "$root: unchanged"; continue; fi
-  out=$(flock -w 3500 /home/jerry/pb-intel/.ingest.lock timeout -k 30 900 $PY "$TOOL" --root "$root" 2>&1); st=$?
+  out=$(flock -w 3500 $HOME/pb-intel/.ingest.lock timeout -k 30 900 $PY "$TOOL" --root "$root" 2>&1); st=$?
   printf '%s\n' "$out" | grep -v 'README.md: '
   if [ $st = 0 ]; then
     # the local half as read before the publish (an edit made meanwhile, or a page the guard pulled, makes the next
@@ -38,7 +38,7 @@ T=~/tracedb-work/laptop/claude-projects
 if [ -d "$T" ]; then
   stamp="$STATE/transcripts.stamp"; next="$STATE/transcripts.next"; touch "$next"
   if [ ! -f "$stamp" ] || [ -n "$(find "$T" -type f -newer "$stamp" -print -quit)" ]; then
-    if flock -w 3500 /home/jerry/pb-intel/.ingest.lock timeout -k 30 1800 $PY ~/code/traceDB/tools/ingest.py "$T=traces/claude-code/wsl-jerry/" | tail -2; then
+    if flock -w 3500 $HOME/pb-intel/.ingest.lock timeout -k 30 1800 $PY ~/code/traceDB/tools/ingest.py "$T=traces/claude-code/wsl-jerry/" | tail -2; then
       mv "$next" "$stamp"; echo "transcripts: ingested $(date -u +%FT%TZ)"
     else
       echo "transcripts: ingest failed"; rc=1

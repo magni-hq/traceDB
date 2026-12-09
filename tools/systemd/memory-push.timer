@@ -1,5 +1,5 @@
 [Unit]
-Description=Push the laptop's Claude memory to pb-orch every 10 minutes
+Description=Push the laptop's Claude memory to the ops host every 10 minutes
 [Timer]
 OnBootSec=3min
 OnUnitActiveSec=10min
