@@ -35,3 +35,46 @@ def test_registry_replaces_the_manifest_list(monkeypatch):
                                         "b: P1 rsi=x 1/2 seats live, status 0.5 h old: b: shipped the thing"]
     r = {"question": "q", "query": "q", "timing": {"total": 0}, "hits": [], "live": out}
     assert "active lanes by priority (2 of 3 governed; live via local, age unknown):" in ask.render(r)
+
+
+def test_setting_reads_the_env_file_when_the_process_lacks_it(tmp_path, monkeypatch):
+    f = tmp_path / "env"
+    f.write_text('export TRACEDB_OPS_HOST="ops-a"\nTRACEDB_OPS_LANES_DIR=/srv/lanes\n')
+    monkeypatch.setenv("TRACEDB_ENV_FILE", str(f))
+    monkeypatch.delenv("TRACEDB_OPS_HOST", raising=False)
+    monkeypatch.delenv("TRACEDB_OPS_LANES_DIR", raising=False)
+    assert ask._setting("TRACEDB_OPS_HOST") == "ops-a"
+    assert ask._setting("TRACEDB_OPS_LANES_DIR") == "/srv/lanes"
+    monkeypatch.setenv("TRACEDB_OPS_HOST", "ops-b")
+    assert ask._setting("TRACEDB_OPS_HOST") == "ops-b"
+    assert ask._setting("TRACEDB_NOT_SET_ANYWHERE") == ""
+
+
+def test_no_live_host_skips_ssh(monkeypatch):
+    import subprocess
+    monkeypatch.setattr(ask, "LIVE_HOST", "")
+    monkeypatch.setattr(ask, "LIVE_DIR", "/srv/lanes")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(AssertionError("ran a command")))
+    got, how = ask._live_fetch()
+    assert got == {} and how == "no live host set (TRACEDB_OPS_HOST + TRACEDB_OPS_LANES_DIR)"
+
+
+def test_live_fetch_uses_the_configured_host_and_dir(monkeypatch):
+    import subprocess, types
+    seen = {}
+
+    def run(cmd, **k):
+        seen["cmd"] = cmd
+        return types.SimpleNamespace(stdout='@@lanes\n{"lanes": []}\n@@stallwatch\n{"units": []}\n')
+    monkeypatch.setattr(ask, "LIVE_HOST", "ops-a")
+    monkeypatch.setattr(ask, "LIVE_DIR", "/srv/my lanes")
+    monkeypatch.setattr(subprocess, "run", run)
+    got, how = ask._live_fetch()
+    assert how == "ssh ops-a" and got == {"lanes": {"lanes": []}, "stallwatch": {"units": []}}
+    assert seen["cmd"][:6] == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "ops-a"]
+    assert seen["cmd"][6].startswith("set -e; cd '/srv/my lanes'; ")
+    assert "lanes.py --host ops-a --out" in seen["cmd"][6]
+
+
+def test_live_sh_keeps_a_home_relative_dir_expandable():
+    assert ask._live_sh("ops-a", "~/lanes x").startswith("set -e; cd ~/'lanes x'; ")

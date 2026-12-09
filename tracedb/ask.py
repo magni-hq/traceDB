@@ -67,7 +67,35 @@ def plain_query(text: str) -> str:
 # each shown with its age. Exact live state still needs the ops host itself (ops/stallwatch, ops/pb-team).
 LIVE_WORDS = {"running", "now", "currently", "live", "stuck", "status", "alive", "idle", "active", "stopped", "dead",
               "busy", "hung", "stalled", "down", "up"}
-LIVE = {"registry": "rsi/registry/registry.json", "lanes": "rsi/lanes/pb-orch.json", "stallwatch": "rsi/stallwatch/status.json", "ec2": "rsi/reaper/ec2/status.json"}
+
+
+def _setting(key: str) -> str:
+    """A deployment setting: the process environment, else ~/.config/tracedb/env (the `tracedb` wrapper runs ask
+    in-process without sourcing that file). Host names and paths live there, never in this public code."""
+    v = os.environ.get(key)
+    if v is None:
+        f = os.environ.get("TRACEDB_ENV_FILE") or os.path.expanduser("~/.config/tracedb/env")
+        try:
+            with open(f, encoding="utf-8") as fh:
+                lines = fh.read().splitlines()
+        except (OSError, UnicodeDecodeError):
+            lines = []
+        for l in lines:   # the last KEY=value line wins, as when the file is sourced
+            l = l.strip()
+            l = l[7:].lstrip() if l.startswith("export ") else l
+            k, eq, val = l.partition("=")
+            if eq and k == key:
+                val = val.strip()
+                v = val[1:-1] if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"" else val
+    return (v or "").strip()
+
+
+# TRACEDB_OPS_HOST: the ssh alias of the ops host, which runs the lanes (also the name of its lane snapshot);
+# TRACEDB_OPS_LANES_DIR: the lane code checkout on that host, e.g. ~/<repo> (it must hold lab/rsi-vis/lanes.py).
+LIVE_HOST = _setting("TRACEDB_OPS_HOST")
+LIVE_DIR = _setting("TRACEDB_OPS_LANES_DIR")
+LIVE = {"registry": "rsi/registry/registry.json", "stallwatch": "rsi/stallwatch/status.json", "ec2": "rsi/reaper/ec2/status.json",
+        **({"lanes": f"rsi/lanes/{LIVE_HOST}.json"} if LIVE_HOST else {})}
 
 
 def _age(ts: str) -> str:
@@ -80,12 +108,15 @@ def _age(ts: str) -> str:
         return "age unknown"
 
 
-LIVE_HOST = os.environ.get("TRACEDB_ASK_LIVE_HOST", "pb-orch")
 # run where the lanes live: the lane registry (0.06 s) and stallwatch's own status file, both read fresh
-_LIVE_SH = ("set -e; cd ~/rsi-system; mkdir -p ~/.cache/ask-live; "
-            "python3 lab/rsi-vis/lanes.py --host pb-orch --out ~/.cache/ask-live/lanes.json >/dev/null; "
+def _live_sh(host: str, d: str) -> str:
+    import shlex
+    return (f"set -e; cd {shlex.quote(d) if not d.startswith('~/') else '~/' + shlex.quote(d[2:])}; mkdir -p ~/.cache/ask-live; "
+            f"python3 lab/rsi-vis/lanes.py --host {shlex.quote(host)} --out ~/.cache/ask-live/lanes.json >/dev/null; "
             "echo @@lanes; cat ~/.cache/ask-live/lanes.json; echo; echo @@stallwatch; cat ~/.local/state/stallwatch/status.json; "
             "echo; echo @@registry; cat ~/rsi-vis-data/registry.json 2>/dev/null || true")
+
+
 # the governed lane registry (team, priority, status, seats, newest status line), built every 5 min next to the lanes.
 # When present it replaces the raw lane-manifest list, which also holds every finished or parked manifest.
 REGISTRY_ROWS = 40
@@ -97,10 +128,13 @@ def _live_fetch() -> tuple[dict, str]:
     import json as _j, subprocess
     if os.environ.get("TRACEDB_ASK_LIVE", "1") == "0":
         return {}, "off"
+    if not (LIVE_HOST and LIVE_DIR):
+        return {}, "no live host set (TRACEDB_OPS_HOST + TRACEDB_OPS_LANES_DIR)"
     here = os.path.exists(os.path.expanduser("~/.local/state/stallwatch/status.json")) and \
-        os.path.exists(os.path.expanduser("~/rsi-system/lab/rsi-vis/lanes.py"))
-    cmd = ["bash", "-c", _LIVE_SH] if here else \
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", LIVE_HOST, _LIVE_SH]
+        os.path.exists(os.path.join(os.path.expanduser(LIVE_DIR), "lab/rsi-vis/lanes.py"))
+    sh = _live_sh(LIVE_HOST, LIVE_DIR)
+    cmd = ["bash", "-c", sh] if here else \
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", LIVE_HOST, sh]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
     except Exception as e:

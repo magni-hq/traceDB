@@ -4,7 +4,12 @@
 #   transcripts -> ~/tracedb-work/laptop/claude-projects/ -> traceDB traces/claude-code/wsl-jerry/ (redacted by tools/ingest.py)
 # The laptop is volatile (ops/laptop-volatile): nothing may live only here.
 set -euo pipefail
+# TRACEDB_OPS_HOST (the ops host's ssh alias) comes from the environment or ~/.config/tracedb/env.
+H=${TRACEDB_OPS_HOST:-$(sed -n 's/^\(export \)\{0,1\}TRACEDB_OPS_HOST=//p' "$HOME/.config/tracedb/env" 2>/dev/null | tail -1)}
+H=${H%\"}; H=${H#\"}
+[ -n "$H" ] || { echo "memory_push: set TRACEDB_OPS_HOST (env or ~/.config/tracedb/env)" >&2; exit 2; }
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
-rsync -a --delete -e "$SSH" "$HOME/.claude/projects/-home-jerry/memory/" pb-orch:tracedb-work/memory/laptop/
-$SSH pb-orch "mkdir -p ~/tracedb-work/laptop/claude-projects ~/tracedb-work/logs"
-exec rsync -a -e "$SSH" "$HOME/.claude/projects/" pb-orch:tracedb-work/laptop/claude-projects/
+MEM="$HOME/.claude/projects/$(printf '%s' "$HOME" | tr / -)/memory/"   # Claude's project dir for $HOME
+rsync -a --delete -e "$SSH" "$MEM" "$H:tracedb-work/memory/laptop/"
+$SSH "$H" "mkdir -p ~/tracedb-work/laptop/claude-projects ~/tracedb-work/logs"
+exec rsync -a -e "$SSH" "$HOME/.claude/projects/" "$H:tracedb-work/laptop/claude-projects/"

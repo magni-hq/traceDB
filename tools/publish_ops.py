@@ -6,7 +6,7 @@ the user's Claude memory to traceDB and the ontology, so every session on every 
 Sources (private, never in this repo):
   ops     one README.md per topic under $OPS_DIR (default ~/tracedb-work/ops/<topic>/README.md) -> ops/<topic>/README.md
   memory  one <name>.md per memory under $MEMORY_DIR (default ~/tracedb-work/memory/laptop, a copy of the laptop's
-          ~/.claude/projects/-home-jerry/memory pushed by its memory-push timer) -> memory/<name>/README.md
+          ~/.claude/projects/<home dir>/memory pushed by its memory-push timer) -> memory/<name>/README.md
 Each page is redacted, put in the main store and becomes ontology node <root>/<topic> (kind ops|memory) through
 ontolagni's overlay protocol (overlays/<root>.jsonl, compare-and-swap on ontology.jsonl, every $ONTOLOGY_DESTS).
 The node's summary is the page's first lines (a memory's frontmatter description first); its `text` holds the page
