@@ -291,11 +291,15 @@ class Store:
         return self.db.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
 
     # ----------------------------------------------------------------- write
+    def redactor(self):
+        """redact.for_store for this store (a Store built directly has no .spec: its backend's is used)."""
+        return _redact.for_store(getattr(self, "spec", None) or getattr(self.b, "spec", None))
+
     def put(self, items: Iterable[tuple[str, "bytes | str", Optional[dict]]], retries: int = 20) -> dict:
         """items: (path, bytes | local-file-path, meta). Idempotent: same path+content is a no-op."""
         # None when off or for the vault store (credentials are stored byte-exact); raises (nothing written) when
         # configured but broken, or when off and this is the main store (opened by spec or built on its backend)
-        red = _redact.for_store(getattr(self, "spec", None) or getattr(self.b, "spec", None))  # a Store built directly has no .spec
+        red = self.redactor()
         rstat = {"items": 0, "terms": 0, "binary_kept": 0}
         extra = {"redact": rstat} if red else {}
         self.sync()
