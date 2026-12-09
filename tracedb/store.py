@@ -15,6 +15,7 @@ from typing import Iterable, Optional
 
 from .backend import Backend, CASConflict, LocalBackend, S3Backend
 from . import codec as C
+from . import redact as _redact
 
 log = logging.getLogger("tracedb.store")
 
@@ -292,6 +293,7 @@ class Store:
     # ----------------------------------------------------------------- write
     def put(self, items: Iterable[tuple[str, "bytes | str", Optional[dict]]], retries: int = 20) -> dict:
         """items: (path, bytes | local-file-path, meta). Idempotent: same path+content is a no-op."""
+        red = _redact.load()  # None when off; raises (nothing written) when configured but broken
         self.sync()
         known = {}
         todo = []
@@ -299,6 +301,9 @@ class Store:
             if isinstance(data, str):
                 with open(data, "rb") as f:
                     data = f.read()
+            if red and _redact.applies(path):
+                path, _ = red.text(path)
+                data, _ = red.data(data)
             h = _sha(data)
             row = self.db.execute("SELECT sha,size,exts,meta FROM entries WHERE path=?", (path,)).fetchone()
             if row and row[0] == h:

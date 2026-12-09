@@ -1,0 +1,105 @@
+"""Term redaction applied by Store.put to every text write: a configured list of terms becomes a stable alias.
+
+Off unless TRACEDB_REDACT_TERMS names a terms file. The file lives outside this repo; this module holds no terms.
+  TRACEDB_REDACT_TERMS         path: one term per line (text after a TAB is ignored), '#' comments
+  TRACEDB_REDACT_TERMS_SHA     optional sha256 pin of that file
+  TRACEDB_REDACT_PATTERNS      optional path: '<id>\\t<regex>' per line; group 1 (or the whole match) is aliased
+  TRACEDB_REDACT_PATTERNS_SHA  optional sha256 pin of that file
+  TRACEDB_REDACT_ALIAS         alias prefix (default 'redacted-'); alias = prefix + sha256(term.lower())[:8]
+Fail closed: when TRACEDB_REDACT_TERMS is set but the file is missing, unreadable, off its pin or empty (or a pattern does
+not compile), load() raises RedactConfigError and Store.put writes nothing.
+A term matches case-insensitively at a word boundary or a lower->Upper CamelCase transition on each side. Data that looks
+binary (a NUL in the first 8 KiB) is left as is; text is handled with surrogateescape, so bytes around a match are kept.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+from typing import Optional
+
+SNIFF = 8192
+
+
+class RedactConfigError(RuntimeError):
+    pass
+
+
+class Redactor:
+    def __init__(self, rxs: list, prefix: str):
+        self.rxs, self.prefix = rxs, prefix
+
+    def alias(self, term: str) -> str:
+        return self.prefix + hashlib.sha256(term.lower().encode()).hexdigest()[:8]
+
+    def text(self, s: str) -> tuple[str, int]:
+        n = 0
+        for rx in self.rxs:
+            s, k = rx.subn(lambda m: self.alias(m.group(1) if rx.groups else m.group(0)), s)
+            n += k
+        return s, n
+
+    def data(self, b: bytes) -> tuple[bytes, int]:
+        if b"\0" in b[:SNIFF]:
+            return b, 0
+        s, n = self.text(b.decode("utf-8", "surrogateescape"))
+        return (s.encode("utf-8", "surrogateescape"), n) if n else (b, 0)
+
+
+def term_regex(terms: list[str]) -> re.Pattern:
+    alt = "|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True))
+    return re.compile(r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))((?i:" + alt + r"))(?:(?![A-Za-z0-9])|(?<=[a-z])(?=[A-Z]))")
+
+
+def _read_pinned(path: str, pin_env: str) -> str:
+    try:
+        raw = open(path, "rb").read()
+    except OSError as e:
+        raise RedactConfigError(f"redact: cannot read {path} ({e.__class__.__name__}); refusing to write (fail closed)")
+    pin = os.environ.get(pin_env, "").strip().lower()
+    if pin and hashlib.sha256(raw).hexdigest() != pin:
+        raise RedactConfigError(f"redact: {path} does not match {pin_env}; refusing to write (fail closed)")
+    return raw.decode("utf-8")
+
+
+_cache: dict = {}
+
+
+def load() -> Optional[Redactor]:
+    """The configured Redactor, None when redaction is off. Cached per (file, size, mtime)."""
+    tp = os.environ.get("TRACEDB_REDACT_TERMS", "").strip()
+    if not tp:
+        return None
+    pp = os.environ.get("TRACEDB_REDACT_PATTERNS", "").strip()
+    try:
+        key = tuple((p, os.stat(p).st_size, os.stat(p).st_mtime_ns) for p in (tp, pp) if p)
+    except OSError as e:
+        raise RedactConfigError(f"redact: cannot stat a redaction file ({e.__class__.__name__}); refusing to write (fail closed)")
+    key += (os.environ.get("TRACEDB_REDACT_TERMS_SHA"), os.environ.get("TRACEDB_REDACT_PATTERNS_SHA"),
+            os.environ.get("TRACEDB_REDACT_ALIAS"))
+    if key in _cache:
+        return _cache[key]
+    terms = [l.split("\t", 1)[0].strip() for l in _read_pinned(tp, "TRACEDB_REDACT_TERMS_SHA").splitlines()
+             if l.strip() and not l.startswith("#")]
+    terms = [t for t in terms if t]
+    if not terms:
+        raise RedactConfigError(f"redact: {tp} has no terms; refusing to write (an empty list is never 'nothing to redact')")
+    rxs = [term_regex(terms)]
+    if pp:
+        for l in _read_pinned(pp, "TRACEDB_REDACT_PATTERNS_SHA").splitlines():
+            if not l.strip() or l.startswith("#"):
+                continue
+            pid, _, rx = l.partition("\t")
+            try:
+                rxs.append(re.compile(rx))
+            except re.error:
+                raise RedactConfigError(f"redact: pattern {pid.strip()!r} does not compile; refusing to write (fail closed)")
+    r = Redactor(rxs, os.environ.get("TRACEDB_REDACT_ALIAS", "redacted-"))
+    _cache.clear()
+    _cache[key] = r
+    return r
+
+
+def applies(path: str) -> bool:
+    """Index generations are binary SQLite built from already-redacted text; never rewrite them."""
+    return not path.startswith("index/")
