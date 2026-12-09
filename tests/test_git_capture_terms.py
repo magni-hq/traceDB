@@ -49,6 +49,9 @@ def repo_with(tmp_path, where):
     elif where == "binattr":  # .gitattributes marks it binary: plain `log -p` prints only "Binary files differ"
         (r / ".gitattributes").write_text("*.txt binary\n"); (r / "a.txt").write_text("zorblax\n")
         git(r, "add", "."); git(r, "commit", "-q", "-m", "plain 2")
+    elif where == "textconv":  # a diff driver that hides the text: log -p shows its output, not the file
+        (r / ".gitattributes").write_text("*.txt diff=hide\n"); git(r, "config", "diff.hide.textconv", "true")
+        (r / "a.txt").write_text("zorblax\n"); git(r, "add", "."); git(r, "commit", "-q", "-m", "plain 2")
     elif where == "realbinary":
         (r / "d.bin").write_bytes(b"\0\x01 Zorblax \0"); git(r, "add", "d.bin"); git(r, "commit", "-q", "-m", "plain 2")
     elif where == "committer":  # the default log format shows only the author
@@ -70,7 +73,7 @@ def run_capture(gc, tmp_path, r):
     return res, st, vt, blobs
 
 
-@pytest.mark.parametrize("where", ["message", "diff", "ref", "tag", "merge", "binattr", "realbinary", "committer"])
+@pytest.mark.parametrize("where", ["message", "diff", "ref", "tag", "merge", "binattr", "textconv", "realbinary", "committer"])
 def test_history_with_a_term_goes_to_the_vault(gc, tmp_path, where):
     res, st, vt, blobs = run_capture(gc, tmp_path, repo_with(tmp_path, where))
     assert res["scan_hits"] > 0 and res["bundle_location"] == "vault"

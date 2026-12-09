@@ -122,9 +122,10 @@ def scan_history(repo, secs):
     hits = count(sh(["git", "-C", repo, "for-each-ref", "--format=%(refname)%0a%(contents)"], text=False))  # + tag messages
     if hits:
         return hits
-    # --text: files marked binary (.gitattributes or NUL bytes); --format=fuller: the committer too, not only the author
-    p = subprocess.Popen(["git", "-C", repo, "log", "--all", "-p", "--cc", "--text", "--format=fuller", "--no-color",
-                          "--no-ext-diff"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    # --text: files marked binary (.gitattributes or NUL bytes); --format=fuller: the committer too, not only the author;
+    # --no-textconv/--no-ext-diff: raw bytes, whatever diff drivers the repo or host git config sets up
+    p = subprocess.Popen(["git", "-C", repo, "log", "--all", "-p", "--cc", "--text", "--format=fuller", "--no-textconv",
+                          "--no-ext-diff", "--no-color"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     t0 = time.time(); tail = b""
     while True:
         chunk = p.stdout.read(4 << 20)
