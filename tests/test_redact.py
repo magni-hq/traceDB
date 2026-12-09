@@ -260,3 +260,16 @@ def test_default_user_marker_fails_closed(st, tmp_path, monkeypatch):
     user.unlink()
     st.put([("a.txt", b"Zorblax", None)])
     assert st.read("a.txt") == b"Zorblax"
+
+
+def test_env_file_export_line_is_read(st, tmp_path, monkeypatch):
+    """'export KEY=...' lines count: a wrong pin on one must refuse, not be skipped (pin silently dropped)."""
+    _bare(monkeypatch)
+    t = tmp_path / "terms.txt"
+    t.write_text("Zorblax\n")
+    env = tmp_path / "env"
+    env.write_text(f"TRACEDB_REDACT_TERMS={t}\nexport TRACEDB_REDACT_TERMS_SHA={'0' * 64}\n")
+    monkeypatch.setenv("TRACEDB_ENV_FILE", str(env))
+    with pytest.raises(redact.RedactConfigError):
+        st.put([("z.txt", b"plain", None)])
+    assert st.locate("z.txt") is None
