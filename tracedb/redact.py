@@ -1,6 +1,9 @@
 """Term redaction applied by Store.put to every text write: a configured list of terms becomes a stable alias.
 
 Off unless TRACEDB_REDACT_TERMS names a terms file. The file lives outside this repo; this module holds no terms.
+When TRACEDB_REDACT_TERMS is not in the process environment, the five TRACEDB_REDACT_* settings are read from the
+tracedb env file ($TRACEDB_ENV_FILE, default ~/.config/tracedb/env), so a caller that never sourced it (a bare systemd
+unit) still redacts. All five come from one source, never a mix. An env file that exists but cannot be read fails closed.
   TRACEDB_REDACT_TERMS         path: one term per line (text after a TAB is ignored), '#' comments
   TRACEDB_REDACT_TERMS_SHA     optional sha256 pin of that file
   TRACEDB_REDACT_PATTERNS      optional path: '<id>\\t<regex>' per line; group 1 (or the whole match) is aliased
@@ -60,42 +63,70 @@ def term_regex(terms: list[str]) -> re.Pattern:
     return re.compile(r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))((?i:" + alt + r"))(?:(?![A-Za-z0-9])|(?<=[a-z])(?=[A-Z]))")
 
 
-def _read_pinned(path: str, pin_env: str) -> str:
+def _read_pinned(path: str, pin: Optional[str]) -> str:
     try:
         raw = open(path, "rb").read()
     except OSError as e:
         raise RedactConfigError(f"redact: cannot read {path} ({e.__class__.__name__}); refusing to write (fail closed)")
-    pin = os.environ.get(pin_env, "").strip().lower()
+    pin = (pin or "").strip().lower()
     if pin and hashlib.sha256(raw).hexdigest() != pin:
-        raise RedactConfigError(f"redact: {path} does not match {pin_env}; refusing to write (fail closed)")
+        raise RedactConfigError(f"redact: {path} does not match its sha256 pin; refusing to write (fail closed)")
     return raw.decode("utf-8")
 
 
 _cache: dict = {}
+_KEYS = ("TRACEDB_REDACT_TERMS", "TRACEDB_REDACT_TERMS_SHA", "TRACEDB_REDACT_PATTERNS", "TRACEDB_REDACT_PATTERNS_SHA",
+         "TRACEDB_REDACT_ALIAS")
+
+
+def _settings() -> dict:
+    """The TRACEDB_REDACT_* settings: from the process environment when it names a terms file, else from the env file
+    (shell KEY=VALUE lines; 'export ', quotes and $HOME / ~ in a value are handled)."""
+    if os.environ.get("TRACEDB_REDACT_TERMS", "").strip():
+        return {k: os.environ.get(k) for k in _KEYS}
+    path = os.environ.get("TRACEDB_ENV_FILE") or os.path.expanduser("~/.config/tracedb/env")
+    try:
+        raw = open(path, encoding="utf-8").read()
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError) as e:
+        raise RedactConfigError(f"redact: cannot read the env file ({e.__class__.__name__}); refusing to write (fail closed)")
+    out = {}
+    for l in raw.splitlines():
+        l = l.strip()
+        if l.startswith("export "):
+            l = l[7:].lstrip()
+        k, eq, v = l.partition("=")
+        if eq and k in _KEYS:
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1]
+            out[k] = os.path.expanduser(v.replace("${HOME}", "~").replace("$HOME", "~")) if v.startswith(("~", "$HOME", "${HOME}")) else v
+    return out
 
 
 def load() -> Optional[Redactor]:
     """The configured Redactor, None when redaction is off. Cached per (file, size, mtime)."""
-    tp = os.environ.get("TRACEDB_REDACT_TERMS", "").strip()
+    cfg = _settings()
+    tp = (cfg.get("TRACEDB_REDACT_TERMS") or "").strip()
     if not tp:
         return None
-    pp = os.environ.get("TRACEDB_REDACT_PATTERNS", "").strip()
+    pp = (cfg.get("TRACEDB_REDACT_PATTERNS") or "").strip()
     try:
         key = tuple((p, os.stat(p).st_size, os.stat(p).st_mtime_ns) for p in (tp, pp) if p)
     except OSError as e:
         raise RedactConfigError(f"redact: cannot stat a redaction file ({e.__class__.__name__}); refusing to write (fail closed)")
-    key += (os.environ.get("TRACEDB_REDACT_TERMS_SHA"), os.environ.get("TRACEDB_REDACT_PATTERNS_SHA"),
-            os.environ.get("TRACEDB_REDACT_ALIAS"))
+    key += (cfg.get("TRACEDB_REDACT_TERMS_SHA"), cfg.get("TRACEDB_REDACT_PATTERNS_SHA"), cfg.get("TRACEDB_REDACT_ALIAS"))
     if key in _cache:
         return _cache[key]
-    terms = [l.split("\t", 1)[0].strip() for l in _read_pinned(tp, "TRACEDB_REDACT_TERMS_SHA").splitlines()
+    terms = [l.split("\t", 1)[0].strip() for l in _read_pinned(tp, cfg.get("TRACEDB_REDACT_TERMS_SHA")).splitlines()
              if l.strip() and not l.startswith("#")]
     terms = [t for t in terms if t]
     if not terms:
         raise RedactConfigError(f"redact: {tp} has no terms; refusing to write (an empty list is never 'nothing to redact')")
     rxs = [term_regex(terms)]
     if pp:
-        for l in _read_pinned(pp, "TRACEDB_REDACT_PATTERNS_SHA").splitlines():
+        for l in _read_pinned(pp, cfg.get("TRACEDB_REDACT_PATTERNS_SHA")).splitlines():
             if not l.strip() or l.startswith("#"):
                 continue
             pid, _, rx = l.partition("\t")
@@ -103,7 +134,7 @@ def load() -> Optional[Redactor]:
                 rxs.append(re.compile(rx))
             except re.error:
                 raise RedactConfigError(f"redact: pattern {pid.strip()!r} does not compile; refusing to write (fail closed)")
-    r = Redactor(rxs, os.environ.get("TRACEDB_REDACT_ALIAS", "redacted-"), tuple(terms))
+    r = Redactor(rxs, cfg.get("TRACEDB_REDACT_ALIAS") or "redacted-", tuple(terms))
     _cache.clear()
     _cache[key] = r
     return r
