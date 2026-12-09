@@ -50,9 +50,19 @@ def test_non_utf8_bytes_kept_around_a_match(st, terms):
 
 
 def test_binary_and_index_untouched(st, terms):
-    st.put([("blob.bin", b"\0\0Zorblax", None), ("index/v3/g-zorblax.sqlite", b"Zorblax", None)])
+    gen = "index/v3/g-b1765000000-0123456789ab"
+    st.put([("blob.bin", b"\0\0Zorblax", None), (gen + ".sqlite", b"Zorblax", None), (gen + ".files", b"x\tZorblax", None),
+            ("index/v3/MANIFEST.json", b'{"lo": "Zorblax"}', None)])
     assert st.read("blob.bin") == b"\0\0Zorblax"
-    assert st.read("index/v3/g-zorblax.sqlite") == b"Zorblax"
+    assert st.read(gen + ".sqlite") == b"Zorblax"
+    assert st.read(gen + ".files") == b"x\tZorblax"
+    assert st.read("index/v3/MANIFEST.json") == b'{"lo": "Zorblax"}'
+
+
+def test_other_keys_under_index_are_redacted(st, terms):
+    st.put([("index/notes.md", b"Zorblax", None), ("index/v3/g-zorblax.sqlite", b"Zorblax", None)])
+    assert st.read("index/notes.md") == alias("zorblax").encode()
+    assert st.read(f"index/v3/g-{alias('zorblax')}.sqlite") == alias("zorblax").encode()
 
 
 def test_alias_prefix_and_patterns(st, terms, tmp_path, monkeypatch):

@@ -105,6 +105,11 @@ def load() -> Optional[Redactor]:
     return r
 
 
+# Keys the index writes (index.py _publish/build): SQLite gens, their zlib .files state, the manifest, the legacy file.
+_INDEX_KEY = re.compile(r"index/(?:fts\.sqlite|v3/MANIFEST\.json|v3/g-[a-z]\d+-[0-9a-f]{12}\.(?:sqlite|files))")
+
+
 def applies(path: str) -> bool:
-    """Index generations are binary SQLite built from already-redacted text; never rewrite them."""
-    return not path.startswith("index/")
+    """False only for the index's own keys (built from already-redacted text; a zlib .files blob need not hold a NUL,
+    so rewriting it could corrupt it). Any other key under index/ is redacted like everything else."""
+    return not _INDEX_KEY.fullmatch(path)
