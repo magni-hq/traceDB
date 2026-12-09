@@ -43,10 +43,15 @@ class RedactConfigError(RuntimeError):
 class Redactor:
     def __init__(self, rxs: list, prefix: str, terms: tuple = ()):
         self.rxs, self.prefix, self.terms = rxs, prefix, tuple(t.lower() for t in terms)
+        # a multi-word term also matches its words with other separators (term_regex), so the cheap pre-test looks
+        # for the first word only; every written form maps to the alias of the term as listed
+        self.needles = tuple(term_words(t)[0] if term_words(t) else t for t in self.terms)
+        self.canon = {_squash(t): t for t in self.terms}
         self.fast = bool(self.terms) and all(t.isascii() for t in terms)  # substring test is exact only ASCII-to-ASCII
 
     def alias(self, term: str) -> str:
-        return self.prefix + hashlib.sha256(term.lower().encode()).hexdigest()[:8]
+        term = self.canon.get(_squash(term), term.lower())
+        return self.prefix + hashlib.sha256(term.encode()).hexdigest()[:8]
 
     def text(self, s: str) -> tuple[str, int]:
         n = 0
@@ -55,7 +60,7 @@ class Redactor:
         # IGNORECASE folds some non-ASCII letters (U+017F long s, U+212A Kelvin) onto ASCII ones that str.lower() does not.
         if self.fast and s.isascii():
             low = s.lower()
-            if not any(t in low for t in self.terms):
+            if not any(t in low for t in self.needles):
                 rxs = rxs[1:]
         for rx in rxs:
             s, k = rx.subn(lambda m: self.alias(m.group(1) if rx.groups else m.group(0)), s)
@@ -69,8 +74,26 @@ class Redactor:
         return (s.encode("utf-8", "surrogateescape"), n) if n else (b, 0)
 
 
+def term_words(term: str) -> list[str]:
+    return [w for w in re.split(r"[\W_]+", term.lower()) if w]
+
+
+def _squash(s: str) -> str:
+    return re.sub(r"[\W_]+", "", s.lower())
+
+
+def _term_alt(term: str) -> str:
+    """A term of 2+ words matches its words joined by any run of 0-3 separators (space, underscore, dot, slash,
+    nothing, ...), not only the separator in the list; a 1-word term matches as written."""
+    w = term_words(term)
+    return SEP.join(map(re.escape, w)) if len(w) > 1 else re.escape(term)
+
+
+SEP = r"[^A-Za-z0-9]{0,3}"
+
+
 def term_regex(terms: list[str]) -> re.Pattern:
-    alt = "|".join(re.escape(t) for t in sorted(terms, key=len, reverse=True))
+    alt = "|".join(_term_alt(t) for t in sorted(terms, key=len, reverse=True))
     return re.compile(r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))((?i:" + alt + r"))(?:(?![A-Za-z0-9])|(?<=[a-z])(?=[A-Z]))")
 
 

@@ -582,3 +582,38 @@ def test_caller_named_vault_in_another_bucket_is_not_the_vault(tmp_path, monkeyp
     assert redact.exempt_store("s3://drop-bkt/x") is False
     with pytest.raises(redact.RedactConfigError, match="unredacted"):
         redact.for_store("s3://drop-bkt/x")
+
+
+MULTI = "Glorp-Vantix"  # a made-up two-word term, listed with a hyphen
+FORMS = ["glorp vantix", "glorp  vantix", "glorp_vantix", "glorpvantix", "glorp.vantix", "glorp/vantix", "glorp-vantix"]
+
+
+@pytest.fixture
+def multi(tmp_path, monkeypatch):
+    p = tmp_path / "terms.txt"
+    p.write_text(f"Zorblax\n{MULTI}\n")
+    monkeypatch.setenv("TRACEDB_REDACT_TERMS", str(p))
+    for k in ("TRACEDB_REDACT_TERMS_SHA", "TRACEDB_REDACT_PATTERNS", "TRACEDB_REDACT_PATTERNS_SHA", "TRACEDB_REDACT_ALIAS"):
+        monkeypatch.delenv(k, raising=False)
+    return redact.load()
+
+
+@pytest.mark.parametrize("form", FORMS + [f.title() for f in FORMS] + ["GlorpVantix", "GLORP - VANTIX"])
+def test_multi_word_term_redacts_every_separator_form_to_one_alias(multi, form):
+    out, n = multi.text(f"call {form} today")
+    assert (out, n) == (f"call {alias(MULTI)} today", 1)
+
+
+@pytest.mark.parametrize("text", ["glorp    vantix", "glorp - - vantix", "vantix glorp", "glorpy vantix",
+                                  "glorp vantixes", "myglorp vantix"])
+def test_multi_word_term_leaves_far_apart_reordered_or_longer_words(multi, text):
+    assert multi.text(text) == (text, 0)
+
+
+def test_one_word_term_is_unchanged_by_the_multi_word_rule(multi):
+    assert multi.text("Zorblax and zorb lax") == (f"{alias('Zorblax')} and zorb lax", 1)
+
+
+def test_multi_word_variant_is_redacted_on_put(st, multi):
+    st.put([("n.md", b"met glorp_vantix ops", None)])
+    assert st.read("n.md") == f"met {alias(MULTI)} ops".encode()
