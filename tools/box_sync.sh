@@ -2,7 +2,7 @@
 # box_sync.sh -- the tracedb autosync cycle for the always-on sync box. Keyless (EC2 instance role via IMDSv2), no Mac dependency.
 # Run by systemd tracedb-sync.timer (every ~30 min). One cycle:
 #   0 self-update (git pull traceDB/ontolagni)      1 Mac inbox -> redacted store + vault + blobs, then ack (sha256) for the Mac
-#   2 pull extra boxes listed in box-pull.txt        3 all GitHub repos (gh_capture, token from the vault)
+#   2 pull extra boxes listed in box-pull.txt        3 GitHub repos (gh_capture; off unless TRACEDB_BOX_GH=1)
 #   4 index update + merge + verify                  5 ontology/wiki rebuild (at most every 1 h, or FORCE_ONTOLOGY=1)
 #   6 heartbeat (S3 health/heartbeat.json) + CloudWatch metric Tracedb/Sync SyncOK (alarm = no datapoint for 3 h)
 # Log: ~/tracedb-work/logs/box-<UTC>.log (last 30 kept). Crash-safe: flock single instance, every step idempotent.
@@ -46,7 +46,10 @@ if [ -f box-pull.txt ]; then
 fi
 
 log "== 3 github"
-if [ -f state/gh.hold ]; then log "held (state/gh.hold: another machine is capturing the same repos)"; else
+# Off by default since 2026-12-09: GitHub capture runs on a box that applies the store's write-time redaction.
+# Set TRACEDB_BOX_GH=1 in ~/.config/tracedb/env to run it here again.
+if [ "${TRACEDB_BOX_GH:-0}" != 1 ]; then log "skipped: GitHub capture runs elsewhere (TRACEDB_BOX_GH!=1)"
+elif [ -f state/gh.hold ]; then log "held (state/gh.hold: another machine is capturing the same repos)"; else
 GHT=$($T --store "$VAULT_STORE" get --max-bytes -1 home/gh-current/hosts.yml 2>/dev/null | python3 -c 'import sys,re;m=re.search(r"oauth_token:\s*(\S+)",sys.stdin.read());print(m.group(1) if m else "")')
 if [ -n "$GHT" ]; then
   export GH_TOKEN=$GHT; unset GHT
