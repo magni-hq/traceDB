@@ -169,13 +169,13 @@ def test_s3get_refuses_a_presign_that_is_not_https(tmp_path):
 
 def test_sts_who_signs_with_the_exported_credentials_and_parses_the_field(tmp_path, https, cert):
     xml = b"<GetCallerIdentityResponse><GetCallerIdentityResult><Arn>arn:aws:sts::1:assumed-role/r/i</Arn>" \
-          b"<Account>618283574049</Account></GetCallerIdentityResult></GetCallerIdentityResponse>"
+          b"<Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>"
     url = https({"/": (200, xml)})
     fake_aws(tmp_path)
     r = run_helper(tmp_path, "sts_who lab us-east-1 Account; sts_who '' us-east-1 Arn",
                    {"CURL_CA_BUNDLE": cert[0], "STS_URL": url + "/"})
     assert r.returncode == 0, r.stderr
-    assert r.stdout.splitlines() == ["618283574049", "arn:aws:sts::1:assumed-role/r/i"]
+    assert r.stdout.splitlines() == ["123456789012", "arn:aws:sts::1:assumed-role/r/i"]
     h = Handler.seen[0]["headers"]
     assert h["Authorization"].startswith(f"AWS4-HMAC-SHA256 Credential={LOGIN_AK}/") and "/us-east-1/sts/aws4_request" in h["Authorization"]
     assert h["x-amz-security-token"] == LOGIN_TOKEN
@@ -245,7 +245,15 @@ def test_s3_sync_offers_tls13_only(tmp_path):
 def test_s3_manifests_offers_tls13_only(tmp_path):
     cap = HelloCapture()
     subprocess.run([sys.executable, str(ROOT / "tools" / "s3_manifests.py"), str(tmp_path / "out")],
-                   env=_py_env(tmp_path, f"https://127.0.0.1:{cap.port}") | {"AWS_PROFILE": "lab"},
+                   env=_py_env(tmp_path, f"https://127.0.0.1:{cap.port}") | {"AWS_PROFILE": "lab", "AWS_ACCOUNT_ID": "123456789012"},
+                   capture_output=True, timeout=60)
+    assert cap.wait() == [TLS13]
+
+
+def test_s3_manifests_account_lookup_offers_tls13_only(tmp_path):
+    cap = HelloCapture()   # no AWS_ACCOUNT_ID: the account comes from STS, which must also hold the TLS 1.3 floor
+    subprocess.run([sys.executable, str(ROOT / "tools" / "s3_manifests.py"), str(tmp_path / "out")],
+                   env=_py_env(tmp_path, "https://127.0.0.1:9") | {"AWS_PROFILE": "lab", "AWS_ENDPOINT_URL_STS": f"https://127.0.0.1:{cap.port}"},
                    capture_output=True, timeout=60)
     assert cap.wait() == [TLS13]
 

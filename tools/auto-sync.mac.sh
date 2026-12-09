@@ -39,7 +39,8 @@ if aws configure list-profiles 2>/dev/null | grep -qx tracedb && AWS_PROFILE=tra
 elif AWS_PROFILE=lab venv/bin/python traceDB/tools/tls13_client.py whoami >/dev/null 2>&1; then export AWS_PROFILE=lab
 else alert "AWS credentials expired/missing: run  aws login --profile lab  (cycle skipped, nothing synced)"; exit 2; fi
 log "profile $AWS_PROFILE"
-export TRACEDB_STORE=s3://tracedb-all-618283574049-us-east-1/store VAULT_STORE=s3://tracedb-vault-618283574049-us-east-1/store
+ACCT=$(venv/bin/python traceDB/tools/tls13_client.py whoami Account) || exit 2   # the stores are named after the account
+export TRACEDB_STORE=s3://tracedb-all-$ACCT-us-east-1/store VAULT_STORE=s3://tracedb-vault-$ACCT-us-east-1/store
 PY=venv/bin/python; T=traceDB/tools; LISTS="srcs.txt srcs2.txt srcs3.txt srcs4.txt"
 STAMP=state/last-sync.stamp; NEWSTAMP=state/new-sync.stamp; touch "$NEWSTAMP"
 

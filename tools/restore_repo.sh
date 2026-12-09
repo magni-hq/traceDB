@@ -7,8 +7,11 @@ set -euo pipefail
 P="${1:?usage: restore_repo.sh repos/<project>[/sub] [dest]}"; P="${P%/}"; P="${P%/.git-bundle}"
 DEST="${2:-./$(basename "$P")}"
 export AWS_PROFILE="${AWS_PROFILE:-lab}"
-MAIN="${TRACEDB_STORE:-s3://tracedb-all-618283574049-us-east-1/store}"
-VAULT="${VAULT_STORE:-s3://tracedb-vault-618283574049-us-east-1/store}"
+if [ -z "${TRACEDB_STORE:-}" ] || [ -z "${VAULT_STORE:-}" ]; then   # default stores are named after the account
+  ACCT=$("${PYTHON:-python3}" "$(dirname "$0")/tls13_client.py" whoami Account) || { echo "restore_repo: AWS identity lookup failed; set TRACEDB_STORE and VAULT_STORE" >&2; exit 2; }
+fi
+MAIN="${TRACEDB_STORE:-s3://tracedb-all-$ACCT-us-east-1/store}"
+VAULT="${VAULT_STORE:-s3://tracedb-vault-$ACCT-us-east-1/store}"
 T="${TRACEDB:-tracedb}"; command -v "$T" >/dev/null || T=~/tracedb-work/venv/bin/tracedb
 B="$P/.git-bundle"; TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 $T --store "$MAIN" get --max-bytes -1 "$B/manifest.json" > "$TMP/manifest.json"

@@ -1,11 +1,11 @@
 #!/bin/bash
 # box_bootstrap.sh -- turn a fresh Ubuntu 24.04 EC2 instance (instance profile tracedb-sync attached) into the tracedb sync box.
 # Idempotent; re-run any time. Run as the default sudo user (ubuntu):
-#   curl --tlsv1.3 -fsSL https://raw.githubusercontent.com/magni-hq/traceDB/main/tools/box_bootstrap.sh | bash     (or from a checkout)
+#   curl --tlsv1.3 -fsSL https://raw.githubusercontent.com/magni-hq/traceDB/main/tools/box_bootstrap.sh | TRACEDB_BUCKET=<main bucket> bash     (or from a checkout)
 # Needs only the instance role (keyless). No secrets, IPs or keys in this file. See docs/SYNC_BOX.md.
 set -euo pipefail
 step() { printf '\n=== %s\n' "$*"; }
-B=tracedb-all-618283574049-us-east-1; W=$HOME/tracedb-work; INBOX=/srv/tracedb-inbox/mac
+B=${TRACEDB_BUCKET:?set TRACEDB_BUCKET to the main store bucket (the ops runbook page for the sync box names it)}; W=$HOME/tracedb-work; INBOX=/srv/tracedb-inbox/mac
 export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}   # presign + STS need it (the bucket's region)
 # --- tls13 helpers: AWS calls over TLS 1.3 only (identical in bootstrap.sh and box_bootstrap.sh) ---
 # aws CLI v2 offers TLS 1.0-1.3 and has no minimum-version setting, so no request goes through it: the CLI only
