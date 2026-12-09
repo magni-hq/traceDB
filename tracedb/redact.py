@@ -29,6 +29,7 @@ class RedactConfigError(RuntimeError):
 class Redactor:
     def __init__(self, rxs: list, prefix: str, terms: tuple = ()):
         self.rxs, self.prefix, self.terms = rxs, prefix, tuple(t.lower() for t in terms)
+        self.fast = bool(self.terms) and all(t.isascii() for t in terms)  # substring test is exact only ASCII-to-ASCII
 
     def alias(self, term: str) -> str:
         return self.prefix + hashlib.sha256(term.lower().encode()).hexdigest()[:8]
@@ -36,9 +37,9 @@ class Redactor:
     def text(self, s: str) -> tuple[str, int]:
         n = 0
         rxs = self.rxs
-        # rxs[0] is the term regex: skip it when no term occurs at all. Only for ASCII text: re's IGNORECASE folds some
-        # non-ASCII letters (U+017F long s, U+212A Kelvin) onto ASCII ones that str.lower() does not.
-        if self.terms and s.isascii():
+        # rxs[0] is the term regex: skip it when no term occurs at all. Only when terms and text are both ASCII: re's
+        # IGNORECASE folds some non-ASCII letters (U+017F long s, U+212A Kelvin) onto ASCII ones that str.lower() does not.
+        if self.fast and s.isascii():
             low = s.lower()
             if not any(t in low for t in self.terms):
                 rxs = rxs[1:]
