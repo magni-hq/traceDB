@@ -244,3 +244,19 @@ def test_required_host_vault_store_still_exempt(tmp_path, monkeypatch):
     v = open_store(vault, cache_dir=str(tmp_path / "cv"))
     v.put([("home/k", b"Zorblax", None)])
     assert v.read("home/k") == b"Zorblax"
+
+
+def test_default_user_marker_fails_closed(st, tmp_path, monkeypatch):
+    """With no override, any default marker (e.g. the user-level one) makes a config-less put refuse."""
+    _bare(monkeypatch)
+    monkeypatch.delenv("TRACEDB_REDACT_REQUIRED_FILE")
+    user = tmp_path / "share" / "require-redaction"
+    user.parent.mkdir()
+    user.write_text("")
+    monkeypatch.setattr(redact, "REQUIRED_MARKERS", (str(tmp_path / "etc-absent"), str(user)))
+    with pytest.raises(redact.RedactConfigError):
+        st.put([("a.txt", b"Zorblax", None)])
+    assert st.locate("a.txt") is None
+    user.unlink()
+    st.put([("a.txt", b"Zorblax", None)])
+    assert st.read("a.txt") == b"Zorblax"
