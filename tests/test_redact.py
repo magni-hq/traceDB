@@ -111,7 +111,7 @@ def test_result_has_no_redact_key_when_off(st, monkeypatch):
 def test_vault_store_is_never_redacted(tmp_path, terms, monkeypatch):
     from tracedb.store import open_store
     vault, other = str(tmp_path / "vault"), str(tmp_path / "other")
-    monkeypatch.setenv("VAULT_STORE", vault + "/")
+    _home_vault(tmp_path, vault + "/")
     v, o = open_store(vault, cache_dir=str(tmp_path / "cv")), open_store(other, cache_dir=str(tmp_path / "co"))
     assert "redact" not in v.put([("home/ssh/zorblax", b"key for Zorblax", None)])
     assert v.read("home/ssh/zorblax") == b"key for Zorblax"
@@ -133,7 +133,7 @@ def test_vault_set_to_main_store_still_redacts(tmp_path, terms, monkeypatch):
     from tracedb.store import open_store
     main = str(tmp_path / "main")
     monkeypatch.setenv("TRACEDB_STORE", main)
-    monkeypatch.setenv("VAULT_STORE", main + "/")
+    _home_vault(tmp_path, main + "/")
     st = open_store(main, cache_dir=str(tmp_path / "c"))
     st.put([("a.txt", b"Zorblax", None)])
     assert st.read("a.txt") == alias("zorblax").encode()
@@ -240,7 +240,7 @@ def test_required_host_vault_store_still_exempt(tmp_path, monkeypatch):
     marker.write_text("")
     monkeypatch.setenv("TRACEDB_REDACT_REQUIRED_FILE", str(marker))
     vault = str(tmp_path / "vault")
-    monkeypatch.setenv("VAULT_STORE", vault)
+    _home_vault(tmp_path, vault)
     v = open_store(vault, cache_dir=str(tmp_path / "cv"))
     v.put([("home/k", b"Zorblax", None)])
     assert v.read("home/k") == b"Zorblax"
@@ -329,6 +329,14 @@ def _main(tmp_path, name="main"):
 def _written(tmp_path, name="main"):
     d = tmp_path / name
     return sorted(p.name for p in d.rglob("*") if p.is_file()) if d.exists() else []
+
+
+def _home_vault(tmp_path, spec):
+    """VAULT_STORE counts only from the account env file."""
+    p = tmp_path / "pwhome" / ".config/tracedb/env"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "a") as f:
+        f.write(f"VAULT_STORE={spec}\n")
 
 
 def _home_env(tmp_path, text):
@@ -445,7 +453,7 @@ def test_vault_store_without_config_still_byte_exact(tmp_path, monkeypatch):
     spec, _ = _main(tmp_path)
     monkeypatch.setenv("TRACEDB_STORE", spec)
     vspec, v = _main(tmp_path, "vault")
-    monkeypatch.setenv("VAULT_STORE", vspec)
+    _home_vault(tmp_path, vspec)
     v.put([("home/k", b"Zorblax", None)])
     assert v.read("home/k") == b"Zorblax"
 
@@ -497,10 +505,10 @@ def test_any_s3_store_refuses_with_nothing_configured(tmp_path, monkeypatch):
             s.put([("a.txt", b"Zorblax", None)])
 
 
-def test_s3_vault_store_is_exempt(monkeypatch):
+def test_s3_vault_store_is_exempt(tmp_path, monkeypatch):
     _bare(monkeypatch)
     monkeypatch.setenv("TRACEDB_STORE", "s3://bkt/store")
-    monkeypatch.setenv("VAULT_STORE", "s3://vault-bkt/v")
+    _home_vault(tmp_path, "s3://vault-bkt/v")
     assert redact.for_store("s3://vault-bkt/v") is None
     with pytest.raises(redact.RedactConfigError):
         redact.for_store("s3://vault-bkt/v2")
@@ -512,13 +520,65 @@ def test_local_non_main_store_still_off(tmp_path, monkeypatch):
     assert redact.for_store(str(tmp_path / "scratch")) is None
 
 
-def test_direct_s3_vault_store_is_exempt_by_its_backend_spec(monkeypatch):
+def test_direct_s3_vault_store_is_exempt_by_its_backend_spec(tmp_path, monkeypatch):
     """Store(S3Backend(vault bucket, prefix)) is the vault: its backend spec carries bucket and prefix, so it matches."""
     from tracedb.backend import S3Backend
     _bare(monkeypatch)
     monkeypatch.setenv("TRACEDB_STORE", "s3://bkt/store")
-    monkeypatch.setenv("VAULT_STORE", "s3://vault-bkt/store")
+    _home_vault(tmp_path, "s3://vault-bkt/store")
     be = S3Backend.__new__(S3Backend)
     be.bucket, be.prefix = "vault-bkt", "store/"
     assert be.spec == "s3://vault-bkt/store/"
     assert redact.for_store(be.spec) is None
+
+
+@pytest.mark.parametrize("vault", ["s3://bkt/store", "s3://bkt/store/", "s3://bkt/sibling"])
+def test_caller_env_vault_store_never_exempts(tmp_path, monkeypatch, vault):
+    """VAULT_STORE in the caller's own env (or the override env file) is not the vault: no raw write to S3 that way."""
+    _bare(monkeypatch)
+    monkeypatch.delenv("TRACEDB_STORE", raising=False)
+    _home_env(tmp_path, "TRACEDB_STORE=s3://bkt/store\n")
+    monkeypatch.setenv("VAULT_STORE", vault)
+    other = tmp_path / "other.env"
+    other.write_text(f"VAULT_STORE={vault}\n")
+    monkeypatch.setenv("TRACEDB_ENV_FILE", str(other))
+    with pytest.raises(redact.RedactConfigError, match="unredacted"):
+        redact.for_store(vault)
+
+
+@pytest.mark.parametrize("vault", ["s3://bkt/store", "s3://bkt/vault", "s3://bkt"])
+def test_home_vault_in_a_main_bucket_never_exempts(tmp_path, monkeypatch, vault):
+    """Even the account env file cannot make a store in a main-store bucket the vault (main named by any source)."""
+    _bare(monkeypatch)
+    monkeypatch.delenv("TRACEDB_STORE", raising=False)
+    other = tmp_path / "other.env"
+    other.write_text("TRACEDB_STORE=s3://bkt/store\n")
+    monkeypatch.setenv("TRACEDB_ENV_FILE", str(other))
+    _home_vault(tmp_path, vault)
+    assert redact.exempt_store(vault) is False
+    with pytest.raises(redact.RedactConfigError, match="unredacted"):
+        redact.for_store(vault)
+
+
+def test_home_vault_separate_bucket_is_exempt_with_terms_loaded(tmp_path, terms, monkeypatch):
+    monkeypatch.setenv("TRACEDB_STORE", "s3://bkt/store")
+    _home_vault(tmp_path, "s3://vault-bkt/store")
+    assert redact.for_store("s3://vault-bkt/store?profile=x") is None
+    assert redact.for_store("s3://bkt/store") is not None
+
+
+@pytest.mark.parametrize("where", ["process-env", "override-env-file"])
+def test_caller_named_vault_in_another_bucket_is_not_the_vault(tmp_path, monkeypatch, where):
+    """A caller cannot make any bucket its raw-write vault: only the account env file names the vault."""
+    _bare(monkeypatch)
+    monkeypatch.setenv("TRACEDB_STORE", "s3://bkt/store")
+    _home_vault(tmp_path, "s3://vault-bkt/store")
+    if where == "process-env":
+        monkeypatch.setenv("VAULT_STORE", "s3://drop-bkt/x")
+    else:
+        other = tmp_path / "other.env"
+        other.write_text("VAULT_STORE=s3://drop-bkt/x\n")
+        monkeypatch.setenv("TRACEDB_ENV_FILE", str(other))
+    assert redact.exempt_store("s3://drop-bkt/x") is False
+    with pytest.raises(redact.RedactConfigError, match="unredacted"):
+        redact.for_store("s3://drop-bkt/x")

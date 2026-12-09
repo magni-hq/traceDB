@@ -18,7 +18,8 @@ environment or $TRACEDB_ENV_FILE) on a host with no require-redaction marker.
   TRACEDB_REDACT_PATTERNS      optional path: '<id>\\t<regex>' per line; group 1 (or the whole match) is aliased
   TRACEDB_REDACT_PATTERNS_SHA  optional sha256 pin of that file
   TRACEDB_REDACT_ALIAS         alias prefix (default 'redacted-'); alias = prefix + sha256(term.lower())[:8]
-The vault store ($VAULT_STORE, opened by spec) is never redacted: its files are credentials that must stay byte-exact.
+The vault store (VAULT_STORE in <home>/.config/tracedb/env, never the process env; never in a main-store bucket) is not
+redacted: its files are credentials that must stay byte-exact.
 Fail closed: when TRACEDB_REDACT_TERMS is set but the file is missing, unreadable, off its pin or empty (or a pattern does
 not compile), load() raises RedactConfigError and Store.put writes nothing.
 A term matches case-insensitively at a word boundary or a lower->Upper CamelCase transition on each side. Data that looks
@@ -122,7 +123,7 @@ def _env_file(path: str) -> dict:
         if l.startswith("export "):
             l = l[7:].lstrip()
         k, eq, v = l.partition("=")
-        if eq and (k in _KEYS or k in ("TRACEDB_STORE", OFF_KEY)):
+        if eq and (k in _KEYS or k in ("TRACEDB_STORE", "VAULT_STORE", OFF_KEY)):
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
                 v = v[1:-1]
@@ -188,15 +189,6 @@ def load() -> Optional[Redactor]:
 _INDEX_KEY = re.compile(r"index/(?:fts\.sqlite|v3/MANIFEST\.json|v3/g-[a-z]\d+-[0-9a-f]{12}\.(?:sqlite|files))")
 
 
-def exempt_store(spec: Optional[str]) -> bool:
-    """True for the vault store ($VAULT_STORE): credentials are stored byte-exact. Never for the main store
-    ($TRACEDB_STORE), even when VAULT_STORE is mis-set to it."""
-    def norm(x):
-        return (x or "").strip().rstrip("/")
-    v, s = norm(os.environ.get("VAULT_STORE")), norm(spec)
-    return bool(s and v) and s == v and s != norm(os.environ.get("TRACEDB_STORE"))
-
-
 def _store_key(spec: Optional[str]) -> str:
     """One spelling per store: query (?profile=..) dropped, repeated and trailing '/' collapsed; local paths resolved."""
     s = (spec or "").strip().partition("?")[0]
@@ -205,6 +197,21 @@ def _store_key(spec: Optional[str]) -> str:
     if s.startswith("s3://"):
         return "s3://" + re.sub(r"/+", "/", s[5:]).strip("/")
     return os.path.realpath(os.path.expanduser(s))
+
+
+def _bucket(key: str) -> str:
+    return "s3://" + key[5:].split("/", 1)[0] if key.startswith("s3://") else key
+
+
+def exempt_store(spec: Optional[str]) -> bool:
+    """True for the vault store: credentials are stored byte-exact. The vault is VAULT_STORE in
+    <home>/.config/tracedb/env only (never the process environment or $TRACEDB_ENV_FILE, so a caller cannot name the main
+    store its vault), and a store in the bucket of any main store is never the vault."""
+    k = _store_key(spec)
+    v = _store_key(_env_file(_home_env_file()).get("VAULT_STORE"))
+    if not k or k != v:
+        return False
+    return _bucket(k) not in {_bucket(m) for m in main_stores()}
 
 
 def main_stores() -> set:
