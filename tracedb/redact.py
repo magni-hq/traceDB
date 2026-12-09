@@ -9,6 +9,9 @@ A host that must never write unredacted has a marker file, /etc/tracedb/require-
 there, finding no TRACEDB_REDACT_TERMS anywhere (env file missing, mistyped, or without the line) raises
 RedactConfigError instead of turning redaction off. <home> is the account's home from the password database, never
 $HOME or '~': a process run with another HOME still finds the env file and the marker.
+On any host, Store.put refuses to write the main store (TRACEDB_STORE from the process, $TRACEDB_ENV_FILE or
+<home>/.config/tracedb/env, compared without '?query' and extra '/') with redaction off, unless that last file sets
+TRACEDB_REDACT_OFF=1 and the host has no marker (for_store()).
   TRACEDB_REDACT_TERMS         path: one term per line (text after a TAB is ignored), '#' comments
   TRACEDB_REDACT_TERMS_SHA     optional sha256 pin of that file
   TRACEDB_REDACT_PATTERNS      optional path: '<id>\\t<regex>' per line; group 1 (or the whole match) is aliased
@@ -98,16 +101,14 @@ _home = _pw_home  # tests point this at a tmp dir
 def required_markers() -> list:
     extra = os.environ.get("TRACEDB_REDACT_REQUIRED_FILE")
     return [ETC_MARKER, os.path.join(_home(), USER_MARKER)] + ([extra] if extra else [])
+OFF_KEY = "TRACEDB_REDACT_OFF"  # '1' in <home>/.config/tracedb/env only: this host may write the main store unredacted
 _KEYS = ("TRACEDB_REDACT_TERMS", "TRACEDB_REDACT_TERMS_SHA", "TRACEDB_REDACT_PATTERNS", "TRACEDB_REDACT_PATTERNS_SHA",
          "TRACEDB_REDACT_ALIAS")
 
 
-def _settings() -> dict:
-    """The TRACEDB_REDACT_* settings: from the process environment when it names a terms file, else from the env file
-    (shell KEY=VALUE lines; 'export ', quotes and $HOME / ~ in a value are handled)."""
-    if os.environ.get("TRACEDB_REDACT_TERMS", "").strip():
-        return {k: os.environ.get(k) for k in _KEYS}
-    path = os.environ.get("TRACEDB_ENV_FILE") or os.path.join(_home(), ".config/tracedb/env")
+def _env_file(path: str) -> dict:
+    """KEY=VALUE lines of a tracedb env file ('export ', quotes and $HOME / ~ in a value are handled); {} when absent.
+    A file that exists but cannot be read fails closed."""
     try:
         raw = open(path, encoding="utf-8").read()
     except FileNotFoundError:
@@ -120,7 +121,7 @@ def _settings() -> dict:
         if l.startswith("export "):
             l = l[7:].lstrip()
         k, eq, v = l.partition("=")
-        if eq and k in _KEYS:
+        if eq and (k in _KEYS or k in ("TRACEDB_STORE", OFF_KEY)):
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
                 v = v[1:-1]
@@ -130,6 +131,18 @@ def _settings() -> dict:
                     break
             out[k] = v
     return out
+
+
+def _home_env_file() -> str:
+    return os.path.join(_home(), ".config/tracedb/env")
+
+
+def _settings() -> dict:
+    """The TRACEDB_REDACT_* settings: from the process environment when it names a terms file, else from the env file."""
+    if os.environ.get("TRACEDB_REDACT_TERMS", "").strip():
+        return {k: os.environ.get(k) for k in _KEYS}
+    f = _env_file(os.environ.get("TRACEDB_ENV_FILE") or _home_env_file())
+    return {k: f[k] for k in _KEYS if k in f}
 
 
 def load() -> Optional[Redactor]:
@@ -181,6 +194,45 @@ def exempt_store(spec: Optional[str]) -> bool:
         return (x or "").strip().rstrip("/")
     v, s = norm(os.environ.get("VAULT_STORE")), norm(spec)
     return bool(s and v) and s == v and s != norm(os.environ.get("TRACEDB_STORE"))
+
+
+def _store_key(spec: Optional[str]) -> str:
+    """One spelling per store: query (?profile=..) dropped, repeated and trailing '/' collapsed; local paths resolved."""
+    s = (spec or "").strip().partition("?")[0]
+    if not s:
+        return ""
+    if s.startswith("s3://"):
+        return "s3://" + re.sub(r"/+", "/", s[5:]).strip("/")
+    return os.path.realpath(os.path.expanduser(s))
+
+
+def main_stores() -> set:
+    """The main store as this account knows it: $TRACEDB_STORE, and TRACEDB_STORE in $TRACEDB_ENV_FILE and in
+    <home>/.config/tracedb/env (read even when the process names another env file or HOME)."""
+    vals = [os.environ.get("TRACEDB_STORE")]
+    for path in {os.environ.get("TRACEDB_ENV_FILE") or "", _home_env_file()} - {""}:
+        vals.append(_env_file(path).get("TRACEDB_STORE"))
+    return {k for k in map(_store_key, vals) if k}
+
+
+def for_store(spec: Optional[str]) -> Optional[Redactor]:
+    """The Redactor Store.put uses for a store: None for the vault store; raises RedactConfigError when redaction is
+    off and the store is the main store, unless <home>/.config/tracedb/env sets TRACEDB_REDACT_OFF=1 on a host with no
+    marker. The opt-out is read from that one file only (never the process environment or $TRACEDB_ENV_FILE), so a
+    caller cannot turn the guard off by its own environment."""
+    if exempt_store(spec):
+        return None
+    red = load()
+    if red is not None:
+        return red
+    key = _store_key(spec)
+    if key and key in main_stores():
+        off = _env_file(_home_env_file()).get(OFF_KEY, "").strip() == "1"
+        if not off or any(os.path.lexists(m) for m in required_markers()):
+            raise RedactConfigError("redact: refusing to write the main store unredacted: no TRACEDB_REDACT_TERMS is "
+                                    "configured (set it, or TRACEDB_REDACT_OFF=1 in the env file on a host allowed to "
+                                    "write unredacted)")
+    return None
 
 
 def applies(path: str) -> bool:
