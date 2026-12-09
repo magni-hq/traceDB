@@ -3,8 +3,8 @@
 
 usage: git_capture.py [--dry] [--force] [--scratch] [--only SUBSTR] [--maxscan SECS] [--list FILE ...]
 Per repo (grouped by git common dir, so worktrees share one bundle), under <prefix>/.git-bundle/ :
-  repo.bundle       `git bundle create --all` as a content-addressed blob (MAIN store), or VAULT only if the history scan found
-                    secrets / timed out (manifest.json says bundle_location)
+  repo.bundle       `git bundle create --all` as a content-addressed blob (MAIN store), or VAULT if the history scan found
+                    secrets or redaction terms ($TRACEDB_REDACT_TERMS) / timed out (manifest.json says bundle_location)
   commits.jsonl     sha, date, author, subject, refs; manifest.json: remotes (credentials stripped), refs, worktrees, bundle sha
   stash.txt         stash list + redacted `stash show -p`;  wip/<worktree>.diff  redacted `git diff HEAD`; wip/<worktree>.untracked.txt
   vault (same paths): original diffs, wip/<worktree>.untracked.tar.gz (small untracked files), bundles flagged by the scan
@@ -18,6 +18,7 @@ _W = os.environ.get("TRACEDB_WORK", os.path.expanduser("~/tracedb-work")); sys.p
 import ingest as I
 from tracedb.store import open_store
 from tracedb.blob import put_blob, sha256_file
+from tracedb import redact as _redact
 
 HOME = os.path.expanduser("~")
 WORK = os.environ.get("TRACEDB_WORK", os.path.join(HOME, "tracedb-work"))
@@ -109,14 +110,24 @@ def find_gits(maxdepth=8):
 
 
 def scan_history(repo, secs):
-    """stream `git log --all -p` through the redaction patterns; returns hit count, or -1 on timeout."""
-    p = subprocess.Popen(["git", "-C", repo, "log", "--all", "-p", "--no-color", "--no-ext-diff"], stdout=subprocess.PIPE,
+    """Hit count of the ref names and `git log --all -p` against the ingest secret patterns AND the configured redaction
+    terms/patterns (tracedb.redact, the same list Store.put applies), or -1 on timeout. Any hit or a timeout sends the
+    bundle to the VAULT: a bundle is uploaded as a blob, past Store.put, so its history is never redacted."""
+    red = _redact.load()  # fail closed: a broken config raises, nothing is captured
+
+    def count(b):
+        n = I.redact(b)[1]
+        return n + (red.text(b.decode("utf-8", "surrogateescape"))[1] if red else 0)
+    hits = count(sh(["git", "-C", repo, "for-each-ref", "--format=%(refname)%0a%(contents)"], text=False))  # + tag messages
+    if hits:
+        return hits
+    p = subprocess.Popen(["git", "-C", repo, "log", "--all", "-p", "--cc", "--no-color", "--no-ext-diff"], stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL)
-    t0 = time.time(); hits = 0; tail = b""
+    t0 = time.time(); tail = b""
     while True:
         chunk = p.stdout.read(4 << 20)
         if not chunk: break
-        _, n = I.redact(tail + chunk); hits += n
+        hits += count(tail + chunk)
         tail = chunk[-512:]
         if time.time() - t0 > secs:
             p.kill(); return -1
