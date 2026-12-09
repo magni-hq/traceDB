@@ -46,6 +46,11 @@ class LocalBackend(Backend):
         os.makedirs(self.root, exist_ok=True)
         self._lock = threading.Lock()
 
+    @property
+    def spec(self) -> str:
+        """The open_store() spec naming this store (redaction's main-store guard compares it)."""
+        return self.root
+
     def _p(self, key):
         return os.path.join(self.root, key)
 
@@ -161,6 +166,11 @@ class S3Backend(Backend):
                                                tcp_keepalive=True))
         self.bucket = bucket
         self.prefix = prefix.strip("/") + "/" if prefix.strip("/") else ""
+
+    @property
+    def spec(self) -> str:
+        """The open_store() spec naming this store (redaction's main-store guard compares it)."""
+        return f"s3://{self.bucket}/{self.prefix}"
 
     def _k(self, key):
         return self.prefix + key
