@@ -93,6 +93,8 @@ def _setting(key: str) -> str:
 # TRACEDB_OPS_HOST: the ssh alias of the ops host, which runs the lanes (also the name of its lane snapshot);
 # TRACEDB_OPS_LANES_DIR: the lane code checkout on that host, e.g. ~/<repo> (it must hold lab/rsi-vis/lanes.py).
 LIVE_HOST = _setting("TRACEDB_OPS_HOST")
+if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", LIVE_HOST):
+    LIVE_HOST = ""   # unset, or not a plain host alias (a leading '-' would reach ssh as an option): no live fetch
 LIVE_DIR = _setting("TRACEDB_OPS_LANES_DIR")
 LIVE = {"registry": "rsi/registry/registry.json", "stallwatch": "rsi/stallwatch/status.json", "ec2": "rsi/reaper/ec2/status.json",
         **({"lanes": f"rsi/lanes/{LIVE_HOST}.json"} if LIVE_HOST else {})}
