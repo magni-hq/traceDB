@@ -113,9 +113,12 @@ _INDEX_KEY = re.compile(r"index/(?:fts\.sqlite|v3/MANIFEST\.json|v3/g-[a-z]\d+-[
 
 
 def exempt_store(spec: Optional[str]) -> bool:
-    """True for the vault store ($VAULT_STORE): credentials are stored byte-exact."""
-    v = os.environ.get("VAULT_STORE", "").strip()
-    return bool(spec and v) and spec.strip().rstrip("/") == v.rstrip("/")
+    """True for the vault store ($VAULT_STORE): credentials are stored byte-exact. Never for the main store
+    ($TRACEDB_STORE), even when VAULT_STORE is mis-set to it."""
+    def norm(x):
+        return (x or "").strip().rstrip("/")
+    v, s = norm(os.environ.get("VAULT_STORE")), norm(spec)
+    return bool(s and v) and s == v and s != norm(os.environ.get("TRACEDB_STORE"))
 
 
 def applies(path: str) -> bool:

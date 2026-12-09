@@ -127,3 +127,13 @@ def test_non_ascii_case_fold_still_redacts(st, tmp_path, monkeypatch):
         monkeypatch.delenv(k, raising=False)
     st.put([("k.txt", "hi FOOK\u017f there".encode(), None)])  # U+017F long s folds to 's' under IGNORECASE
     assert st.read("k.txt") == f"hi {alias('FOOK\u017f')} there".encode()
+
+
+def test_vault_set_to_main_store_still_redacts(tmp_path, terms, monkeypatch):
+    from tracedb.store import open_store
+    main = str(tmp_path / "main")
+    monkeypatch.setenv("TRACEDB_STORE", main)
+    monkeypatch.setenv("VAULT_STORE", main + "/")
+    st = open_store(main, cache_dir=str(tmp_path / "c"))
+    st.put([("a.txt", b"Zorblax", None)])
+    assert st.read("a.txt") == alias("zorblax").encode()
