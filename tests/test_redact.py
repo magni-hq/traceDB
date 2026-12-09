@@ -106,3 +106,14 @@ def test_result_counts_and_binary_kept_is_reported(st, terms):
 def test_result_has_no_redact_key_when_off(st, monkeypatch):
     monkeypatch.delenv("TRACEDB_REDACT_TERMS", raising=False)
     assert "redact" not in st.put([("a.txt", b"x", None)])
+
+
+def test_vault_store_is_never_redacted(tmp_path, terms, monkeypatch):
+    from tracedb.store import open_store
+    vault, other = str(tmp_path / "vault"), str(tmp_path / "other")
+    monkeypatch.setenv("VAULT_STORE", vault + "/")
+    v, o = open_store(vault, cache_dir=str(tmp_path / "cv")), open_store(other, cache_dir=str(tmp_path / "co"))
+    assert "redact" not in v.put([("home/ssh/zorblax", b"key for Zorblax", None)])
+    assert v.read("home/ssh/zorblax") == b"key for Zorblax"
+    o.put([("a.txt", b"Zorblax", None)])
+    assert o.read("a.txt") == alias("zorblax").encode()

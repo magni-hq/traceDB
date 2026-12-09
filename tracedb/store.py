@@ -293,7 +293,9 @@ class Store:
     # ----------------------------------------------------------------- write
     def put(self, items: Iterable[tuple[str, "bytes | str", Optional[dict]]], retries: int = 20) -> dict:
         """items: (path, bytes | local-file-path, meta). Idempotent: same path+content is a no-op."""
-        red = _redact.load()  # None when off; raises (nothing written) when configured but broken
+        # None when off or for the vault store (credentials are stored byte-exact); raises (nothing written) when
+        # configured but broken
+        red = None if _redact.exempt_store(getattr(self, "spec", None)) else _redact.load()
         rstat = {"items": 0, "terms": 0, "binary_kept": 0}
         extra = {"redact": rstat} if red else {}
         self.sync()
