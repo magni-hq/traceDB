@@ -147,3 +147,63 @@ def test_non_ascii_term_against_ascii_text(st, tmp_path, monkeypatch):
         monkeypatch.delenv(k, raising=False)
     st.put([("k.txt", b"hi FOOKS there", None)])
     assert st.read("k.txt") == f"hi {alias('FOOKS')} there".encode()
+
+
+def _bare(monkeypatch):
+    for k in ("TRACEDB_REDACT_TERMS", "TRACEDB_REDACT_TERMS_SHA", "TRACEDB_REDACT_PATTERNS", "TRACEDB_REDACT_PATTERNS_SHA",
+              "TRACEDB_REDACT_ALIAS"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def test_bare_caller_reads_the_env_file(st, tmp_path, monkeypatch):
+    """A caller that never sourced the env file (a bare systemd unit) still redacts, with the file's pin and alias."""
+    _bare(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    t = tmp_path / "terms.txt"
+    t.write_text("Zorblax\n")
+    pat = tmp_path / "pat.txt"
+    pat.write_text("P1\t\\b(Zrb-\\d+)\\b\n")
+    env = tmp_path / "env"
+    env.write_text("# tracedb env\nTRACEDB_STORE=s3://x/y\nONTOLOGY_DIR=$HOME/o\n"
+                   "TRACEDB_REDACT_TERMS=$HOME/terms.txt\n"
+                   f"export TRACEDB_REDACT_TERMS_SHA={hashlib.sha256(t.read_bytes()).hexdigest()}\n"
+                   'TRACEDB_REDACT_PATTERNS="${HOME}/pat.txt"\n'
+                   "TRACEDB_REDACT_ALIAS='c-'\n")
+    monkeypatch.setenv("TRACEDB_ENV_FILE", str(env))
+    st.put([("a.txt", b"Zorblax Zrb-7", None)])
+    assert st.read("a.txt") == f"{alias('zorblax', 'c-')} {alias('Zrb-7', 'c-')}".encode()
+
+
+def test_env_file_pin_is_enforced(st, tmp_path, monkeypatch):
+    _bare(monkeypatch)
+    t = tmp_path / "terms.txt"
+    t.write_text("Zorblax\n")
+    env = tmp_path / "env"
+    env.write_text(f"TRACEDB_REDACT_TERMS={t}\nTRACEDB_REDACT_TERMS_SHA={'0' * 64}\n")
+    monkeypatch.setenv("TRACEDB_ENV_FILE", str(env))
+    with pytest.raises(redact.RedactConfigError):
+        st.put([("z.txt", b"plain", None)])
+    assert st.locate("z.txt") is None
+
+
+def test_unreadable_env_file_fails_closed(st, tmp_path, monkeypatch):
+    _bare(monkeypatch)
+    monkeypatch.setenv("TRACEDB_ENV_FILE", str(tmp_path))  # a directory: exists, cannot be read as a file
+    with pytest.raises(redact.RedactConfigError):
+        st.put([("z.txt", b"plain", None)])
+    assert st.locate("z.txt") is None
+
+
+def test_process_env_wins_and_is_not_mixed_with_the_file(st, terms, tmp_path, monkeypatch):
+    """TRACEDB_REDACT_TERMS set in the process: the file's pin/alias are ignored (no mixing of two sources)."""
+    env = tmp_path / "env"
+    env.write_text(f"TRACEDB_REDACT_TERMS_SHA={'0' * 64}\nTRACEDB_REDACT_ALIAS=file-\n")
+    monkeypatch.setenv("TRACEDB_ENV_FILE", str(env))
+    st.put([("a.txt", b"Zorblax", None)])
+    assert st.read("a.txt") == alias("zorblax").encode()
+
+
+def test_no_env_file_means_off(st, monkeypatch):
+    _bare(monkeypatch)
+    st.put([("a.txt", b"Zorblax", None)])
+    assert st.read("a.txt") == b"Zorblax"
