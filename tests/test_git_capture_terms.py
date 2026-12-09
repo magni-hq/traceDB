@@ -46,6 +46,16 @@ def repo_with(tmp_path, where):
         (r / "c.txt").write_text("c\n"); git(r, "add", "c.txt"); git(r, "commit", "-q", "-m", "plain main")
         git(r, "merge", "-q", "--no-commit", "side"); (r / "a.txt").write_text("zorblax\n"); git(r, "add", "a.txt")
         git(r, "commit", "-q", "-m", "merge"); git(r, "branch", "-q", "-D", "side")
+    elif where == "binattr":  # .gitattributes marks it binary: plain `log -p` prints only "Binary files differ"
+        (r / ".gitattributes").write_text("*.txt binary\n"); (r / "a.txt").write_text("zorblax\n")
+        git(r, "add", "."); git(r, "commit", "-q", "-m", "plain 2")
+    elif where == "realbinary":
+        (r / "d.bin").write_bytes(b"\0\x01 Zorblax \0"); git(r, "add", "d.bin"); git(r, "commit", "-q", "-m", "plain 2")
+    elif where == "committer":  # the default log format shows only the author
+        (r / "a.txt").write_text("two\n"); git(r, "add", "a.txt")
+        subprocess.run(["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q",
+                        "-m", "plain 2"], check=True, capture_output=True,
+                       env={**os.environ, "GIT_COMMITTER_NAME": "Zorblax bot", "GIT_COMMITTER_EMAIL": "c@example.invalid"})
     elif where == "tag":
         git(r, "tag", "-a", "v1", "-m", "release for Zorblax")
     return r
@@ -60,7 +70,7 @@ def run_capture(gc, tmp_path, r):
     return res, st, vt, blobs
 
 
-@pytest.mark.parametrize("where", ["message", "diff", "ref", "tag", "merge"])
+@pytest.mark.parametrize("where", ["message", "diff", "ref", "tag", "merge", "binattr", "realbinary", "committer"])
 def test_history_with_a_term_goes_to_the_vault(gc, tmp_path, where):
     res, st, vt, blobs = run_capture(gc, tmp_path, repo_with(tmp_path, where))
     assert res["scan_hits"] > 0 and res["bundle_location"] == "vault"
