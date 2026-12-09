@@ -112,7 +112,8 @@ def find_gits(maxdepth=8):
 def scan_history(repo, secs):
     """Hit count of the ref names and `git log --all -p` against the ingest secret patterns AND the configured redaction
     terms/patterns (tracedb.redact, the same list Store.put applies), or -1 on timeout. Any hit or a timeout sends the
-    bundle to the VAULT: a bundle is uploaded as a blob, past Store.put, so its history is never redacted."""
+    bundle to the VAULT: a bundle is uploaded as a blob, past Store.put, so its history is never redacted.
+    Limit (as for Store.put): a term inside a compressed file (zip, whl, xlsx) is not seen."""
     red = _redact.load()  # fail closed: a broken config raises, nothing is captured
 
     def count(b):
@@ -121,8 +122,9 @@ def scan_history(repo, secs):
     hits = count(sh(["git", "-C", repo, "for-each-ref", "--format=%(refname)%0a%(contents)"], text=False))  # + tag messages
     if hits:
         return hits
-    p = subprocess.Popen(["git", "-C", repo, "log", "--all", "-p", "--cc", "--no-color", "--no-ext-diff"], stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL)
+    # --text: files marked binary (.gitattributes or NUL bytes); --format=fuller: the committer too, not only the author
+    p = subprocess.Popen(["git", "-C", repo, "log", "--all", "-p", "--cc", "--text", "--format=fuller", "--no-color",
+                          "--no-ext-diff"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     t0 = time.time(); tail = b""
     while True:
         chunk = p.stdout.read(4 << 20)
