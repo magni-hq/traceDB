@@ -26,15 +26,20 @@ class RedactConfigError(RuntimeError):
 
 
 class Redactor:
-    def __init__(self, rxs: list, prefix: str):
-        self.rxs, self.prefix = rxs, prefix
+    def __init__(self, rxs: list, prefix: str, terms: tuple = ()):
+        self.rxs, self.prefix, self.terms = rxs, prefix, tuple(t.lower() for t in terms)
 
     def alias(self, term: str) -> str:
         return self.prefix + hashlib.sha256(term.lower().encode()).hexdigest()[:8]
 
     def text(self, s: str) -> tuple[str, int]:
         n = 0
-        for rx in self.rxs:
+        rxs = self.rxs
+        if self.terms:  # rxs[0] is the term regex: skip it when no term occurs at all (a plain substring test)
+            low = s.lower()
+            if not any(t in low for t in self.terms):
+                rxs = rxs[1:]
+        for rx in rxs:
             s, k = rx.subn(lambda m: self.alias(m.group(1) if rx.groups else m.group(0)), s)
             n += k
         return s, n
@@ -94,7 +99,7 @@ def load() -> Optional[Redactor]:
                 rxs.append(re.compile(rx))
             except re.error:
                 raise RedactConfigError(f"redact: pattern {pid.strip()!r} does not compile; refusing to write (fail closed)")
-    r = Redactor(rxs, os.environ.get("TRACEDB_REDACT_ALIAS", "redacted-"))
+    r = Redactor(rxs, os.environ.get("TRACEDB_REDACT_ALIAS", "redacted-"), tuple(terms))
     _cache.clear()
     _cache[key] = r
     return r
