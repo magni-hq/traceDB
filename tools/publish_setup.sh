@@ -18,7 +18,8 @@ sed -e "s#{SETUP_S3}#$SETUP_S3#g" -e "s#{TRACEDB_STORE}#$TRACEDB_STORE#g" -e "s#
     -e "s#{BUCKET}#${TRACEDB_STORE%/*}#g" -e "s#{CANON}#${ONTOLOGY_DESTS%% *}#g" -e "s#{MIRRORS}#$(echo "${ONTOLOGY_DESTS#* }" | sed 's/ /, /g')#g" -e "s#{PROFILE}#${AWS_PROFILE_LOGIN:-lab}#g" -e "s#{REGION}#${AWS_REGION:-us-east-1}#g" \
     "$HERE/SETUP.md.tmpl" > "$S/setup/SETUP.md"
 cp "$HERE/bootstrap.sh" "$S/setup/bootstrap.sh"
-grep -v '^AWS_PROFILE=lab-' ~/.config/tracedb/env > "$S/setup/bootstrap.env"
+# host-only lines stay here: the redact config (its files never leave this host) and the ingest locks
+grep -vE '^(export )?(AWS_PROFILE=lab-|TRACEDB_REDACT_|TRACEDB_INGEST_LOCK=|MAGNI_INGEST_LOCK=)' ~/.config/tracedb/env > "$S/setup/bootstrap.env" || true
 if grep -v '^#' "$S/setup/bootstrap.env" | grep -qiE 'token|password|aws_access|aws_secret|PRIVATE KEY|=.*secret[^:]'; then echo "bootstrap.env looks like it holds a secret; refusing" >&2; exit 1; fi
 for R in traceDB ontolagni; do
   D="$CODE/$R"; BR=$(git -C "$D" rev-parse --abbrev-ref HEAD)
