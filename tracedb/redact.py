@@ -2,11 +2,13 @@
 
 Off unless TRACEDB_REDACT_TERMS names a terms file. The file lives outside this repo; this module holds no terms.
 When TRACEDB_REDACT_TERMS is not in the process environment, the five TRACEDB_REDACT_* settings are read from the
-tracedb env file ($TRACEDB_ENV_FILE, default ~/.config/tracedb/env), so a caller that never sourced it (a bare systemd
+tracedb env file ($TRACEDB_ENV_FILE, default <home>/.config/tracedb/env), so a caller that never sourced it (a bare systemd
 unit) still redacts. All five come from one source, never a mix. An env file that exists but cannot be read fails closed.
 A host that must never write unredacted has a marker file, /etc/tracedb/require-redaction or
-~/.local/share/tracedb/require-redaction ($TRACEDB_REDACT_REQUIRED_FILE replaces both): there, finding no TRACEDB_REDACT_TERMS anywhere (env file missing, mistyped, or without the line)
-raises RedactConfigError instead of turning redaction off.
+<home>/.local/share/tracedb/require-redaction ($TRACEDB_REDACT_REQUIRED_FILE names one more; it never replaces these):
+there, finding no TRACEDB_REDACT_TERMS anywhere (env file missing, mistyped, or without the line) raises
+RedactConfigError instead of turning redaction off. <home> is the account's home from the password database, never
+$HOME or '~': a process run with another HOME still finds the env file and the marker.
   TRACEDB_REDACT_TERMS         path: one term per line (text after a TAB is ignored), '#' comments
   TRACEDB_REDACT_TERMS_SHA     optional sha256 pin of that file
   TRACEDB_REDACT_PATTERNS      optional path: '<id>\\t<regex>' per line; group 1 (or the whole match) is aliased
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import pwd
 import re
 from typing import Optional
 
@@ -78,9 +81,23 @@ def _read_pinned(path: str, pin: Optional[str]) -> str:
 
 
 _cache: dict = {}
-# Host markers: either one present means "never write unredacted here". The user-level one sits outside
-# ~/.config/tracedb, so a missing or mistyped env file is still caught.
-REQUIRED_MARKERS = ("/etc/tracedb/require-redaction", os.path.expanduser("~/.local/share/tracedb/require-redaction"))
+# Host markers: any one present means "never write unredacted here". The user-level one sits outside
+# <home>/.config/tracedb, so a missing or mistyped env file is still caught.
+ETC_MARKER = "/etc/tracedb/require-redaction"
+USER_MARKER = ".local/share/tracedb/require-redaction"  # under _home()
+
+
+def _pw_home() -> str:
+    """The account's home from the password database; $HOME (a sandbox may set any) is not consulted."""
+    return pwd.getpwuid(os.getuid()).pw_dir
+
+
+_home = _pw_home  # tests point this at a tmp dir
+
+
+def required_markers() -> list:
+    extra = os.environ.get("TRACEDB_REDACT_REQUIRED_FILE")
+    return [ETC_MARKER, os.path.join(_home(), USER_MARKER)] + ([extra] if extra else [])
 _KEYS = ("TRACEDB_REDACT_TERMS", "TRACEDB_REDACT_TERMS_SHA", "TRACEDB_REDACT_PATTERNS", "TRACEDB_REDACT_PATTERNS_SHA",
          "TRACEDB_REDACT_ALIAS")
 
@@ -90,7 +107,7 @@ def _settings() -> dict:
     (shell KEY=VALUE lines; 'export ', quotes and $HOME / ~ in a value are handled)."""
     if os.environ.get("TRACEDB_REDACT_TERMS", "").strip():
         return {k: os.environ.get(k) for k in _KEYS}
-    path = os.environ.get("TRACEDB_ENV_FILE") or os.path.expanduser("~/.config/tracedb/env")
+    path = os.environ.get("TRACEDB_ENV_FILE") or os.path.join(_home(), ".config/tracedb/env")
     try:
         raw = open(path, encoding="utf-8").read()
     except FileNotFoundError:
@@ -107,7 +124,11 @@ def _settings() -> dict:
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
                 v = v[1:-1]
-            out[k] = os.path.expanduser(v.replace("${HOME}", "~").replace("$HOME", "~")) if v.startswith(("~", "$HOME", "${HOME}")) else v
+            for h in ("${HOME}", "$HOME", "~"):
+                if v == h or v.startswith(h + "/"):
+                    v = _home() + v[len(h):]
+                    break
+            out[k] = v
     return out
 
 
@@ -116,8 +137,7 @@ def load() -> Optional[Redactor]:
     cfg = _settings()
     tp = (cfg.get("TRACEDB_REDACT_TERMS") or "").strip()
     if not tp:
-        req = os.environ.get("TRACEDB_REDACT_REQUIRED_FILE")
-        if any(os.path.lexists(m) for m in ([req] if req else REQUIRED_MARKERS)):
+        if any(os.path.lexists(m) for m in required_markers()):
             raise RedactConfigError("redact: this host requires redaction but no TRACEDB_REDACT_TERMS is configured "
                                     "(env file missing or without it); refusing to write (fail closed)")
         return None
