@@ -78,3 +78,21 @@ def test_live_fetch_uses_the_configured_host_and_dir(monkeypatch):
 
 def test_live_sh_keeps_a_home_relative_dir_expandable():
     assert ask._live_sh("ops-a", "~/lanes x").startswith("set -e; cd ~/'lanes x'; ")
+
+
+def test_a_host_that_is_not_a_plain_alias_is_dropped(tmp_path):
+    import subprocess, sys
+    for bad, want in (("-oProxyCommand=x", ""), ("a b", ""), ("", ""), ("ops-a.lan_1", "ops-a.lan_1")):
+        env = {"TRACEDB_OPS_HOST": bad, "TRACEDB_ENV_FILE": str(tmp_path / "none"), "PATH": "/usr/bin:/bin"}
+        r = subprocess.run([sys.executable, "-c", "from tracedb import ask; print(repr(ask.LIVE_HOST))"],
+                           env=env, capture_output=True, text=True, check=True)
+        assert r.stdout.strip() == repr(want)
+
+
+def test_memory_push_refuses_an_option_like_host(tmp_path):
+    import subprocess, pathlib
+    sh = pathlib.Path(__file__).resolve().parents[1] / "tools/memory_push.sh"
+    for bad in ("-oProxyCommand=x", ""):
+        r = subprocess.run(["bash", str(sh)], env={"HOME": str(tmp_path), "TRACEDB_OPS_HOST": bad, "PATH": "/usr/bin:/bin"},
+                           capture_output=True, text=True)
+        assert r.returncode == 2 and "ssh host alias" in r.stderr
