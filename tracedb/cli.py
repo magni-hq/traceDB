@@ -75,7 +75,7 @@ def main(argv=None):
     p.add_argument("--max-bytes", type=int); p.add_argument("--out")
     p = sp.add_parser("blob-info"); p.add_argument("path")
     p = sp.add_parser("search", help="full-text search over the store's FTS index (index/fts.sqlite)")
-    p.add_argument("text", nargs="+"); p.add_argument("--prefix", default=""); p.add_argument("--limit", type=int, default=50, help="max hits (0 = 1000)")
+    p.add_argument("text", nargs="+"); p.add_argument("--prefix", default=""); p.add_argument("--limit", type=int, default=50, help="max hits (0 = 1000, the ceiling; above it stderr says capped)")
     p.add_argument("--per-file", type=int, default=3, help="max hits per file")
     p.add_argument("--paths", action="store_true", help="search file paths only")
     p.add_argument("--index", default="index/fts.sqlite", help="legacy single-file index key (used only if no v3 index exists)")
@@ -189,8 +189,13 @@ def main(argv=None):
             ix = IndexSet.open(ist, st)
             if ix is not None:
                 from .ask import plain_query
-                out(ix.search(plain_query(" ".join(a.text)), a.prefix, a.limit, a.paths, snippets=not a.no_snippets,
-                              per_file=a.per_file)); return 0
+                from .index import MAX_LIMIT
+                hits = ix.search(plain_query(" ".join(a.text)), a.prefix, a.limit, a.paths, snippets=not a.no_snippets,
+                                 per_file=a.per_file)
+                if a.limit > MAX_LIMIT and len(hits) >= MAX_LIMIT:  # never a silent cut: say the list may be partial
+                    print(f"tracedb search: capped at {MAX_LIMIT} hits (asked {a.limit}); narrow with --prefix",
+                          file=sys.stderr)
+                out(hits); return 0
             e = st.locate(a.index)
             if not e:
                 print(f"no index at {a.index}; build with build_index.py", file=sys.stderr); return 4

@@ -4,6 +4,7 @@
 #   0 self-update (git pull traceDB/ontolagni)      1 Mac inbox -> redacted store + vault + blobs, then ack (sha256) for the Mac
 #   2 pull extra boxes listed in box-pull.txt        3 GitHub repos (gh_capture; off unless TRACEDB_BOX_GH=1)
 #   4 index update + merge + verify                  5 ontology/wiki rebuild (at most every 1 h, or FORCE_ONTOLOGY=1)
+#   (4-5 off unless TRACEDB_BOX_INDEX=1: tools/index_cycle.sh runs them on a host with the redaction config)
 #   6 heartbeat (S3 health/heartbeat.json) + CloudWatch metric Tracedb/Sync SyncOK (alarm = no datapoint for 3 h)
 # Log: ~/tracedb-work/logs/box-<UTC>.log (last 30 kept). Crash-safe: flock single instance, every step idempotent.
 export PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH
@@ -59,6 +60,10 @@ if [ -n "$GHT" ]; then
 else alert "no GitHub token in vault home/gh-current/hosts.yml: one-time step, see docs/SYNC_BOX.md"; fail=1; fi
 fi
 
+# Steps 4-5 write the main store, which needs the redaction config this box does not hold. Off by default since
+# 2026-12-09: tools/index_cycle.sh runs them on a host that has it. Set TRACEDB_BOX_INDEX=1 to run them here again.
+if [ "${TRACEDB_BOX_INDEX:-0}" != 1 ]; then log "== 4-5 index + ontology: skipped, tools/index_cycle.sh runs them elsewhere (TRACEDB_BOX_INDEX!=1)"
+else
 log "== 4 index"
 $T sync && $T index update --jobs 4 || { log "index rc=$?"; fail=1; }
 # every search opens every generation: fold the deltas into one or two once they pile up (124 after 15 days, 2026-11-26)
@@ -71,6 +76,7 @@ if [ "${FORCE_ONTOLOGY:-0}" = 1 ] || [ ! -f $LASTO ] || [ $((NOW - $(cat $LASTO)
   $PY $TL/tls13_client.py get "${TRACEDB_STORE%/*}/setup/describe.json" describe.json 2>/dev/null || true
   if DESCRIBE=$PWD/describe.json bash $TL/rebuild_ontology.sh; then echo $NOW > $LASTO; else log "ontology rc=$?"; fail=1; fi
 else log "skip (built $(( (NOW - $(cat $LASTO))/60 )) min ago)"; fi
+fi
 
 if [ $fail = 0 ]; then
   bash $HB ok "full cycle"

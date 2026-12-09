@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# index_cycle.sh -- search-index update + merge and the hourly ontology rebuild, on a host that holds the
+# redaction config (~/.config/tracedb/env with TRACEDB_REDACT_TERMS). Run by tools/systemd/tracedb-index-cycle.timer.
+# These were steps 4-5 of box_sync.sh; a sync box without the redaction config cannot write the main store
+# (the write guard refuses), so box_sync.sh now skips them unless TRACEDB_BOX_INDEX=1.
+# Stamps: $W/last-ok or $W/last-fail (UTC time of the last finished cycle).
+set -uo pipefail
+[ -f ~/.config/tracedb/env ] && { set -a; . ~/.config/tracedb/env; set +a; }
+TW=${TRACEDB_WORK:-$HOME/tracedb-work}; T=$TW/venv/bin/tracedb; PY=$TW/venv/bin/python
+TL=$(cd "$(dirname "$0")" && pwd)
+W=${INDEX_CYCLE_DIR:-$TW/index-cycle}; mkdir -p "$W"; cd "$W" || exit 1
+exec 9>"$W/lock"; flock -n 9 || { echo "another index cycle is running"; exit 0; }
+log() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
+fail=0
+log "index update"
+$T sync && nice -n 10 $T index update --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
+# every search opens every generation: fold the deltas once they pile up
+nice -n 10 $T index merge --min-deltas 48 || { log "index merge rc=$?"; fail=1; }
+LASTO=$W/last-ontology; NOW=$(date +%s)
+if [ ! -f "$LASTO" ] || [ $((NOW - $(cat "$LASTO"))) -gt "${ONTOLOGY_EVERY_S:-3600}" ]; then
+  log "ontology rebuild"
+  $PY "$TL/tls13_client.py" get "${TRACEDB_STORE%/*}/setup/describe.json" describe.json 2>/dev/null || true
+  if DESCRIBE=$W/describe.json nice -n 10 bash "$TL/rebuild_ontology.sh"; then echo "$NOW" > "$LASTO"; else log "ontology rc=$?"; fail=1; fi
+fi
+rm -f "$W/last-ok" "$W/last-fail"; date -u +%FT%TZ > "$W/last-$( [ $fail = 0 ] && echo ok || echo fail )"
+log "done fail=$fail"; exit $fail

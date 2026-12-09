@@ -1,0 +1,8 @@
+[Unit]
+Description=traceDB search-index update + hourly ontology rebuild (host with the redaction config; see tools/index_cycle.sh)
+[Service]
+Type=oneshot
+ExecStart=/bin/bash %h/code/traceDB/tools/index_cycle.sh
+StandardOutput=append:%h/tracedb-work/index-cycle/cycle.log
+StandardError=append:%h/tracedb-work/index-cycle/cycle.log
+TimeoutStartSec=5400
