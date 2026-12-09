@@ -1,0 +1,87 @@
+import hashlib
+
+import pytest
+
+from tracedb import Store, LocalBackend
+from tracedb import redact
+
+
+def alias(t, prefix="redacted-"):
+    return prefix + hashlib.sha256(t.lower().encode()).hexdigest()[:8]
+
+
+@pytest.fixture
+def st(tmp_path):
+    return Store(LocalBackend(tmp_path / "bucket"), cache_dir=str(tmp_path / "cache"), name="t")
+
+
+@pytest.fixture
+def terms(tmp_path, monkeypatch):
+    p = tmp_path / "terms.txt"
+    p.write_text("# made-up terms\nZorblax\tblock\nquuxco\n")
+    monkeypatch.setenv("TRACEDB_REDACT_TERMS", str(p))
+    for k in ("TRACEDB_REDACT_TERMS_SHA", "TRACEDB_REDACT_PATTERNS", "TRACEDB_REDACT_PATTERNS_SHA", "TRACEDB_REDACT_ALIAS"):
+        monkeypatch.delenv(k, raising=False)
+    return p
+
+
+def test_off_by_default_keeps_bytes(st, monkeypatch):
+    monkeypatch.delenv("TRACEDB_REDACT_TERMS", raising=False)
+    st.put([("a/zorblax.txt", b"Zorblax ships", None)])
+    assert st.read("a/zorblax.txt") == b"Zorblax ships"
+
+
+def test_put_redacts_text_and_path(st, terms):
+    st.put([("traces/zorblax/run.jsonl", b'{"who": "ZORBLAX", "via": "QuuxCo bot", "keep": "zorblaxian"}\n', None)])
+    key = f"traces/{alias('zorblax')}/run.jsonl"
+    assert st.locate("traces/zorblax/run.jsonl") is None
+    assert st.read(key) == ('{"who": "%s", "via": "%s bot", "keep": "zorblaxian"}\n'
+                            % (alias("ZORBLAX"), alias("QuuxCo"))).encode()
+
+
+def test_camelcase_boundary(st, terms):
+    st.put([("x.md", b"askZorblaxNow and myquuxco", None)])
+    assert st.read("x.md") == f"ask{alias('zorblax')}Now and myquuxco".encode()
+
+
+def test_non_utf8_bytes_kept_around_a_match(st, terms):
+    st.put([("x.log", b"\xff\xfe Zorblax \xc3", None)])
+    assert st.read("x.log") == b"\xff\xfe " + alias("zorblax").encode() + b" \xc3"
+
+
+def test_binary_and_index_untouched(st, terms):
+    st.put([("blob.bin", b"\0\0Zorblax", None), ("index/v3/g-zorblax.sqlite", b"Zorblax", None)])
+    assert st.read("blob.bin") == b"\0\0Zorblax"
+    assert st.read("index/v3/g-zorblax.sqlite") == b"Zorblax"
+
+
+def test_alias_prefix_and_patterns(st, terms, tmp_path, monkeypatch):
+    pat = tmp_path / "pat.txt"
+    pat.write_text("P1\t\\b(Zrb-\\d+)\\b\n")
+    monkeypatch.setenv("TRACEDB_REDACT_PATTERNS", str(pat))
+    monkeypatch.setenv("TRACEDB_REDACT_ALIAS", "c-")
+    st.put([("y.txt", b"see Zrb-42 for zorblax", None)])
+    assert st.read("y.txt") == f"see {alias('Zrb-42', 'c-')} for {alias('zorblax', 'c-')}".encode()
+
+
+@pytest.mark.parametrize("break_it", ["missing", "empty", "pin", "badpattern"])
+def test_fail_closed_writes_nothing(st, terms, tmp_path, monkeypatch, break_it):
+    if break_it == "missing":
+        terms.unlink()
+    elif break_it == "empty":
+        terms.write_text("# nothing\n\n")
+    elif break_it == "pin":
+        monkeypatch.setenv("TRACEDB_REDACT_TERMS_SHA", "0" * 64)
+    else:
+        pat = tmp_path / "pat.txt"
+        pat.write_text("P1\t(unclosed\n")
+        monkeypatch.setenv("TRACEDB_REDACT_PATTERNS", str(pat))
+    with pytest.raises(redact.RedactConfigError):
+        st.put([("z.txt", b"plain text", None)])
+    assert st.locate("z.txt") is None
+
+
+def test_pin_match_allows(st, terms, monkeypatch):
+    monkeypatch.setenv("TRACEDB_REDACT_TERMS_SHA", hashlib.sha256(terms.read_bytes()).hexdigest())
+    st.put([("ok.txt", b"Zorblax", None)])
+    assert st.read("ok.txt") == alias("zorblax").encode()
