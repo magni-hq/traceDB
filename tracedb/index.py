@@ -600,6 +600,20 @@ def _q(text: str) -> str:
     return " ".join(f'"{w}"' for w in ws[:-1]) + (" " if len(ws) > 1 else "") + f'"{ws[-1]}"*'
 
 
+def _or_noise(w: str) -> bool:
+    """A token too common to OR on its own: one character, or a number of at most 3 digits ("v0.34.0" splits into
+    v0, 34, 0). FTS5 ranks every chunk an OR term matches; "0" alone matched millions and one ask took 38 s (2026-12-09)."""
+    return len(w) < 2 or (w.isdigit() and len(w) <= 3)
+
+
+def _or_q(text: str) -> str:
+    """The OR fallback of an auto-built query, without noise tokens; '' when only noise is left (the AND query stands)."""
+    ws = [w for w in _terms(text) if not _or_noise(w)]
+    if len(ws) < 1:
+        return ""
+    return " OR ".join(f'"{w}"' for w in ws[:-1]) + (" OR " if len(ws) > 1 else "") + f'"{ws[-1]}"*'
+
+
 def make_snippet(text: str, terms: list[str], width: int = 160) -> str:
     low = text.lower()
     pos = -1
@@ -714,7 +728,9 @@ class IndexSet:
         pool = limit * per_file * _POOL_MULT
         queries = [q]
         if q is not text and len(_terms(text)) > 1:  # auto-built AND query: OR version is the fallback/filler
-            queries.append(q.replace('" "', '" OR "'))
+            orq = _or_q(text)
+            if orq:
+                queries.append(orq)
         out, seen_chunk, per = [], set(), {}
         for qq in queries:
             for sc, path, off, rl, note in self._collect(gens, qq, prefix, pool):
