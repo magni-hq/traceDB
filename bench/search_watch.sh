@@ -18,7 +18,7 @@ for set in real written auto; do
   row="$row, \"$set\": $(cat "$E/runs/$set.json")"
 done
 echo "$row}" >> "$E/history.jsonl"; tail -1 "$E/history.jsonl"
-flock -w 3500 /home/jerry/pb-intel/.ingest.lock timeout -k 30 600 $T put "$E" --prefix eval/search/ >/dev/null
+flock -w 3500 $HOME/pb-intel/.ingest.lock timeout -k 30 600 $T put "$E" --prefix eval/search/ >/dev/null
 # alert when the curated real-question score falls 2+ below its best so far
 $PY -I - "$E/history.jsonl" <<'PYEOF' > "$E/runs/alert.md" && [ -f "$INBOX" ] && (cd "$(dirname "$INBOX")" && AWS_PROFILE=lab-boto $PY "$INBOX" add --title "search eval: tracedb ask real-question score dropped" --from search-watch --kind infra --body "$E/runs/alert.md")
 import json, sys

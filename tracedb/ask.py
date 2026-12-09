@@ -63,8 +63,8 @@ def plain_query(text: str) -> str:
     return " ".join(keep[:TEXT_TERMS * 2]) if keep else text
 
 
-# "what is running now", "is X stuck": answered from snapshots pb-orch publishes (rsi-sync, stallwatch, the reapers),
-# each shown with its age. Exact live state still needs pb-orch itself (ops/stallwatch, ops/pb-team).
+# "what is running now", "is X stuck": answered from snapshots the ops host publishes (rsi-sync, stallwatch, the reapers),
+# each shown with its age. Exact live state still needs the ops host itself (ops/stallwatch, ops/pb-team).
 LIVE_WORDS = {"running", "now", "currently", "live", "stuck", "status", "alive", "idle", "active", "stopped", "dead",
               "busy", "hung", "stalled", "down", "up"}
 LIVE = {"registry": "rsi/registry/registry.json", "lanes": "rsi/lanes/pb-orch.json", "stallwatch": "rsi/stallwatch/status.json", "ec2": "rsi/reaper/ec2/status.json"}
@@ -379,7 +379,7 @@ def render(r: dict) -> str:
         L.append(f"(full text partial: {r['timing']['index_skipped_gens']} index generations not prefetched here yet)")
     lv = r.get("live")
     if lv:
-        L += ["", "## live state (read from pb-orch now when reachable, else its published snapshots; see ops/stallwatch)"]
+        L += ["", "## live state (read from the ops host now when reachable, else its published snapshots; see ops/stallwatch)"]
         if "registry" in lv:
             g = lv["registry"]
             L.append(f"active lanes by priority ({g['active']} of {g['total']} governed; {g['source']}, {g['age']}):")
