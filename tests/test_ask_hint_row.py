@@ -22,9 +22,9 @@ def test_no_match_hint_row_is_not_a_candidate():
 
 def test_dated_copies_of_one_plan_take_one_slot_the_newest():
     ranked = [{"id": "rsi/inbox/20261130-fill-plan-2026-11-30", "score": 0.9},
-              {"id": "ops/awsq-block", "score": 0.8},
+              {"id": "ops/block-page", "score": 0.8},
               {"id": "rsi/inbox/20261203-fill-plan-2026-12-03", "score": 0.7},
               {"id": "rsi/inbox/20261201-fill-plan-2026-12-01", "score": 0.6}]
     out = ask.collapse_series(ranked)
     assert [(c["id"], c["score"], c.get("older")) for c in out] == [
-        ("rsi/inbox/20261203-fill-plan-2026-12-03", 0.9, 2), ("ops/awsq-block", 0.8, None)]
+        ("rsi/inbox/20261203-fill-plan-2026-12-03", 0.9, 2), ("ops/block-page", 0.8, None)]
