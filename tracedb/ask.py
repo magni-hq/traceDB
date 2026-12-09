@@ -235,12 +235,17 @@ def split_parts(text: str) -> list[str]:
     return asks[:3] if len(segs) > 1 and asks else [text]
 
 
+def _nodes(rows) -> list:
+    """Real nodes only: on no match `find` returns a {"kind": "hint", "id": None} row with search advice."""
+    return [r for r in rows if isinstance(r.get("id"), str) and r.get("kind") != "hint"]
+
+
 def _rank(part: str, onto, ix, limit: int, timing: dict) -> tuple[list, str]:
     """Ranked candidates for one ask: ontology + full text fused, anchors applied, curated pages first."""
     words = content_words(part)
     q = " ".join(words)
     t = time.time()
-    found = [r for r in (onto.find(q, limit=limit * 2) if onto else []) if "id" in r]
+    found = _nodes(onto.find(q, limit=limit * 2) if onto else [])
     timing["find"] = round(timing.get("find", 0) + time.time() - t, 2)
     t = time.time()
     try:
@@ -272,7 +277,7 @@ def _rank(part: str, onto, ix, limit: int, timing: dict) -> tuple[list, str]:
     anchors = anchor_terms(part, words, onto)
     if anchors and onto is not None:
         for a in anchors:  # the nodes a distinctive word points at must be candidates
-            for r, n in enumerate(x for x in onto.find(a, limit=3) if "id" in x):
+            for r, n in enumerate(_nodes(onto.find(a, limit=3))):
                 c = slot(n["id"])
                 c["score"] += 0.5 / (RRF_K + r)
                 if "ontology" not in c["via"]:
