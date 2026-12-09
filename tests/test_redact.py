@@ -137,3 +137,13 @@ def test_vault_set_to_main_store_still_redacts(tmp_path, terms, monkeypatch):
     st = open_store(main, cache_dir=str(tmp_path / "c"))
     st.put([("a.txt", b"Zorblax", None)])
     assert st.read("a.txt") == alias("zorblax").encode()
+
+
+def test_non_ascii_term_against_ascii_text(st, tmp_path, monkeypatch):
+    p = tmp_path / "t.txt"
+    p.write_text("Fook\u017f\n")  # made-up term spelled with U+017F; IGNORECASE matches it to ASCII "FOOKS"
+    monkeypatch.setenv("TRACEDB_REDACT_TERMS", str(p))
+    for k in ("TRACEDB_REDACT_TERMS_SHA", "TRACEDB_REDACT_PATTERNS", "TRACEDB_REDACT_ALIAS"):
+        monkeypatch.delenv(k, raising=False)
+    st.put([("k.txt", b"hi FOOKS there", None)])
+    assert st.read("k.txt") == f"hi {alias('FOOKS')} there".encode()
