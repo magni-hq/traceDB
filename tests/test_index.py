@@ -225,5 +225,9 @@ def test_search_says_when_the_limit_was_capped(tmp_path, monkeypatch, capsys):
     got = capsys.readouterr()
     assert len(json.loads(got.out)) == 1
     assert "capped at 1 hits (asked 5)" in got.err
-    assert main(["--store", store, "--json", "search", "user", "--limit", "1"]) == 0
-    assert capsys.readouterr().err == ""
+    for at_ceiling in ("1", "0"):  # the ceiling reached counts too, not only a limit above it
+        assert main(["--store", store, "--json", "search", "user", "--limit", at_ceiling]) == 0
+        assert f"capped at 1 hits (asked {at_ceiling})" in capsys.readouterr().err
+    monkeypatch.setattr(tracedb.index, "MAX_LIMIT", 50)
+    assert main(["--store", store, "--json", "search", "user", "--limit", "0"]) == 0
+    assert capsys.readouterr().err == ""                            # fewer hits than the ceiling: no line
