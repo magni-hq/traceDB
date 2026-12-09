@@ -117,3 +117,13 @@ def test_vault_store_is_never_redacted(tmp_path, terms, monkeypatch):
     assert v.read("home/ssh/zorblax") == b"key for Zorblax"
     o.put([("a.txt", b"Zorblax", None)])
     assert o.read("a.txt") == alias("zorblax").encode()
+
+
+def test_non_ascii_case_fold_still_redacts(st, tmp_path, monkeypatch):
+    p = tmp_path / "t.txt"
+    p.write_text("Fooks\n")  # made-up term ending in 's'
+    monkeypatch.setenv("TRACEDB_REDACT_TERMS", str(p))
+    for k in ("TRACEDB_REDACT_TERMS_SHA", "TRACEDB_REDACT_PATTERNS", "TRACEDB_REDACT_ALIAS"):
+        monkeypatch.delenv(k, raising=False)
+    st.put([("k.txt", "hi FOOK\u017f there".encode(), None)])  # U+017F long s folds to 's' under IGNORECASE
+    assert st.read("k.txt") == f"hi {alias('FOOK\u017f')} there".encode()
