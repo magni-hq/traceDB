@@ -18,7 +18,7 @@
 set -euo pipefail
 cd ~/tracedb-work
 export AWS_PROFILE=${AWS_PROFILE:-lab}
-BUCKET=tracedb-all-618283574049-us-east-1
+BUCKET=tracedb-all-$(venv/bin/python traceDB/tools/tls13_client.py whoami Account)-us-east-1   # named after the account; set -e stops on a failed lookup
 export TRACEDB_STORE=s3://$BUCKET/store
 export TRACEDB_SYNC_TTL=0
 JOBS=${JOBS:-4}
