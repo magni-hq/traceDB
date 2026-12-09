@@ -6,6 +6,7 @@ Off unless TRACEDB_REDACT_TERMS names a terms file. The file lives outside this 
   TRACEDB_REDACT_PATTERNS      optional path: '<id>\\t<regex>' per line; group 1 (or the whole match) is aliased
   TRACEDB_REDACT_PATTERNS_SHA  optional sha256 pin of that file
   TRACEDB_REDACT_ALIAS         alias prefix (default 'redacted-'); alias = prefix + sha256(term.lower())[:8]
+The vault store ($VAULT_STORE, opened by spec) is never redacted: its files are credentials that must stay byte-exact.
 Fail closed: when TRACEDB_REDACT_TERMS is set but the file is missing, unreadable, off its pin or empty (or a pattern does
 not compile), load() raises RedactConfigError and Store.put writes nothing.
 A term matches case-insensitively at a word boundary or a lower->Upper CamelCase transition on each side. Data that looks
@@ -107,6 +108,12 @@ def load() -> Optional[Redactor]:
 
 # Keys the index writes (index.py _publish/build): SQLite gens, their zlib .files state, the manifest, the legacy file.
 _INDEX_KEY = re.compile(r"index/(?:fts\.sqlite|v3/MANIFEST\.json|v3/g-[a-z]\d+-[0-9a-f]{12}\.(?:sqlite|files))")
+
+
+def exempt_store(spec: Optional[str]) -> bool:
+    """True for the vault store ($VAULT_STORE): credentials are stored byte-exact."""
+    v = os.environ.get("VAULT_STORE", "").strip()
+    return bool(spec and v) and spec.strip().rstrip("/") == v.rstrip("/")
 
 
 def applies(path: str) -> bool:
