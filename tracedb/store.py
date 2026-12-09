@@ -294,6 +294,8 @@ class Store:
     def put(self, items: Iterable[tuple[str, "bytes | str", Optional[dict]]], retries: int = 20) -> dict:
         """items: (path, bytes | local-file-path, meta). Idempotent: same path+content is a no-op."""
         red = _redact.load()  # None when off; raises (nothing written) when configured but broken
+        rstat = {"items": 0, "terms": 0, "binary_kept": 0}
+        extra = {"redact": rstat} if red else {}
         self.sync()
         known = {}
         todo = []
@@ -302,8 +304,12 @@ class Store:
                 with open(data, "rb") as f:
                     data = f.read()
             if red and _redact.applies(path):
-                path, _ = red.text(path)
-                data, _ = red.data(data)
+                path, kp = red.text(path)
+                data, kd = red.data(data)
+                rstat["terms"] += kp + kd
+                rstat["items"] += bool(kp or kd)
+                if b"\0" in data[:_redact.SNIFF]:
+                    rstat["binary_kept"] += 1  # bytes left as is: logged in the result, never silent
             h = _sha(data)
             row = self.db.execute("SELECT sha,size,exts,meta FROM entries WHERE path=?", (path,)).fetchone()
             if row and row[0] == h:
@@ -314,7 +320,7 @@ class Store:
                 base = (row[1], json.loads(row[2]), json.loads(row[3]))
             todo.append((path, data, h, meta, base))
         if not todo:
-            return {"added": 0, "packs": 0, "bytes": 0}
+            return {"added": 0, "packs": 0, "bytes": 0, **extra}
         todo.sort(key=lambda t: t[0])  # path order = locality (same dir adjacent in a pack)
         rows, packs, cur, cur_len, wire = [], [], [], 0, 0
         pack_rows: list[dict] = []
@@ -375,7 +381,9 @@ class Store:
                 self.compact()
             except CASConflict:
                 pass  # someone committed meanwhile; a later put will compact
-        return {"added": len(rows), "packs": len(packs), "bytes": wire, "segment": sid}
+        if red and rstat["binary_kept"]:
+            log.info("redact: %d binary item(s) kept unredacted", rstat["binary_kept"])
+        return {"added": len(rows), "packs": len(packs), "bytes": wire, "segment": sid, **extra}
 
     def compact(self, retries: int = 20) -> dict:
         """Merge all segments into one. Old segments stay (orphans) until GC; HEAD flip is atomic.

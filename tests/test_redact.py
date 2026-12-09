@@ -85,3 +85,14 @@ def test_pin_match_allows(st, terms, monkeypatch):
     monkeypatch.setenv("TRACEDB_REDACT_TERMS_SHA", hashlib.sha256(terms.read_bytes()).hexdigest())
     st.put([("ok.txt", b"Zorblax", None)])
     assert st.read("ok.txt") == alias("zorblax").encode()
+
+
+def test_result_counts_and_binary_kept_is_reported(st, terms):
+    r = st.put([("a.txt", b"Zorblax and quuxco", None), ("b.bin", b"\0Zorblax", None), ("c.txt", b"plain", None)])
+    assert r["redact"] == {"items": 1, "terms": 2, "binary_kept": 1}
+    assert st.read("b.bin") == b"\0Zorblax"
+
+
+def test_result_has_no_redact_key_when_off(st, monkeypatch):
+    monkeypatch.delenv("TRACEDB_REDACT_TERMS", raising=False)
+    assert "redact" not in st.put([("a.txt", b"x", None)])
