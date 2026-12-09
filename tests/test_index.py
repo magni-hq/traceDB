@@ -205,3 +205,10 @@ def test_ask_runs_on_ask_host(tmp_path, monkeypatch):
     argv = seen["argv"]
     assert argv[:2] == ["ssh", "-o"] and "lane-host" in argv
     assert "ask 'where is' 'x'\"'\"'s page' --limit 3" in argv[-1]
+
+
+def test_or_fallback_skips_noise_tokens():
+    from tracedb.index import _or_q
+    assert _or_q("cold v0.34.0 prewarm") == '"cold" OR "v0" OR "prewarm"*'
+    assert _or_q("x 2 34") == ""
+    assert _or_q("2024 azure") == '"2024" OR "azure"*'
