@@ -8,7 +8,8 @@ No IPs or keys are recorded here: machines are reached only through `~/.ssh/conf
 
 | Piece | Where | What it does |
 |---|---|---|
-| `tools/box_sync.sh` | box, `tracedb-sync.timer` (30 min after the last cycle) | self-update, Mac inbox ingest, GitHub capture, index update, verify, ontology (every 6 h), heartbeat |
+| `tools/box_sync.sh` | box, `tracedb-sync.timer` (30 min after the last cycle) | self-update, Mac inbox ingest, GitHub capture (off unless `TRACEDB_BOX_GH=1`), index update + ontology (off unless `TRACEDB_BOX_INDEX=1`), heartbeat |
+| `tools/index_cycle.sh` | a host with the redaction config, `tracedb-index-cycle.timer` (:07, :37) | index update + merge, ontology rebuild (hourly); the main store refuses writes from a host without that config |
 | `tools/box_heartbeat.sh` | box, `tracedb-alive.timer` (10 min) | writes `health/heartbeat.json` in the main bucket |
 | `tools/mac_push.py` | Mac, launchd `com.tracedb.push` (20 min) | rsync new files to the box inbox; prune files the box has confirmed |
 
@@ -51,7 +52,7 @@ Dry run without deleting: `python3 ~/.local/share/tracedb/mac_push.py --no-prune
     systemctl list-timers 'tracedb-*'
     sudo systemctl start tracedb-sync.service          # run a cycle now
     ls -t ~/tracedb-work/logs/box-*.log | head -1      # latest log; failures also in logs/ALERT.txt
-    FORCE_ONTOLOGY=1 bash ~/tracedb-work/traceDB/tools/box_sync.sh
+    TRACEDB_BOX_INDEX=1 FORCE_ONTOLOGY=1 bash ~/tracedb-work/traceDB/tools/box_sync.sh
     touch ~/tracedb-work/state/gh.hold                 # pause GitHub capture (rm to resume)
 
 Never put AWS credentials on the box (`~/.aws/credentials` would shadow the instance role), and do not run

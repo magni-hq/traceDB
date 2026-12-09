@@ -212,3 +212,18 @@ def test_or_fallback_skips_noise_tokens():
     assert _or_q("cold v0.34.0 prewarm") == '"cold" OR "v0" OR "prewarm"*'
     assert _or_q("x 2 34") == ""
     assert _or_q("2024 azure") == '"2024" OR "azure"*'
+
+
+def test_search_says_when_the_limit_was_capped(tmp_path, monkeypatch, capsys):
+    import tracedb.index
+    from tracedb.cli import main
+    st, work = mk(tmp_path)
+    build_index(st, st, jobs=1, work=work)
+    monkeypatch.setattr(tracedb.index, "MAX_LIMIT", 1)
+    store = str(tmp_path / "store")
+    assert main(["--store", store, "--json", "search", "user", "--limit", "5"]) == 0
+    got = capsys.readouterr()
+    assert len(json.loads(got.out)) == 1
+    assert "capped at 1 hits (asked 5)" in got.err
+    assert main(["--store", store, "--json", "search", "user", "--limit", "1"]) == 0
+    assert capsys.readouterr().err == ""
