@@ -67,7 +67,7 @@ def plain_query(text: str) -> str:
 # each shown with its age. Exact live state still needs pb-orch itself (ops/stallwatch, ops/pb-team).
 LIVE_WORDS = {"running", "now", "currently", "live", "stuck", "status", "alive", "idle", "active", "stopped", "dead",
               "busy", "hung", "stalled", "down", "up"}
-LIVE = {"lanes": "rsi/lanes/pb-orch.json", "stallwatch": "rsi/stallwatch/status.json", "ec2": "rsi/reaper/ec2/status.json"}
+LIVE = {"registry": "rsi/registry/registry.json", "lanes": "rsi/lanes/pb-orch.json", "stallwatch": "rsi/stallwatch/status.json", "ec2": "rsi/reaper/ec2/status.json"}
 
 
 def _age(ts: str) -> str:
@@ -84,7 +84,11 @@ LIVE_HOST = os.environ.get("TRACEDB_ASK_LIVE_HOST", "pb-orch")
 # run where the lanes live: the lane registry (0.06 s) and stallwatch's own status file, both read fresh
 _LIVE_SH = ("set -e; cd ~/rsi-system; mkdir -p ~/.cache/ask-live; "
             "python3 lab/rsi-vis/lanes.py --host pb-orch --out ~/.cache/ask-live/lanes.json >/dev/null; "
-            "echo @@lanes; cat ~/.cache/ask-live/lanes.json; echo; echo @@stallwatch; cat ~/.local/state/stallwatch/status.json")
+            "echo @@lanes; cat ~/.cache/ask-live/lanes.json; echo; echo @@stallwatch; cat ~/.local/state/stallwatch/status.json; "
+            "echo; echo @@registry; cat ~/rsi-vis-data/registry.json 2>/dev/null || true")
+# the governed lane registry (team, priority, status, seats, newest status line), built every 5 min next to the lanes.
+# When present it replaces the raw lane-manifest list, which also holds every finished or parked manifest.
+REGISTRY_ROWS = 40
 
 
 def _live_fetch() -> tuple[dict, str]:
@@ -127,8 +131,19 @@ def live_summary(store) -> dict:
             except Exception:
                 pass
     out = {}
+    R = got.get("registry")
+    if R and R.get("rows"):
+        rows = [x for x in R["rows"] if x.get("status") == "active"]
+        out["registry"] = {"source": src["registry"], "age": _age((R.get("meta") or {}).get("snapshot", "")),
+                           "active": len(rows), "total": len(R["rows"]),
+                           "lanes": [f"{x['lane']}: P{x.get('priority')} rsi={x.get('rsi')} {len(x.get('live') or [])}/"
+                                     f"{x.get('max_seats', '?')} seats live"
+                                     + (f", status {x['status_age_h']} h old{' STALE' if x.get('stale') else ''}"
+                                        if x.get("status_age_h") is not None else ", no status line")
+                                     + (f": {' '.join(str(x['status_head']).split())[:140]}" if x.get("status_head") else "")
+                                     for x in sorted(rows, key=lambda x: (x.get("priority", 9), x["lane"]))[:REGISTRY_ROWS]]}
     L = got.get("lanes")
-    if L:
+    if L and "registry" not in out:
         out["lanes"] = {"source": src["lanes"], "age": _age(L.get("generated", "")),
                         "lanes": [f"{x['lane']}: {x.get('state')}, {len(x.get('live_seats') or [])}/{len(x.get('seats') or [])} seats live"
                                   + (f" ({', '.join(x['live_seats'][:8])})" if x.get("live_seats") else "") for x in L.get("lanes", [])]}
@@ -339,6 +354,10 @@ def render(r: dict) -> str:
     lv = r.get("live")
     if lv:
         L += ["", "## live state (read from pb-orch now when reachable, else its published snapshots; see ops/stallwatch)"]
+        if "registry" in lv:
+            g = lv["registry"]
+            L.append(f"active lanes by priority ({g['active']} of {g['total']} governed; {g['source']}, {g['age']}):")
+            L += [f"  - {x}" for x in g["lanes"]]
         if "lanes" in lv:
             L.append(f"lanes ({lv['lanes']['source']}, {lv['lanes']['age']}):")
             L += [f"  - {x}" for x in lv["lanes"]["lanes"]]
