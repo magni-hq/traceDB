@@ -192,9 +192,10 @@ def main(argv=None):
                 from .index import MAX_LIMIT
                 hits = ix.search(plain_query(" ".join(a.text)), a.prefix, a.limit, a.paths, snippets=not a.no_snippets,
                                  per_file=a.per_file)
-                if a.limit > MAX_LIMIT and len(hits) >= MAX_LIMIT:  # never a silent cut: say the list may be partial
-                    print(f"tracedb search: capped at {MAX_LIMIT} hits (asked {a.limit}); narrow with --prefix",
-                          file=sys.stderr)
+                eff = MAX_LIMIT if a.limit <= 0 else min(a.limit, MAX_LIMIT)
+                if eff == MAX_LIMIT and len(hits) >= MAX_LIMIT:  # never a silent cut: say the list may be partial
+                    print(f"tracedb search: capped at {MAX_LIMIT} hits (asked {a.limit}); more may exist, "
+                          "narrow with --prefix", file=sys.stderr)
                 out(hits); return 0
             e = st.locate(a.index)
             if not e:
