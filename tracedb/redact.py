@@ -36,7 +36,9 @@ class Redactor:
     def text(self, s: str) -> tuple[str, int]:
         n = 0
         rxs = self.rxs
-        if self.terms:  # rxs[0] is the term regex: skip it when no term occurs at all (a plain substring test)
+        # rxs[0] is the term regex: skip it when no term occurs at all. Only for ASCII text: re's IGNORECASE folds some
+        # non-ASCII letters (U+017F long s, U+212A Kelvin) onto ASCII ones that str.lower() does not.
+        if self.terms and s.isascii():
             low = s.lower()
             if not any(t in low for t in self.terms):
                 rxs = rxs[1:]
