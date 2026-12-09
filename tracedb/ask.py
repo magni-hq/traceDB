@@ -296,7 +296,28 @@ def _rank(part: str, onto, ix, limit: int, timing: dict) -> tuple[list, str]:
         if "cmd" not in c:
             c["cmd"] = f"tracedb get {c['readme']}" if c.get("readme") else f"tracedb ls {c['id']}/ --limit 50"
         c["score"] = round(c["score"], 4)
-    return sorted(cand.values(), key=lambda c: -c["score"])[:limit], q
+    return collapse_series(sorted(cand.values(), key=lambda c: -c["score"]))[:limit], q
+
+
+DATED = re.compile(r"20\d\d-?[01]\d-?[0-3]\d(?:T?\d{4,6}Z?)?")
+
+
+def collapse_series(ranked: list) -> list:
+    """Dated copies of one thing (rsi/inbox/20261130-plan-2026-11-30, ...-20261203-...) take one slot: the newest copy,
+    at the series' best rank, with "older": how many it hides. Otherwise four stale daily plans fill the top four."""
+    out, at = [], {}
+    for c in ranked:
+        key = DATED.sub("#", c["id"])
+        if key == c["id"]:
+            out.append(c)
+        elif key not in at:
+            at[key] = len(out); out.append(c)
+        else:
+            i = at[key]; keep, old = (c, out[i]) if DATED.findall(c["id"]) > DATED.findall(out[i]["id"]) else (out[i], c)
+            keep["older"] = out[i].get("older", 0) + 1
+            keep["score"] = max(keep["score"], old["score"])
+            out[i] = keep
+    return out
 
 
 def ask(store, question: str, limit: int = 8, page: bool = True, index_store=None) -> dict:
@@ -386,7 +407,8 @@ def render(r: dict) -> str:
     for i, c in enumerate(r["hits"], 1):
         what = c.get("summary") or c.get("snippet") or ""
         what = " ".join(what.split())[:220]
-        L.append(f"{i}. {c['id']}  [{'+'.join(c['via'])}]  {what}")
+        older = f"  (+{c['older']} older dated copies)" if c.get("older") else ""
+        L.append(f"{i}. {c['id']}  [{'+'.join(c['via'])}]{older}  {what}")
         L.append(f"   -> {c['cmd']}")
     if not r["hits"]:
         L.append("nothing found: try other words (a path fragment, a phrase from its output), then `ontolagni find ops search`")
