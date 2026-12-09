@@ -29,6 +29,25 @@ def _ask_remote(host: str, a) -> int:
     return subprocess.call(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd])
 
 
+def _ctx(a) -> int:
+    """`tracedb ctx NAME`: one call for everything about a team/topic. The site supplies the provider (it knows its own
+    team files): $TRACEDB_CTX_CMD, else `tracedb-ctx` on PATH, else $TRACEDB_ASK_HOST's `tracedb ctx` over ssh.
+    With none of these it answers like `tracedb ask NAME`."""
+    import shlex, shutil, subprocess
+    args = [*a.name] + (["--json"] if a.json else [])
+    prov = os.environ.get("TRACEDB_CTX_CMD") or shutil.which("tracedb-ctx")
+    if prov:
+        return subprocess.call([*shlex.split(prov), *args])
+    host = os.environ.get("TRACEDB_ASK_HOST")
+    if host:
+        cmd = ("set -a; [ -f ~/.config/tracedb/env ] && . ~/.config/tracedb/env; set +a; "
+               "T=$(command -v tracedb || echo ~/.local/bin/tracedb); exec \"$T\" ctx " + shlex.join(args))
+        rc = subprocess.call(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd])
+        if rc != 255:
+            return rc
+    return -1  # no provider: the caller answers as ask
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="tracedb")
     ap.add_argument("--store", default=os.environ.get("TRACEDB_STORE"))
@@ -67,6 +86,8 @@ def main(argv=None):
     p.add_argument("--no-page", action="store_true", help="do not print the best page inline")
     p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p.add_argument("--index-store", help="store holding the v3 index (default: the data store)")
+    p = sp.add_parser("ctx", help="everything about one team or topic in one call (site provider: $TRACEDB_CTX_CMD / tracedb-ctx)")
+    p.add_argument("name", nargs="+"); p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p = sp.add_parser("health", help="sync box heartbeat age (s3://<bucket>/health/heartbeat.json); exit 2 if stale")
     p.add_argument("--max-age-h", type=float, default=3.0)
     p = sp.add_parser("index", help="build/update the v3 sharded search index (reads text from the store, writes index/v3/*)")
@@ -81,6 +102,11 @@ def main(argv=None):
         rc = _ask_remote(os.environ["TRACEDB_ASK_HOST"], a)
         if rc != 255:  # 255 = ssh itself failed: answer locally instead
             return rc
+    if a.cmd == "ctx":
+        rc = _ctx(a)
+        if rc >= 0:
+            return rc
+        a.cmd, a.text, a.limit, a.no_page, a.index_store = "ask", a.name, 8, False, None
     if not a.store:
         print("set --store or TRACEDB_STORE", file=sys.stderr); return 1
     if a.cmd == "health":
