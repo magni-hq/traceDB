@@ -9,9 +9,10 @@ A host that must never write unredacted has a marker file, /etc/tracedb/require-
 there, finding no TRACEDB_REDACT_TERMS anywhere (env file missing, mistyped, or without the line) raises
 RedactConfigError instead of turning redaction off. <home> is the account's home from the password database, never
 $HOME or '~': a process run with another HOME still finds the env file and the marker.
-On any host, Store.put refuses to write the main store (TRACEDB_STORE from the process, $TRACEDB_ENV_FILE or
-<home>/.config/tracedb/env, compared without '?query' and extra '/') with redaction off, unless that last file sets
-TRACEDB_REDACT_OFF=1 and the host has no marker (for_store()).
+On every host, Store.put with redaction off refuses every s3:// store (any bucket or prefix, named or not) and a local
+store that is the main store (TRACEDB_STORE from the process, $TRACEDB_ENV_FILE or <home>/.config/tracedb/env); only the
+vault is exempt (for_store()). The one escape: TRACEDB_REDACT_OFF=1 in <home>/.config/tracedb/env (never the process
+environment or $TRACEDB_ENV_FILE) on a host with no require-redaction marker.
   TRACEDB_REDACT_TERMS         path: one term per line (text after a TAB is ignored), '#' comments
   TRACEDB_REDACT_TERMS_SHA     optional sha256 pin of that file
   TRACEDB_REDACT_PATTERNS      optional path: '<id>\\t<regex>' per line; group 1 (or the whole match) is aliased
@@ -101,7 +102,7 @@ _home = _pw_home  # tests point this at a tmp dir
 def required_markers() -> list:
     extra = os.environ.get("TRACEDB_REDACT_REQUIRED_FILE")
     return [ETC_MARKER, os.path.join(_home(), USER_MARKER)] + ([extra] if extra else [])
-OFF_KEY = "TRACEDB_REDACT_OFF"  # '1' in <home>/.config/tracedb/env only: this host may write the main store unredacted
+OFF_KEY = "TRACEDB_REDACT_OFF"  # '1' in <home>/.config/tracedb/env only, on a host with no marker
 _KEYS = ("TRACEDB_REDACT_TERMS", "TRACEDB_REDACT_TERMS_SHA", "TRACEDB_REDACT_PATTERNS", "TRACEDB_REDACT_PATTERNS_SHA",
          "TRACEDB_REDACT_ALIAS")
 
@@ -216,22 +217,24 @@ def main_stores() -> set:
 
 
 def for_store(spec: Optional[str]) -> Optional[Redactor]:
-    """The Redactor Store.put uses for a store: None for the vault store; raises RedactConfigError when redaction is
-    off and the store is the main store, unless <home>/.config/tracedb/env sets TRACEDB_REDACT_OFF=1 on a host with no
-    marker. The opt-out is read from that one file only (never the process environment or $TRACEDB_ENV_FILE), so a
-    caller cannot turn the guard off by its own environment."""
+    """The Redactor Store.put uses for a store: None for the vault store, or for a local non-main store with redaction
+    off; raises RedactConfigError when redaction is off and the store is on S3 (any bucket: the main store, a sibling
+    prefix, or a bucket nobody named in an env file) or is the main store, unless <home>/.config/tracedb/env sets
+    TRACEDB_REDACT_OFF=1 and the host has no marker. The opt-out is read from that one file only, so a caller cannot
+    turn the guard off through its own environment."""
     if exempt_store(spec):
         return None
     red = load()
     if red is not None:
         return red
     key = _store_key(spec)
-    if key and key in main_stores():
+    if key.startswith("s3://") or (key and key in main_stores()):
         off = _env_file(_home_env_file()).get(OFF_KEY, "").strip() == "1"
-        if not off or any(os.path.lexists(m) for m in required_markers()):
-            raise RedactConfigError("redact: refusing to write the main store unredacted: no TRACEDB_REDACT_TERMS is "
-                                    "configured (set it, or TRACEDB_REDACT_OFF=1 in the env file on a host allowed to "
-                                    "write unredacted)")
+        if off and not any(os.path.lexists(m) for m in required_markers()):
+            return None
+        raise RedactConfigError("redact: refusing to write an S3 or main store unredacted: no TRACEDB_REDACT_TERMS is "
+                                "configured (set it, write through a host that has it, or set TRACEDB_REDACT_OFF=1 in the "
+                                "account env file on a host allowed to write unredacted)")
     return None
 
 
