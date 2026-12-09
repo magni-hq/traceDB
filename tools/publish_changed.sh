@@ -9,16 +9,26 @@ PY=~/tracedb-work/venv/bin/python
 TOOL=~/code/traceDB/tools/publish_ops.py
 STATE=~/.local/state/ops-publish; mkdir -p "$STATE"
 declare -A SRC=([ops]="${OPS_DIR:-$HOME/tracedb-work/ops}" [memory]="${MEMORY_DIR:-$HOME/tracedb-work/memory/laptop}")
+# sha1 of the store's "<path> <sha>" listing under <root>/ (its own put changes it too: recomputed after a publish)
+served() { timeout 120 "${PY%/python}/tracedb" ls "$1/" 2>/dev/null \
+  | $PY -c 'import json,sys; print("\n".join(sorted(e["path"] + " " + str(e.get("sha")) for e in json.load(sys.stdin))))' \
+  | sha1sum | cut -c1-40; }
 rc=0
 for root in ops memory; do
   d=${SRC[$root]}
   [ -d "$d" ] || { echo "$root: no $d"; continue; }
   dig=$(cd "$d" && find . -name '*.md' -type f -print0 | sort -z | xargs -0 sha1sum | sha1sum | cut -c1-40)
+  # plus what the store serves: a page put from another machine must reach publish_ops.py, whose guard pulls it into
+  # the local copy (else the local page stays behind until its next edit turns into a CONFLICT). A failed listing
+  # changes the digest too, so it costs one extra (idempotent) publish, never a missed one.
+  dig="$dig-$(served "$root")"
   if [ "$dig" = "$(cat "$STATE/$root.digest" 2>/dev/null)" ]; then echo "$root: unchanged"; continue; fi
   out=$(flock -w 3500 /home/jerry/pb-intel/.ingest.lock timeout -k 30 900 $PY "$TOOL" --root "$root" 2>&1); st=$?
   printf '%s\n' "$out" | grep -v 'README.md: '
   if [ $st = 0 ]; then
-    echo "$dig" > "$STATE/$root.digest"; echo "$root: published $(date -u +%FT%TZ)"
+    # the local half as read before the publish (an edit made meanwhile, or a page the guard pulled, makes the next
+    # run publish again: idempotent) and the store half after this publish's own put
+    echo "${dig%-*}-$(served "$root")" > "$STATE/$root.digest"; echo "$root: published $(date -u +%FT%TZ)"
   else
     echo "$root: publish failed"; rc=1
   fi
