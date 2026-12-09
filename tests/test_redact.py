@@ -207,3 +207,40 @@ def test_no_env_file_means_off(st, monkeypatch):
     _bare(monkeypatch)
     st.put([("a.txt", b"Zorblax", None)])
     assert st.read("a.txt") == b"Zorblax"
+
+
+@pytest.mark.parametrize("how", ["no-env-file", "env-file-without-terms"])
+def test_required_host_without_config_fails_closed(st, tmp_path, monkeypatch, how):
+    """On a host with the require-redaction marker, a missing or incomplete env file refuses instead of writing raw."""
+    _bare(monkeypatch)
+    marker = tmp_path / "require-redaction"
+    marker.write_text("")
+    monkeypatch.setenv("TRACEDB_REDACT_REQUIRED_FILE", str(marker))
+    if how == "env-file-without-terms":
+        env = tmp_path / "env"
+        env.write_text("TRACEDB_STORE=s3://x/y\n")
+        monkeypatch.setenv("TRACEDB_ENV_FILE", str(env))
+    with pytest.raises(redact.RedactConfigError):
+        st.put([("a.txt", b"Zorblax", None)])
+    assert st.locate("a.txt") is None
+
+
+def test_required_host_with_config_redacts(st, terms, tmp_path, monkeypatch):
+    marker = tmp_path / "require-redaction"
+    marker.write_text("")
+    monkeypatch.setenv("TRACEDB_REDACT_REQUIRED_FILE", str(marker))
+    st.put([("a.txt", b"Zorblax", None)])
+    assert st.read("a.txt") == alias("zorblax").encode()
+
+
+def test_required_host_vault_store_still_exempt(tmp_path, monkeypatch):
+    from tracedb.store import open_store
+    _bare(monkeypatch)
+    marker = tmp_path / "require-redaction"
+    marker.write_text("")
+    monkeypatch.setenv("TRACEDB_REDACT_REQUIRED_FILE", str(marker))
+    vault = str(tmp_path / "vault")
+    monkeypatch.setenv("VAULT_STORE", vault)
+    v = open_store(vault, cache_dir=str(tmp_path / "cv"))
+    v.put([("home/k", b"Zorblax", None)])
+    assert v.read("home/k") == b"Zorblax"

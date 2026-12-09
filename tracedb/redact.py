@@ -4,6 +4,9 @@ Off unless TRACEDB_REDACT_TERMS names a terms file. The file lives outside this 
 When TRACEDB_REDACT_TERMS is not in the process environment, the five TRACEDB_REDACT_* settings are read from the
 tracedb env file ($TRACEDB_ENV_FILE, default ~/.config/tracedb/env), so a caller that never sourced it (a bare systemd
 unit) still redacts. All five come from one source, never a mix. An env file that exists but cannot be read fails closed.
+A host that must never write unredacted has the marker file /etc/tracedb/require-redaction ($TRACEDB_REDACT_REQUIRED_FILE
+overrides the path): there, finding no TRACEDB_REDACT_TERMS anywhere (env file missing, mistyped, or without the line)
+raises RedactConfigError instead of turning redaction off.
   TRACEDB_REDACT_TERMS         path: one term per line (text after a TAB is ignored), '#' comments
   TRACEDB_REDACT_TERMS_SHA     optional sha256 pin of that file
   TRACEDB_REDACT_PATTERNS      optional path: '<id>\\t<regex>' per line; group 1 (or the whole match) is aliased
@@ -110,6 +113,9 @@ def load() -> Optional[Redactor]:
     cfg = _settings()
     tp = (cfg.get("TRACEDB_REDACT_TERMS") or "").strip()
     if not tp:
+        if os.path.lexists(os.environ.get("TRACEDB_REDACT_REQUIRED_FILE") or "/etc/tracedb/require-redaction"):
+            raise RedactConfigError("redact: this host requires redaction but no TRACEDB_REDACT_TERMS is configured "
+                                    "(env file missing or without it); refusing to write (fail closed)")
         return None
     pp = (cfg.get("TRACEDB_REDACT_PATTERNS") or "").strip()
     try:
