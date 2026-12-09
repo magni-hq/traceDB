@@ -158,7 +158,7 @@ def _bare(monkeypatch):
 def test_bare_caller_reads_the_env_file(st, tmp_path, monkeypatch):
     """A caller that never sourced the env file (a bare systemd unit) still redacts, with the file's pin and alias."""
     _bare(monkeypatch)
-    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(redact, "_home", lambda: str(tmp_path))  # $HOME in the file means the account home
     t = tmp_path / "terms.txt"
     t.write_text("Zorblax\n")
     pat = tmp_path / "pat.txt"
@@ -247,19 +247,62 @@ def test_required_host_vault_store_still_exempt(tmp_path, monkeypatch):
 
 
 def test_default_user_marker_fails_closed(st, tmp_path, monkeypatch):
-    """With no override, any default marker (e.g. the user-level one) makes a config-less put refuse."""
+    """The built-in user marker is <account home>/.local/share/tracedb/require-redaction (path pinned literally)."""
     _bare(monkeypatch)
-    monkeypatch.delenv("TRACEDB_REDACT_REQUIRED_FILE")
-    user = tmp_path / "share" / "require-redaction"
-    user.parent.mkdir()
+    user = tmp_path / "pwhome" / ".local/share/tracedb/require-redaction"
+    user.parent.mkdir(parents=True)
     user.write_text("")
-    monkeypatch.setattr(redact, "REQUIRED_MARKERS", (str(tmp_path / "etc-absent"), str(user)))
     with pytest.raises(redact.RedactConfigError):
         st.put([("a.txt", b"Zorblax", None)])
     assert st.locate("a.txt") is None
     user.unlink()
     st.put([("a.txt", b"Zorblax", None)])
     assert st.read("a.txt") == b"Zorblax"
+
+
+def test_etc_marker_fails_closed(st, tmp_path, monkeypatch):
+    _bare(monkeypatch)
+    etc = tmp_path / "etc-marker"
+    etc.write_text("")
+    monkeypatch.setattr(redact, "ETC_MARKER", str(etc))
+    with pytest.raises(redact.RedactConfigError):
+        st.put([("a.txt", b"Zorblax", None)])
+
+
+def test_override_adds_a_marker_never_replaces_the_defaults(st, tmp_path, monkeypatch):
+    """A mistyped TRACEDB_REDACT_REQUIRED_FILE must not switch off the built-in markers."""
+    _bare(monkeypatch)
+    user = tmp_path / "pwhome" / ".local/share/tracedb/require-redaction"
+    user.parent.mkdir(parents=True)
+    user.write_text("")
+    monkeypatch.setenv("TRACEDB_REDACT_REQUIRED_FILE", str(tmp_path / "typo-no-such-file"))
+    with pytest.raises(redact.RedactConfigError):
+        st.put([("a.txt", b"Zorblax", None)])
+    assert st.locate("a.txt") is None
+
+
+def test_fake_home_env_does_not_hide_marker_or_env_file(st, tmp_path, monkeypatch):
+    """A process run with another $HOME (a sandbox) still finds the account's marker and env file."""
+    _bare(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "fake"))
+    home = tmp_path / "pwhome"
+    (home / ".local/share/tracedb").mkdir(parents=True)
+    (home / ".local/share/tracedb/require-redaction").write_text("")
+    with pytest.raises(redact.RedactConfigError):
+        st.put([("a.txt", b"Zorblax", None)])
+    t = tmp_path / "terms.txt"
+    t.write_text("Zorblax\n")
+    (home / ".config/tracedb").mkdir(parents=True)
+    (home / ".config/tracedb/env").write_text(f"TRACEDB_REDACT_TERMS={t}\n")
+    st.put([("a.txt", b"Zorblax", None)])
+    assert st.read("a.txt") == alias("zorblax").encode()
+
+
+def test_pw_home_ignores_home_env(monkeypatch, tmp_path):
+    import pwd, os
+    monkeypatch.setenv("HOME", str(tmp_path / "fake"))
+    assert redact._pw_home() == pwd.getpwuid(os.getuid()).pw_dir
+
 
 
 def test_env_file_export_line_is_read(st, tmp_path, monkeypatch):
