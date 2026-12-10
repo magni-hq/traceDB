@@ -231,3 +231,50 @@ def test_cas_budget_is_parsed_once_and_named_when_malformed(raw, ok):
             S._parse_cas_budget(raw)
     else:
         assert S._parse_cas_budget(raw) == ok
+
+
+def test_delete_removes_entries_and_survives_compaction_and_rebuild(tmp_path):
+    b = LocalBackend(tmp_path / "bucket")
+    a = Store(b, cache_dir=str(tmp_path / "ca"), name="t")
+    c = Store(b, cache_dir=str(tmp_path / "cc"), name="t")
+    d = mk(10)
+    a.put((p, x, None) for p, x in d.items())
+    c.sync()                                   # c holds all 10 before the delete
+    gone = sorted(d)[:3]
+    r = a.delete(gone + ["no/such/path"])
+    assert (r["deleted"], r["missing"]) == (3, 1)
+    assert a.count() == 7 and all(a.locate(p) is None for p in gone)
+    head = json.loads(b.get("HEAD"))["segments"]
+    assert len(head) == 1                      # compacted: HEAD's only segment no longer names the deleted paths
+    seg = __import__("zlib").decompress(b.get(f"segments/{head[0]}.seg"))
+    assert not any(p.encode() in seg for p in gone)
+    c.sync()                                   # c rebuilds from the compacted segment: stale rows are dropped
+    assert c.count() == 7 and all(c.locate(p) is None for p in gone)
+    assert all(c.read(p) == d[p] for p in sorted(d)[3:])
+    assert a.delete(gone) == {"deleted": 0, "missing": 3}
+
+
+def test_delete_without_compact_applies_tombstone_and_later_put_restores(tmp_path):
+    b = LocalBackend(tmp_path / "bucket")
+    a = Store(b, cache_dir=str(tmp_path / "ca"), name="t")
+    c = Store(b, cache_dir=str(tmp_path / "cc"), name="t")
+    a.put([("x/1", b"one", None), ("x/2", b"two", None)])
+    c.sync()
+    a.delete(["x/1"], compact=False)
+    c.sync()                                   # incremental: the tombstone segment is applied
+    assert [e["path"] for e in c.ls("x/")] == ["x/2"]
+    a.put([("x/1", b"back", None)])
+    c.sync()
+    assert c.read("x/1") == b"back" and c.count() == 2
+    e = Store(b, cache_dir=str(tmp_path / "ce"), name="t")   # fresh reader replays put, tombstone, put
+    e.sync()
+    assert e.read("x/1") == b"back" and e.count() == 2
+
+
+def test_tombstone_row_is_readable_by_the_flat_row_parser(tmp_path):
+    st = Store(LocalBackend(tmp_path / "b"), cache_dir=str(tmp_path / "c"), name="t")
+    st.put([("x/1", b"one", None)])
+    st.delete(["x/1"], compact=False)
+    head = json.loads(st.b.get("HEAD"))["segments"]
+    row = json.loads(__import__("zlib").decompress(st.b.get(f"segments/{head[-1]}.seg")))
+    assert row["d"] == 1 and Store._exts_of(row) == [{"k": "", "o": 0, "c": 0, "b": [], "x": "", "r": 0}]
