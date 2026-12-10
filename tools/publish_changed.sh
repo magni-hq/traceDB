@@ -25,7 +25,7 @@ for root in ops memory; do
   dig="$dig-$(served "$root")"
   if [ "$dig" = "$(cat "$STATE/$root.digest" 2>/dev/null)" ]; then echo "$root: unchanged"; continue; fi
   out=$(flock -w 3500 $HOME/pb-intel/.ingest.lock timeout -k 30 900 $PY "$TOOL" --root "$root" 2>&1); st=$?
-  printf '%s\n' "$out" | grep -v 'README.md: '
+  printf '%s\n' "$out" | awk '/CONFLICT/ || !/README\.md: /'  # per-page lines stay quiet; a CONFLICT line stays visible
   if [ $st = 0 ]; then
     # the local half as read before the publish (an edit made meanwhile, or a page the guard pulled, makes the next
     # run publish again: idempotent) and the store half after this publish's own put
