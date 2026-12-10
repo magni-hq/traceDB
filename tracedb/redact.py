@@ -111,7 +111,8 @@ def term_regexes(terms: list[str]) -> list[re.Pattern]:
 
 def _read_pinned(path: str, pin: Optional[str]) -> str:
     try:
-        raw = open(path, "rb").read()
+        with open(path, "rb") as f:
+            raw = f.read()
     except OSError as e:
         raise RedactConfigError(f"redact: cannot read {path} ({e.__class__.__name__}); refusing to write (fail closed)")
     pin = (pin or "").strip().lower()
@@ -147,7 +148,8 @@ def _env_file(path: str) -> dict:
     """KEY=VALUE lines of a tracedb env file ('export ', quotes and $HOME / ~ in a value are handled); {} when absent.
     A file that exists but cannot be read fails closed."""
     try:
-        raw = open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as e:
