@@ -246,6 +246,7 @@ class Store:
                     if gone:
                         log.info("sync: %d entr(ies) no longer in HEAD removed", len(gone))
                         self.db.executemany("DELETE FROM entries WHERE path=?", gone)
+                    self.db.execute("INSERT OR REPLACE INTO kv VALUES('gone_sweep','1')")
                 self.db.commit()
             except BaseException:
                 self.db.rollback()
@@ -257,6 +258,10 @@ class Store:
         """(rebuild?, segment ids to apply) against the catalog as it is now, or None when it is current."""
         have = {r[0] for r in self.db.execute("SELECT id FROM segs")}
         rebuild = bool(ids) and not have.issubset(ids)  # compaction replaced segments
+        if ids and not rebuild:
+            # a catalog synced by code without the gone sweep can hold rows a delete removed from HEAD: one rebuild pass
+            swept = self.db.execute("SELECT v FROM kv WHERE k='gone_sweep'").fetchone()
+            rebuild = swept is None or swept[0] != "1"
         new = [i for i in ids if rebuild or i not in have]
         return (rebuild, new) if rebuild or new else None
 
