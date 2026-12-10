@@ -6,7 +6,8 @@
 set -uo pipefail
 set -a; . ~/.config/tracedb/env; set +a
 PY=~/tracedb-work/venv/bin/python
-TOOL=~/code/traceDB/tools/publish_ops.py
+TL=$(cd "$(dirname "$0")" && pwd)   # this checkout's tools/ (the unit runs the locked live worktree)
+TOOL=$TL/publish_ops.py
 STATE=~/.local/state/ops-publish; mkdir -p "$STATE"
 declare -A SRC=([ops]="${OPS_DIR:-$HOME/tracedb-work/ops}" [memory]="${MEMORY_DIR:-$HOME/tracedb-work/memory/laptop}")
 # sha1 of the store's "<path> <sha>" listing under <root>/ (its own put changes it too: recomputed after a publish)
@@ -38,7 +39,7 @@ T=~/tracedb-work/laptop/claude-projects
 if [ -d "$T" ]; then
   stamp="$STATE/transcripts.stamp"; next="$STATE/transcripts.next"; touch "$next"
   if [ ! -f "$stamp" ] || [ -n "$(find "$T" -type f -newer "$stamp" -print -quit)" ]; then
-    if flock -w 3500 $HOME/pb-intel/.ingest.lock timeout -k 30 1800 $PY ~/code/traceDB/tools/ingest.py "$T=traces/claude-code/wsl-jerry/" | tail -2; then
+    if flock -w 3500 $HOME/pb-intel/.ingest.lock timeout -k 30 1800 $PY "$TL/ingest.py" "$T=traces/claude-code/wsl-jerry/" | tail -2; then
       mv "$next" "$stamp"; echo "transcripts: ingested $(date -u +%FT%TZ)"
     else
       echo "transcripts: ingest failed"; rc=1
