@@ -66,6 +66,9 @@ def main(argv=None):
     p.add_argument("--head", type=int); p.add_argument("--tail", type=int)
     p = sp.add_parser("verify"); p.add_argument("--deep", action="store_true")
     sp.add_parser("compact")
+    p = sp.add_parser("rm", help="delete entries (tombstone + compact); dry run unless --apply; prints counts only")
+    p.add_argument("paths", nargs="*"); p.add_argument("--from", dest="from_file", help="file with one path per line")
+    p.add_argument("--apply", action="store_true")
     p = sp.add_parser("gc"); p.add_argument("--apply", action="store_true"); p.add_argument("--grace", type=float, default=3600)
     p = sp.add_parser("export-catalog"); p.add_argument("--out", default="-")
     p = sp.add_parser("blob-put", help="upload a large local file as a content-addressed blob + pointer entry")
@@ -159,6 +162,17 @@ def main(argv=None):
             out(st.gc(a.grace, dry_run=not a.apply))
         elif a.cmd == "compact":
             out(st.compact())
+        elif a.cmd == "rm":
+            paths = list(a.paths)
+            if a.from_file:
+                with open(a.from_file) as f:
+                    paths += [l.rstrip("\n") for l in f if l.strip()]
+            if a.apply:
+                out(st.delete(paths))
+            else:
+                st.sync()
+                n = sum(st.locate(p) is not None for p in set(paths))
+                out({"dry_run": True, "would_delete": n, "missing": len(set(paths)) - n})
         elif a.cmd == "blob-put":
             from .blob import put_blob
             st.sync(); out(put_blob(st, a.path, a.file, json.loads(a.meta)))

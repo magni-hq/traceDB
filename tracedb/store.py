@@ -213,8 +213,9 @@ class Store:
                 rebuild, new = self._missing(ids) or (False, [])
                 known = None
                 if rebuild:
-                    # HEAD is only appended to or compacted, and a compaction keeps every path, so the merged segment
-                    # upserts onto the catalog we hold: write only rows we do not hold. DELETE + re-insert of ~1M rows
+                    # HEAD is only appended to or compacted, and a compaction keeps every path but deleted ones, so the
+                    # merged segment upserts onto the catalog we hold: write only rows we do not hold, then drop the
+                    # paths HEAD no longer has. DELETE + re-insert of ~1M rows
                     # took 30-60 s per reader after every compaction (~every 20 min) and stalled every writer sharing it.
                     # A row is identified by (path, sha, first extent's pack + offset): the same content re-put after
                     # a change lands in a new pack, so (path, sha) alone is not enough. Matching that key on the raw
@@ -224,14 +225,27 @@ class Store:
                     self.db.execute("DELETE FROM segs")
                     known = {(json.dumps(p).encode(), h.encode(), (k or "").encode(), str(o).encode())
                              for p, h, k, o in self.db.execute("SELECT path,sha,pack,off FROM entries")}
+                    seen = set()  # every path HEAD holds, as its JSON bytes in the segment line
                 late = [i for i in new if i not in blobs]  # a plan built before another process's rebuild
                 blobs.update(self._fetch_segments(late))
                 for i in new:
                     lines = zlib.decompress(blobs[i]).splitlines()
                     if known is not None:
-                        lines = [l for l in lines if (m := _ROW_KEY.match(l)) is None or m.groups() not in known]
+                        keep = []
+                        for l in lines:
+                            m = _ROW_KEY.match(l)
+                            seen.add(m.group(1) if m else json.dumps(json.loads(l)["p"]).encode())
+                            if m is None or m.groups() not in known:
+                                keep.append(l)
+                        lines = keep
                     self._apply([json.loads(l) for l in lines])
                     self.db.execute("INSERT OR REPLACE INTO segs VALUES(?,?)", (i, ids.index(i)))
+                if known is not None:  # a compaction drops deleted paths: drop the ones it no longer holds
+                    gone = [(p,) for p, in self.db.execute("SELECT path FROM entries")
+                            if json.dumps(p).encode() not in seen]
+                    if gone:
+                        log.info("sync: %d entr(ies) no longer in HEAD removed", len(gone))
+                        self.db.executemany("DELETE FROM entries WHERE path=?", gone)
                 self.db.commit()
             except BaseException:
                 self.db.rollback()
@@ -280,6 +294,12 @@ class Store:
     def _apply(self, rows):
         out = []
         for r in rows:
+            if r.get("d"):  # tombstone (Store.delete): rows before it in this batch are written first
+                if out:
+                    self.db.executemany("INSERT OR REPLACE INTO entries VALUES(?,?,?,?,?,?,?,?,?,?)", out)
+                    out = []
+                self.db.execute("DELETE FROM entries WHERE path=?", (r["p"],))
+                continue
             ex = self._exts_of(r)
             f = ex[0]
             out.append((r["p"], r["h"], r["n"], f["k"], f["o"], f["c"], json.dumps(f["b"], separators=(",", ":")),
@@ -365,7 +385,19 @@ class Store:
                 self.b.touch(k)
         list(self._pool.map(up, packs))
         wire = sum(len(b) for _, b in packs)
-        seg = zlib.compress("\n".join(json.dumps(self._wire_row(r), separators=(",", ":")) for r in rows).encode(), 1)
+        sid, segs = self._append_segment([self._wire_row(r) for r in rows], retries)
+        if len(segs) >= SEG_COMPACT_AT:
+            try:
+                self.compact()
+            except CASConflict:
+                pass  # someone committed meanwhile; a later put will compact
+        if red and rstat["binary_kept"]:
+            log.info("redact: %d binary item(s) kept unredacted", rstat["binary_kept"])
+        return {"added": len(rows), "packs": len(packs), "bytes": wire, "segment": sid, **extra}
+
+    def _append_segment(self, wire_rows: list, retries: int) -> tuple:
+        """Write one segment of wire rows, append it to HEAD (CAS, retried), sync. -> (segment id, HEAD segments)."""
+        seg = zlib.compress("\n".join(json.dumps(r, separators=(",", ":")) for r in wire_rows).encode(), 1)
         sid = _sha(seg)
         if not self.b.put_if_absent(f"segments/{sid}.seg", seg):
             self.b.touch(f"segments/{sid}.seg")
@@ -382,14 +414,24 @@ class Store:
                 _cas_backoff(attempt, t0, retries)
                 attempt += 1
         self.sync()
-        if len(segs) >= SEG_COMPACT_AT:
-            try:
-                self.compact()
-            except CASConflict:
-                pass  # someone committed meanwhile; a later put will compact
-        if red and rstat["binary_kept"]:
-            log.info("redact: %d binary item(s) kept unredacted", rstat["binary_kept"])
-        return {"added": len(rows), "packs": len(packs), "bytes": wire, "segment": sid, **extra}
+        return sid, segs
+
+    def delete(self, paths: Iterable[str], compact: bool = True, retries: int = 20) -> dict:
+        """Remove entries. Appends one segment of tombstone rows, then (by default) compacts, so HEAD no longer
+        names the deleted paths. Their bytes and the old segments stay in the bucket as orphans until gc.
+        A tombstone is a valid empty flat row plus "d": a reader from before this change applies it as an empty
+        entry instead of failing, and drops it once it runs this code."""
+        self.sync()
+        want = sorted(set(paths))
+        have = [p for p in want if self.db.execute("SELECT 1 FROM entries WHERE path=?", (p,)).fetchone()]
+        if not have:
+            return {"deleted": 0, "missing": len(want)}
+        sid, _ = self._append_segment([{"p": p, "h": "", "n": 0, "k": "", "o": 0, "c": 0, "b": [], "x": "", "m": {},
+                                        "d": 1} for p in have], retries)
+        out = {"deleted": len(have), "missing": len(want) - len(have), "segment": sid}
+        if compact:
+            out["compacted"] = self.compact(retries)["segment"]
+        return out
 
     def compact(self, retries: int = 20) -> dict:
         """Merge all segments into one. Old segments stay (orphans) until GC; HEAD flip is atomic.
