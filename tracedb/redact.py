@@ -22,7 +22,8 @@ The vault store (VAULT_STORE in <home>/.config/tracedb/env, never the process en
 redacted: its files are credentials that must stay byte-exact.
 Fail closed: when TRACEDB_REDACT_TERMS is set but the file is missing, unreadable, off its pin or empty (or a pattern does
 not compile), load() raises RedactConfigError and Store.put writes nothing.
-A term matches case-insensitively at a word boundary or a lower->Upper CamelCase transition on each side. Data that looks
+A term matches case-insensitively at a word boundary or a lower->Upper CamelCase transition on each side; a term
+longer than SHORT_MAX also matches next to a digit (term2, v2term), the same boundaries the leak scanner uses. Data that looks
 binary (a NUL in the first 8 KiB) is left as is; text is handled with surrogateescape, so bytes around a match are kept.
 """
 from __future__ import annotations
@@ -41,8 +42,8 @@ class RedactConfigError(RuntimeError):
 
 
 class Redactor:
-    def __init__(self, rxs: list, prefix: str, terms: tuple = ()):
-        self.rxs, self.prefix, self.terms = rxs, prefix, tuple(t.lower() for t in terms)
+    def __init__(self, rxs: list, prefix: str, terms: tuple = (), nterm: int = 1):
+        self.rxs, self.prefix, self.terms, self.nterm = rxs, prefix, tuple(t.lower() for t in terms), nterm
         # a multi-word term also matches its words with other separators (term_regex), so the cheap pre-test looks
         # for the first word only; every written form maps to the alias of the term as listed
         self.needles = tuple(term_words(t)[0] if term_words(t) else t for t in self.terms)
@@ -56,12 +57,12 @@ class Redactor:
     def text(self, s: str) -> tuple[str, int]:
         n = 0
         rxs = self.rxs
-        # rxs[0] is the term regex: skip it when no term occurs at all. Only when terms and text are both ASCII: re's
+        # rxs[:nterm] are the term regexes: skip them when no term occurs at all. Only when terms and text are both ASCII: re's
         # IGNORECASE folds some non-ASCII letters (U+017F long s, U+212A Kelvin) onto ASCII ones that str.lower() does not.
         if self.fast and s.isascii():
             low = s.lower()
             if not any(t in low for t in self.needles):
-                rxs = rxs[1:]
+                rxs = rxs[self.nterm:]
         for rx in rxs:
             s, k = rx.subn(lambda m: self.alias(m.group(1) if rx.groups else m.group(0)), s)
             n += k
@@ -92,9 +93,20 @@ def _term_alt(term: str) -> str:
 SEP = r"[^A-Za-z0-9]{0,3}"
 
 
-def term_regex(terms: list[str]) -> re.Pattern:
+SHORT_MAX = 3  # a term this short or shorter is not matched next to a digit (in ids and encoded runs it is noise)
+_DS, _DE = r"|(?<=[0-9])(?=[A-Za-z])", r"|(?<=[A-Za-z])(?=[0-9])"
+
+
+def term_regex(terms: list[str], digits: bool = False) -> re.Pattern:
     alt = "|".join(_term_alt(t) for t in sorted(terms, key=len, reverse=True))
-    return re.compile(r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z]))((?i:" + alt + r"))(?:(?![A-Za-z0-9])|(?<=[a-z])(?=[A-Z]))")
+    return re.compile(r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z])" + (_DS if digits else "") + r")((?i:" + alt
+                      + r"))(?:(?![A-Za-z0-9])|(?<=[a-z])(?=[A-Z])" + (_DE if digits else "") + r")")
+
+
+def term_regexes(terms: list[str]) -> list[re.Pattern]:
+    """Long terms with digit boundaries first, then short terms without."""
+    long, short = [t for t in terms if len(t) > SHORT_MAX], [t for t in terms if len(t) <= SHORT_MAX]
+    return [term_regex(g, d) for g, d in ((long, True), (short, False)) if g]
 
 
 def _read_pinned(path: str, pin: Optional[str]) -> str:
@@ -192,7 +204,8 @@ def load() -> Optional[Redactor]:
     terms = [t for t in terms if t]
     if not terms:
         raise RedactConfigError(f"redact: {tp} has no terms; refusing to write (an empty list is never 'nothing to redact')")
-    rxs = [term_regex(terms)]
+    rxs = term_regexes(terms)
+    nterm = len(rxs)
     if pp:
         for l in _read_pinned(pp, cfg.get("TRACEDB_REDACT_PATTERNS_SHA")).splitlines():
             if not l.strip() or l.startswith("#"):
@@ -203,6 +216,7 @@ def load() -> Optional[Redactor]:
             except re.error:
                 raise RedactConfigError(f"redact: pattern {pid.strip()!r} does not compile; refusing to write (fail closed)")
     r = Redactor(rxs, cfg.get("TRACEDB_REDACT_ALIAS") or "redacted-", tuple(terms))
+    r.nterm = nterm
     _cache.clear()
     _cache[key] = r
     return r

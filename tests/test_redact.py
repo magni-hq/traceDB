@@ -624,3 +624,26 @@ def test_one_word_term_is_unchanged_by_the_multi_word_rule(multi):
 def test_multi_word_variant_is_redacted_on_put(st, multi):
     st.put([("n.md", b"met glorp_vantix ops", None)])
     assert st.read("n.md") == f"met {alias(MULTI)} ops".encode()
+
+
+def test_a_long_term_next_to_a_digit_is_redacted(terms):
+    r = redact.load()
+    for s in ("Zorblax2-tools", "v2zorblax", "repos/zorblax2/x", "ZORBLAX10"):
+        assert alias("zorblax") in r.text(s)[0], s
+    assert r.text("Zorblaxian and xzorblax")[1] == 0
+
+
+def test_a_short_term_is_not_matched_next_to_a_digit(terms):
+    terms.write_text("qzx\nZorblax\n")
+    r = redact.load()
+    assert r.text("a9qzx1b")[1] == 0
+    assert r.text("the qzx/zorblax3 path") == (f"the {alias('qzx')}/{alias('zorblax')}3 path", 2)
+    assert r.text("no terms here at all") == ("no terms here at all", 0)
+
+
+def test_a_digit_joined_repo_name_is_put_and_found_under_its_alias(st, terms):
+    st.put([("repos/zorblax2-tools/.git-bundle/manifest.json", b"{}", None)])
+    name = redact.load().text("zorblax2-tools")[0]
+    assert name == alias("zorblax") + "2-tools"
+    assert st.locate(f"repos/{name}/.git-bundle/manifest.json") is not None
+    assert st.locate("repos/zorblax2-tools/.git-bundle/manifest.json") is None
