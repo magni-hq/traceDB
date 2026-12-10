@@ -24,11 +24,15 @@ def main():
         for ln in open(extra).read().split():
             if "/" in ln: repos.append({"name": ln.split("/")[1], "nameWithOwner": ln, "pushedAt": "?", "isEmpty": False})
     st = open_store(os.environ["TRACEDB_STORE"]); vt = open_store(os.environ["VAULT_STORE"])
+    # Store.put stores a key under its redacted path, but locate() looks up the exact path, so the "already stored"
+    # check must use the same redacted name or a repo whose name holds a term is captured again on every run
+    rd = st.redactor()
+    kn = lambda nm: rd.text(nm)[0] if rd else nm
     st.sync()
     # sha of the manifest this tool wrote per repo: if another writer (e.g. git_capture on a stale local clone) replaced it, capture again
     man_f = os.path.join(G.WORK, "state", "gh-capture-manifest.json")
     mans = json.load(open(man_f)) if os.path.exists(man_f) else {}
-    stored = lambda nm: (st.locate(f"repos/{nm}/.git-bundle/manifest.json") or {}).get("sha")
+    stored = lambda nm: (st.locate(f"repos/{kn(nm)}/.git-bundle/manifest.json") or {}).get("sha")
     cache = os.path.join(G.WORK, "gh-cache"); os.makedirs(cache, exist_ok=True)
     args = {"dry": False, "force": True, "scratch": False, "maxscan": 600, "only": None}
     bad = n = 0
@@ -44,7 +48,7 @@ def main():
         try:
             c = subprocess.run(["git", "clone", "--mirror", "-q", f"https://github.com/{r['nameWithOwner']}.git", d], capture_output=True, text=True, timeout=1800)
             if c.returncode: raise RuntimeError(c.stderr[-200:])
-            res = G.capture(d, [d], f"repos/{nm}/.git-bundle/", st, vt, args, {})
+            res = G.capture(d, [d], f"repos/{kn(nm)}/.git-bundle/", st, vt, args, {})
             print(json.dumps({"repo": nm, "ok": bool(res), "size": (res or {}).get("bundle_size")}), flush=True)
             if res:
                 state[r["nameWithOwner"]] = r["pushedAt"]; n += 1
