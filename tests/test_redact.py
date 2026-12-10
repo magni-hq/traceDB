@@ -39,6 +39,13 @@ def test_put_redacts_text_and_path(st, terms):
                             % (alias("ZORBLAX"), alias("QuuxCo"))).encode()
 
 
+
+def test_redacted_name_finds_the_key_put_under_the_raw_name(st, terms):
+    st.put([("repos/zorblax/.git-bundle/manifest.json", b"{}", None)])
+    name = redact.load().text("zorblax")[0]
+    assert name == alias("zorblax")
+    assert st.locate(f"repos/{name}/.git-bundle/manifest.json") is not None
+
 def test_camelcase_boundary(st, terms):
     st.put([("x.md", b"askZorblaxNow and myquuxco", None)])
     assert st.read("x.md") == f"ask{alias('zorblax')}Now and myquuxco".encode()
