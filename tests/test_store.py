@@ -278,3 +278,22 @@ def test_tombstone_row_is_readable_by_the_flat_row_parser(tmp_path):
     head = json.loads(st.b.get("HEAD"))["segments"]
     row = json.loads(__import__("zlib").decompress(st.b.get(f"segments/{head[-1]}.seg")))
     assert row["d"] == 1 and Store._exts_of(row) == [{"k": "", "o": 0, "c": 0, "b": [], "x": "", "r": 0}]
+
+
+def test_reader_that_synced_a_delete_on_old_code_drops_stale_rows_once(tmp_path):
+    b = LocalBackend(tmp_path / "bucket")
+    a = Store(b, cache_dir=str(tmp_path / "ca"), name="t")
+    c = Store(b, cache_dir=str(tmp_path / "cc"), name="t")
+    a.put([("x/1", b"one", None), ("x/2", b"two", None)])
+    c.sync()
+    row = c.db.execute("SELECT * FROM entries WHERE path='x/1'").fetchone()
+    a.delete(["x/1"])
+    c.sync()
+    assert c.locate("x/1") is None
+    # old code: segs match HEAD, the stale row stayed, no sweep marker
+    c.db.execute(f"INSERT INTO entries VALUES({','.join('?' * len(row))})", row)
+    c.db.execute("DELETE FROM kv WHERE k='gone_sweep'"); c.db.commit()
+    assert c.locate("x/1") is not None
+    c.sync()
+    assert c.locate("x/1") is None and [e["path"] for e in c.ls("x/")] == ["x/2"]
+    assert c._missing(json.loads(b.get("HEAD"))["segments"]) is None   # swept once: later syncs are no-ops
