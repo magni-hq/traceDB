@@ -149,6 +149,15 @@ def record(st, last, put_items):
         last[path] = mkrec(e["sha"], st.read(path, max_bytes=-1)) if e else mkrec(hashlib.sha256(body).hexdigest(), body)
 
 
+def write_private(path: pathlib.Path, text: str):
+    """Write text to path through a 0600 temp file and an atomic rename: no reader ever sees it wider or half written."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)   # O_CREAT keeps the mode of a file that already exists
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
 def publish_root(root: str, dry_run: bool):
     src, pattern, words = SOURCES[root]
     pages = sorted(p for p in src.glob(pattern) if p.name != "MEMORY.md")  # MEMORY.md is the index, not a memory
@@ -171,8 +180,7 @@ def publish_root(root: str, dry_run: bool):
     print("traceDB put:", json.dumps(res))
     record(st, last, items)
     STATE.mkdir(parents=True, exist_ok=True)
-    state_file.write_text(json.dumps(last, indent=1, sort_keys=True))
-    state_file.chmod(0o600)   # it holds page bodies
+    write_private(state_file, json.dumps(last, indent=1, sort_keys=True))   # it holds page bodies
     ents = st.ls(root + "/", limit=10 ** 7)
     desc = {}
     for e in ents:

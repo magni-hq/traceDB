@@ -1,4 +1,5 @@
 import hashlib
+import os
 
 import pytest
 
@@ -695,6 +696,26 @@ def test_publish_raw_term_in_local_page_is_not_a_conflict(st, terms, tmp_path, m
     state = (tmp_path / "state" / "ops.shas.json").read_text()
     assert "orblax" not in state.lower() and e["sha"] in state
     assert not page.with_name("README.md.remote").exists()
+
+
+def test_state_file_is_private_from_creation_even_over_a_wider_old_file(tmp_path, monkeypatch):
+    po = _publish_ops()
+    d = tmp_path / "state"
+    d.mkdir()
+    f = d / "ops.shas.json"
+    f.write_text("old")
+    f.chmod(0o644)
+    seen = []
+    real = po.os.replace
+    monkeypatch.setattr(po.os, "replace", lambda a, b: (seen.append(oct(os.stat(a).st_mode & 0o777)), real(a, b))[1])
+    old = os.umask(0o022)
+    try:
+        po.write_private(f, '{"a": 1}')
+    finally:
+        os.umask(old)
+    assert seen == ["0o600"]
+    assert (oct(f.stat().st_mode & 0o777), f.read_text()) == ("0o600", '{"a": 1}')
+    assert sorted(p.name for p in d.iterdir()) == ["ops.shas.json"]
 
 
 class _FakeStore:
