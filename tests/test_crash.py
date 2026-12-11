@@ -333,6 +333,20 @@ def test_a_reader_that_held_the_spliced_tail_keeps_its_newer_rows(tmp_path, no_w
     assert fresh.read("a/0") == blob(50)
 
 
+
+def test_a_reader_that_held_an_old_row_reads_the_newer_one_compacted_into_the_merge(tmp_path, no_wait):
+    w = mkstore(tmp_path, "w")
+    for i in range(3):
+        w.put([(f"a/{i}", blob(i), None)])
+    r = mkstore(tmp_path, "r"); r.sync()
+    assert r.read("a/0") == blob(0)             # r holds v1 of a/0
+    w.put([("a/0", blob(60), None)])            # v2 lands; r does not sync it before the merge
+    c = mkstore(tmp_path, "c")
+    c.compact()
+    assert len(head(tmp_path)) == 1             # v2 now lives only in the merge
+    r.sync()
+    assert [r.read(f"a/{i}") for i in range(3)] == [blob(60), blob(1), blob(2)]
+
 def test_a_delete_spliced_after_the_merge_still_removes_its_path(tmp_path, no_wait):
     w = mkstore(tmp_path, "w")
     w.put([("x/1", blob(1), None)]); w.put([("x/2", blob(2), None)])
