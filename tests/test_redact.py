@@ -695,3 +695,35 @@ def test_publish_raw_term_in_local_page_is_not_a_conflict(st, terms, tmp_path, m
     state = (tmp_path / "state" / "ops.shas.json").read_text()
     assert "orblax" not in state.lower() and e["sha"] in state
     assert not page.with_name("README.md.remote").exists()
+
+
+class _FakeStore:
+    def __init__(self, pages):
+        self.pages = pages
+
+    def locate(self, path):
+        b = self.pages.get(path)
+        return {"sha": hashlib.sha256(b).hexdigest()} if b is not None else None
+
+    def read(self, path, max_bytes=-1):
+        return self.pages[path]
+
+
+@pytest.mark.parametrize("remote, conflict", [
+    (b"# x\nredacted-qq runs here\n", False),   # store copy in another form of an older text; local only added a line
+    (b"# x\nredacted-qq runs here\nedited elsewhere\n", True),   # a line only the store has: still a conflict
+])
+def test_guard_puts_when_no_store_line_is_lost(tmp_path, monkeypatch, remote, conflict):
+    """P (last published sha) matches neither the store's copy nor the local page, as when P was recorded for the raw
+    form or the store re-aliased the page under a longer term list. A put that keeps every store line is no conflict."""
+    import json
+    po = _publish_ops()
+    monkeypatch.setattr(po, "STATE", tmp_path)
+    path, f = "memory/p/README.md", tmp_path / "p.md"
+    f.write_bytes(b"local")
+    (tmp_path / "memory.shas.json").write_text(json.dumps({path: hashlib.sha256(b"# x\nQq runs here\n").hexdigest()}))
+    local = b"# x\nredacted-qq runs here\nnew line\n"
+    keep, last, _, conflicts = po.guard(_FakeStore({path: remote}), "memory", [(path, local, {})], [f])
+    assert (conflicts, [k[0] for k in keep]) == (([path], []) if conflict else ([], [path]))
+    assert f.with_name("p.md.remote").exists() == conflict
+    assert f.read_bytes() == b"local"
