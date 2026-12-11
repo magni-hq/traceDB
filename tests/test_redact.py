@@ -647,3 +647,35 @@ def test_a_digit_joined_repo_name_is_put_and_found_under_its_alias(st, terms):
     assert name == alias("zorblax") + "2-tools"
     assert st.locate(f"repos/{name}/.git-bundle/manifest.json") is not None
     assert st.locate("repos/zorblax2-tools/.git-bundle/manifest.json") is None
+
+
+def _publish_ops():
+    import importlib.util
+    import pathlib
+    spec = importlib.util.spec_from_file_location("publish_ops", pathlib.Path(__file__).parents[1] / "tools/publish_ops.py")
+    po = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(po)
+    return po
+
+
+def test_publish_raw_term_in_local_page_is_not_a_conflict(st, terms, tmp_path, monkeypatch):
+    po = _publish_ops()
+    monkeypatch.setattr(po, "STATE", tmp_path / "state")
+    page = tmp_path / "README.md"
+
+    def publish():
+        items = po.store_form(st, [("ops/x/README.md", po.redact(page.read_bytes()), {})])
+        keep, last, sp, conflicts = po.guard(st, "ops", items, [page])
+        if keep:
+            st.put(keep)
+            last.update({p: hashlib.sha256(b).hexdigest() for p, b, _ in keep})
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(po.json.dumps(last))
+        return [k[0] for k in keep], conflicts
+
+    page.write_text("# x\nZorblaxBot runs here\n")
+    assert publish() == (["ops/x/README.md"], [])
+    assert publish() == ([], [])                               # unchanged: the store's aliased copy is the same page
+    page.write_text("# x\nZorblaxBot runs here\nnew line\n")  # a local edit still holding the raw form
+    assert publish() == (["ops/x/README.md"], [])
+    assert b"Zorblax" not in st.read("ops/x/README.md") and b"new line" in st.read("ops/x/README.md")
