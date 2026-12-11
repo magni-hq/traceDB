@@ -76,3 +76,35 @@ def test_ask_numbers_filters_from_the_data(store):
     assert ask.facts_numbers(st, "where is the qwen page") is None           # no number word
     assert "## numbers" in ask.render({"question": "q", "query": "q", "hits": [], "timing": {},
                                        "numbers": ask.facts_numbers(st, "qwen ttft")})
+
+
+def test_ask_sync_skips_fresh_mirror_and_held_lock(store):
+    import fcntl
+    from tracedb import facts
+    _, store = store
+    first = facts.sync(store)
+    assert first["fetched"] == first["files"] > 0
+    store.put([("facts/m/p=a/part.parquet", _parquet([{"k": "a", "v": 9.0}]), {})])
+    assert facts.sync(store, ttl=300)["skipped"] == "fresh"                 # no catalog listing inside the ttl
+    root = facts._root("facts/")
+    with open(root / ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)                                       # another ask or `tracedb facts` holds it
+        assert facts.sync(store, ttl=0, wait=False)["skipped"] == "locked"
+    assert facts.sync(store, ttl=0)["fetched"] == 1                          # past the ttl: the change is picked up
+
+
+def test_ask_returns_on_time_without_a_slow_numbers_leg(store, monkeypatch):
+    import time
+    from tracedb import ask
+    monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "0.5")
+    _, st = store
+    monkeypatch.setattr(ask, "facts_numbers", lambda st, q: None)
+    t = time.time()
+    ask.ask(st, "what is the ttft of qwen on h100")
+    base = time.time() - t                                                   # ask without a numbers leg
+    monkeypatch.setattr(ask, "facts_numbers", lambda st, q: time.sleep(20) or {"rows": []})
+    t = time.time()
+    r = ask.ask(st, "what is the ttft of qwen on h100")
+    assert time.time() - t < base + 0.5 + 1.0                               # the limit + 1 s, never the 20 s leg
+    assert r["numbers"] == {"error": "timeout"} and "hits" in r
+    assert "unavailable: timeout" in ask.render(r)

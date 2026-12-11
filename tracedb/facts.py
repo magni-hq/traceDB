@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 CACHE = Path(os.environ.get("TRACEDB_FACTS_CACHE", "~/.cache/tracedb/facts")).expanduser()
@@ -17,13 +18,21 @@ def _root(prefix: str) -> Path:
     return CACHE / (re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix.strip("/")) or "_")
 
 
-def sync(st, prefix: str = "facts/") -> dict:
-    """Mirror <prefix> Parquet + manifest into the cache: fetch changed shas, drop files the store no longer has."""
+def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True) -> dict:
+    """Mirror <prefix> Parquet + manifest into the cache: fetch changed shas, drop files the store no longer has.
+    ttl: a mirror synced less than ttl seconds ago is read as is (no catalog listing). wait=False: if another process
+    holds the lock, read the cache as is instead of queuing behind it (ask uses both; `tracedb facts` uses neither)."""
     root = _root(prefix)
     root.mkdir(parents=True, exist_ok=True)
+    state_p = root / ".shas.json"
+    as_is = {"root": str(root), "files": None, "fetched": 0, "removed": 0}
+    if ttl is not None and state_p.exists() and time.time() - state_p.stat().st_mtime < ttl:
+        return {**as_is, "skipped": "fresh"}
     with open(root / ".lock", "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        state_p = root / ".shas.json"
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            return {**as_is, "skipped": "locked"}
         have = json.loads(state_p.read_text()) if state_p.exists() else {}
         want = {e["path"][len(prefix):]: e["sha"] for e in st.ls(prefix, limit=1_000_000)
                 if e["path"].endswith((".parquet", ".json"))}
