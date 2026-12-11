@@ -139,3 +139,12 @@ def test_parquet_roundtrip(store, tmp_path):
     t = pq.read_table(out)
     assert t.num_rows == 5 and t.column_names == [n for n, _ in runs.COLUMNS]
     assert sorted(t.column("bottleneck").to_pylist()) == ["boot_fail", "crash", "none_found", "none_found", "oom"]
+
+
+def test_model_key_and_headline_kind():
+    assert runs.model_key("acme/Tiny-7B-FP8") == "tiny-7b-fp8"
+    assert runs.model_key("tiny-7b-fp8") == "tiny-7b-fp8"
+    assert runs.model_key(None) is None
+    assert runs.headline_kind("bench.total_token_throughput") == "total_tok_s"
+    assert runs.headline_kind("bench.output_throughput") == "out_tok_s"
+    assert runs.headline_kind("bench.request_throughput") == "req_s"
