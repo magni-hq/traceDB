@@ -12,7 +12,7 @@ import argparse, json, os, re, sqlite3, sys, time
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
-V = "runs-1"
+V = "runs-2"
 MARKERS = {"server.log", "serve_cmd.txt", "record.json", "summary.json", "meta.json", "job.txt"}
 FOLD = {"raw", "logs", "log", "out", "output", "results"}  # a marker dir by these names is part of its parent run
 KERNEL_CACHE = {"kernel.cu", "kernel.cubin"}               # compiled-kernel cache dirs carry a meta.json too
@@ -246,6 +246,22 @@ def model_of(v) -> Optional[str]:
     return s
 
 
+def model_key(model: Optional[str]) -> Optional[str]:
+    """One spelling per model for grouping: lowercase, org prefix and path dropped ('Org/Name-FP8' -> 'name-fp8')."""
+    if not model:
+        return None
+    return model.rstrip("/").split("/")[-1].lower() or None
+
+
+def headline_kind(metric: str) -> str:
+    """What the headline number counts, so output tok/s is never compared with in+out tok/s or req/s."""
+    if re.search(r"total_token_throughput$", metric):
+        return "total_tok_s"
+    if re.search(r"capacity_rps$|request_throughput$", metric):
+        return "req_s"
+    return "out_tok_s"
+
+
 def model_from_path(path: str) -> Optional[str]:
     """A model family name and its size/variant tokens found in a dir path ('...-qwen3-30b-a3b-fp8-1x-...')."""
     for seg in reversed(path.lower().split("/")):
@@ -403,6 +419,7 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
         or model_of((re.search(r"llama_model_loader: - kv\s+\d+:\s+general\.name\s+str\s+= (.+)", alllog) or [None, None])[1]) \
         or model_from_path(run)
     row["model"] = model
+    row["model_key"] = model_key(model)
 
     # chip
     chip = None
@@ -558,6 +575,7 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
             break
     row["headline_metric"], row["headline_value"], row["headline_unit"] = \
         (head[0], head[1]["value"], head[1]["unit"] or "tok/s") if head else (None, None, None)
+    row["headline_kind"] = headline_kind(head[0]) if head else None
 
     # levers + config
     levers = {}
@@ -727,10 +745,10 @@ def summarize_runs(st, runs: dict[str, dict[str, int]]) -> list[dict]:
 
 
 COLUMNS = [("run", "string"), ("lane", "string"), ("t_start", "string"), ("t_end", "string"), ("model", "string"),
-           ("chip", "string"), ("n_gpu", "int64"), ("engine", "string"), ("engine_version", "string"),
+           ("model_key", "string"), ("chip", "string"), ("n_gpu", "int64"), ("engine", "string"), ("engine_version", "string"),
            ("isl", "int64"), ("osl", "int64"), ("concurrency", "int64"), ("levers", "string"), ("config", "string"),
            ("metrics", "string"), ("headline_metric", "string"), ("headline_value", "float64"),
-           ("headline_unit", "string"), ("status", "string"), ("bottleneck", "string"),
+           ("headline_unit", "string"), ("headline_kind", "string"), ("status", "string"), ("bottleneck", "string"),
            ("bottleneck_evidence", "string"), ("files", "int64"), ("run_json", "string"), ("v", "string")]
 
 
