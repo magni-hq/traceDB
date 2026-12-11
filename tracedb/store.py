@@ -320,8 +320,11 @@ class Store:
         """redact.for_store for this store (a Store built directly has no .spec: its backend's is used)."""
         return _redact.for_store(getattr(self, "spec", None) or getattr(self.b, "spec", None))
 
-    def put(self, items: Iterable[tuple[str, "bytes | str", Optional[dict]]], retries: int = 20) -> dict:
-        """items: (path, bytes | local-file-path, meta). Idempotent: same path+content is a no-op."""
+    def put(self, items: Iterable[tuple[str, "bytes | str", Optional[dict]]], retries: int = 20,
+            compact: bool = True) -> dict:
+        """items: (path, bytes | local-file-path, meta). Idempotent: same path+content is a no-op.
+        compact=False: never merge the segments here, even past SEG_COMPACT_AT. A merge reads the whole catalog and,
+        on a busy store, can lose its CAS for minutes; a writer on a deadline (a timer) leaves it to other writers."""
         # None when off or for the vault store (credentials are stored byte-exact); raises (nothing written) when
         # configured but broken, or when off and this is the main store (opened by spec or built on its backend)
         red = self.redactor()
@@ -391,7 +394,7 @@ class Store:
         list(self._pool.map(up, packs))
         wire = sum(len(b) for _, b in packs)
         sid, segs = self._append_segment([self._wire_row(r) for r in rows], retries)
-        if len(segs) >= SEG_COMPACT_AT:
+        if compact and len(segs) >= SEG_COMPACT_AT:
             try:
                 self.compact()
             except CASConflict:
