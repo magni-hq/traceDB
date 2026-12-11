@@ -33,6 +33,12 @@ DEDUP_MIN = 160          # strings/chunks shorter than this are never deduplicat
 BLOB_HEAD = 64 << 10     # text blobs: index only this much of the head
 SNIP_FETCH = 256 << 10   # max raw bytes re-read per hit to build a snippet
 BATCH_RAW = 48 << 20     # raw bytes per read batch while building
+# logs over BIG_LOG bytes: index a short head+tail only (their numbers live in run summaries); a 50 MB vLLM log is noise
+BIG_LOG = int(os.environ.get("TRACEDB_IDX_BIG_LOG", 1 << 20))
+BIG_LOG_HEAD, BIG_LOG_TAIL = 32 << 10, 16 << 10
+LOG_EXT = {".log", ".out", ".err"}
+# a build splits into shards of at least this much text (bytes): an update of 200 files is one generation, not 8
+SHARD_MIN = int(os.environ.get("TRACEDB_IDX_SHARD_MIN", 256 << 20))
 _TOK = "unicode61 remove_diacritics 2 tokenchars '_'"
 
 SCHEMA = f"""
@@ -207,6 +213,20 @@ def digest(rows) -> str:
     return h.hexdigest()
 
 
+def _caps(path: str, size: int, head_cap: int, tail_cap: int):
+    if size > BIG_LOG and os.path.splitext(path)[1].lower() in LOG_EXT:
+        return min(head_cap, BIG_LOG_HEAD), min(tail_cap, BIG_LOG_TAIL)
+    return head_cap, tail_cap
+
+
+def _cost(r) -> int:
+    """Raw text bytes a build reads for catalog row r."""
+    if not text_ext(r[0]):
+        return 0
+    h, t = _caps(r[0], r[2], HEAD_CAP, TAIL_CAP)
+    return min(r[2], h + t)
+
+
 def _read_text_parts(st: Store, rows: list, head_cap: int, tail_cap: int):
     """For text-ext rows: {path: (head, tail, tail_start, is_blob)}; reads only head+tail ranges. Blob pointers: the blob head."""
     reqs, kinds = [], {}
@@ -215,14 +235,15 @@ def _read_text_parts(st: Store, rows: list, head_cap: int, tail_cap: int):
         if not text_ext(p) or size == 0:
             continue
         if meta.get("blob"):
-            kinds[p] = ("blob", meta.get("blob_size", 0)); continue
-        if size <= head_cap + tail_cap:
-            reqs.append((p, 0, size)); kinds[p] = ("whole", size)
+            kinds[p] = ("blob", meta.get("blob_size", 0), 0, 0); continue
+        hc, tc = _caps(p, size, head_cap, tail_cap)
+        if size <= hc + tc:
+            reqs.append((p, 0, size)); kinds[p] = ("whole", size, hc, tc)
         else:
-            reqs.append((p, 0, head_cap)); reqs.append((p, size - tail_cap, size)); kinds[p] = ("split", size)
+            reqs.append((p, 0, hc)); reqs.append((p, size - tc, size)); kinds[p] = ("split", size, hc, tc)
     got = st.read_many(reqs, max_bytes=-1) if reqs else {}
     out = {}
-    for p, (k, size) in kinds.items():
+    for p, (k, size, head_cap, tail_cap) in kinds.items():
         if k == "whole":
             out[p] = (got[(p, 0, size)], b"", 0, False)
         elif k == "split":
@@ -253,7 +274,7 @@ def build_shard(args) -> dict:
     t0 = time.time()
     batches, cur, raw = [], [], 0
     for r in rows:
-        cost = min(r[2], HEAD_CAP + TAIL_CAP) if text_ext(r[0]) else 0
+        cost = _cost(r)
         if cur and raw + cost > BATCH_RAW:
             batches.append(cur); cur, raw = [], 0
         cur.append(r); raw += cost
@@ -288,11 +309,13 @@ def build_shard(args) -> dict:
             "secs": round(time.time() - t0, 1), "lo": meta["lo"], "hi": meta["hi"]}
 
 
-def _shards(rows, n: int):
-    """Split sorted rows into n contiguous parts of roughly equal indexing cost."""
+def _shards(rows, n: int, min_bytes: int = 0):
+    """Split sorted rows into at most n contiguous parts of roughly equal indexing cost, each >= min_bytes of text."""
+    cost = [1 + _cost(r) // 64 for r in rows]
+    if min_bytes:
+        n = min(n, max(1, sum(cost) // max(1, min_bytes // 64)))
     if n <= 1 or len(rows) < 2:
         return [rows] if rows else []
-    cost = [1 + (min(r[2], HEAD_CAP + TAIL_CAP) if text_ext(r[0]) else 0) // 64 for r in rows]
     tot, acc, out, cur = sum(cost), 0, [], []
     for r, c in zip(rows, cost):
         cur.append(r); acc += c
@@ -321,8 +344,8 @@ def _stage_dir(work):
     return d
 
 
-def _run_build(spec, cache_root, rows, jobs, work, tag):
-    parts = _shards(rows, jobs)
+def _run_build(spec, cache_root, rows, jobs, work, tag, min_bytes=SHARD_MIN):
+    parts = _shards(rows, jobs, min_bytes)
     argl = [(spec, cache_root, p, os.path.join(work, f"{tag}-{i}.sqlite")) for i, p in enumerate(parts)]
     if len(argl) == 1:
         return [build_shard(argl[0])]
@@ -330,40 +353,64 @@ def _run_build(spec, cache_root, rows, jobs, work, tag):
         return list(ex.map(build_shard, argl))
 
 
-def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: list, manifest, scope, cat_digest):
+def is_cold(path: str, cold) -> bool:
+    return any(path.startswith(c) for c in cold)
+
+
+def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: list, manifest, scope, cat_digest, cold=None):
+    """cold: path prefixes left out of default search (manifest "cold"); a result with r["cold"] is a cold generation."""
+    cold = list((manifest or {}).get("cold", []) if cold is None else cold)
     gens = list((manifest or {}).get("gens", [])) if kind == "delta" else []
     first_new = len(gens)
     for r in res:
         sha = hashlib.sha256(open(r["file"], "rb").read()).hexdigest()[:12]
         key = f"{PREFIX_KEY}g-{tag}-{sha}.sqlite"
         fkey = key[:-len(".sqlite")] + ".files"
-        sub = {p: s for p, s in state.items() if r["lo"] <= p <= r["hi"]} if kind == "base" else state
+        sub = ({p: s for p, s in state.items() if r["lo"] <= p <= r["hi"] and is_cold(p, cold) == bool(r.get("cold"))}
+               if kind == "base" else state)
         blob = zlib.compress("".join(f"{p}\t{s}\n" for p, s in sorted(sub.items())).encode(), 6)
         dest.put([(key, r["file"], {"kind": "index-gen"}), (fkey, blob, {"kind": "index-state"})])
         gens.append({"key": key, "files_key": fkey, "kind": kind, "lo": r["lo"], "hi": r["hi"], "files": r["files"],
                      "chunks": r["chunks"], "bytes": r["bytes"], "dead": []})
+        if r.get("cold"):
+            gens[-1]["cold"] = True
         os.remove(r["file"])
     if dead:  # on the FIRST new generation: a tombstone hides copies in older generations only, never this
         # publish's own other shards (on the last one it hid changed files re-indexed into an earlier shard)
         gens[first_new]["dead"] = sorted(set(gens[first_new].get("dead", [])) | set(dead))
     man = {"v": 3, "built": time.time(), "scope": list(scope), "catalog_digest": cat_digest, "gens": gens}
+    if cold:
+        man["cold"] = cold
     dest.put([(MANIFEST, json.dumps(man).encode(), {"kind": "index-manifest"})])
     return man
 
 
-def build_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 4, work=None) -> dict:
-    """Full build of the covered prefixes: new base generations replace the manifest (old gens become orphan entries)."""
+def build_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 4, work=None, cold=None,
+                hot_gens: int = 0) -> dict:
+    """Full build of the covered prefixes: new base generations replace the manifest (old gens become orphan entries).
+    cold: path prefixes built into their own generations that a search skips unless asked (None: keep the current
+    manifest's list). hot_gens: number of non-cold generations (0: `jobs`); fewer, bigger ones mean fewer per query."""
     dest = dest or src
     src.sync()
+    if cold is None:
+        cold = ((_load_manifest(dest) or {}).get("cold") or [])
+    cold = sorted(set(cold))
     rows = catalog_rows(src, prefixes)
     t0 = time.time()
     work = _stage_dir(work)
     tag = "b%d" % int(time.time())
-    res = _run_build(src.spec, os.path.dirname(src.dir), rows, jobs, work, tag)
+    hot = [r for r in rows if not is_cold(r[0], cold)]
+    cr = [r for r in rows if is_cold(r[0], cold)]
+    res = _run_build(src.spec, os.path.dirname(src.dir), hot, hot_gens or jobs, work, tag + "h", 0)
+    if cr:
+        cres = _run_build(src.spec, os.path.dirname(src.dir), cr, jobs, work, tag + "c")
+        for r in cres:
+            r["cold"] = True
+        res += cres
     state = {p: s for p, s, *_ in rows}
-    _publish(dest, res, state, tag, "base", [], None, prefixes, digest(rows))
-    return {"mode": "full", "entries": len(rows), "gens": len(res), "chunks": sum(r["chunks"] for r in res),
-            "index_bytes": sum(r["bytes"] for r in res), "secs": round(time.time() - t0, 1)}
+    _publish(dest, res, state, tag, "base", [], None, prefixes, digest(rows), cold)
+    return {"mode": "full", "entries": len(rows), "gens": len(res), "cold_gens": len(res) - len([r for r in res if not r.get("cold")]),
+            "chunks": sum(r["chunks"] for r in res), "index_bytes": sum(r["bytes"] for r in res), "secs": round(time.time() - t0, 1)}
 
 
 def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 2, work=None) -> dict:
@@ -399,13 +446,17 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
             "chunks": sum(r["chunks"] for r in res), "secs": round(time.time() - t0, 1)}
 
 
-def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None, min_deltas: int = 2) -> dict:
+def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None, min_deltas: int = 2,
+                 small: int = 0) -> dict:
     """Fold every delta generation into one or `jobs` new ones; base generations stay. A search opens every
     generation, and update_index adds one or more per run (124 after 15 days), so query time and cold downloads grow
     without this. The files whose current version lives in a delta are re-indexed from the catalog; every tombstone
     the deltas carried moves to the new generation (it hides old copies in base generations).
     Not compare-and-swap, like update_index: if an update publishes meanwhile and this overwrites its manifest, the
-    next update finds those files missing from the manifest's state and indexes them again."""
+    next update finds those files missing from the manifest's state and indexes them again.
+    small > 0 (tiered): while the deltas after the first one hold <= `small` files together, fold only those into one
+    generation and keep the first (big) delta: each cycle then re-indexes a few thousand files, not every delta file,
+    and the index stays at base + 2 deltas. Folding a tail is safe: its tombstones only hide older copies."""
     dest = dest or src
     src.sync()
     man = _load_manifest(dest)
@@ -418,27 +469,33 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     deltas = gens[nb:]
     if len(deltas) < min_deltas:
         return {"mode": "noop", "deltas": len(deltas)}
+    start = nb
+    if small and len(deltas) >= 3 and sum(g["files"] for g in deltas[1:]) <= small:
+        start = nb + 1  # tiered: keep the big first delta
+    deltas = gens[start:]
     owner: dict = {}  # path -> index of the generation holding its live copy
     for i, g in enumerate(gens):
         for q in g.get("dead", ()):
             owner.pop(q, None)
         for q in _load_state(dest, g):
             owner[q] = i
-    paths = {q for q, i in owner.items() if i >= nb}
+    paths = {q for q, i in owner.items() if i >= start}
     dead = sorted({q for g in deltas for q in g.get("dead", ())})
     rows = [r for r in catalog_rows(src, man["scope"] or ("",)) if r[0] in paths]
     t0 = time.time()
     work = _stage_dir(work)
     tag = "m%d" % int(time.time())
-    res = _run_build(src.spec, os.path.dirname(src.dir), rows, jobs, work, tag) if rows else []
-    base_man = dict(man, gens=gens[:nb])
+    # one generation unless the fold is huge: the point of a merge is fewer generations per query
+    res = _run_build(src.spec, os.path.dirname(src.dir), rows, jobs, work, tag, 4 * SHARD_MIN) if rows else []
+    base_man = dict(man, gens=gens[:start])
     state = {q: sh for q, sh, *_ in rows}
     if not res:
         ep = os.path.join(work, tag + "-e.sqlite")
         w = GenWriter(ep); w.close({"lo": "", "hi": ""})
         res = [{"file": ep, "files": 0, "chunks": 0, "bytes": os.path.getsize(ep), "lo": "", "hi": ""}]
     new = _publish(dest, res, state, tag, "delta", dead, base_man, man["scope"], man["catalog_digest"])
-    return {"mode": "merged", "deltas_before": len(deltas), "gens_after": len(new["gens"]), "files": len(rows),
+    return {"mode": "merged" if start == nb else "merged-tail", "deltas_before": len(gens) - nb, "folded": len(deltas),
+            "gens_after": len(new["gens"]), "files": len(rows),
             "tombstones": len(dead), "secs": round(time.time() - t0, 1)}
 
 
@@ -539,7 +596,8 @@ def _open_gen(st: Store, key: str):
         if e["size"] > int(os.environ.get("TRACEDB_INDEX_INLINE_MAX", 64 << 20)):
             raise NotCached(key)
         _download(st, key, local)
-    return sqlite3.connect(f"file:{local}?mode=ro", uri=True), None
+    # check_same_thread=False: IndexSet queries generations from a thread pool (one connection per gen, never shared)
+    return sqlite3.connect(f"file:{local}?mode=ro", uri=True, check_same_thread=False), None
 
 
 def _download(st: Store, key: str, local: str) -> None:
@@ -630,11 +688,26 @@ def make_snippet(text: str, terms: list[str], width: int = 160) -> str:
     return (("… " if a else "") + s + (" …" if a + width < len(text) else "")).replace("\n", " ⏎ ")
 
 
+_SEARCH_THREADS = int(os.environ.get("TRACEDB_SEARCH_THREADS", 8))
+
+
+class _After:
+    """`path in _After(d, i)`: some generation after i tombstones path (d: path -> last tombstoning gen)."""
+    __slots__ = ("d", "i")
+
+    def __init__(self, d, i):
+        self.d, self.i = d, i
+
+    def __contains__(self, p):
+        return self.d.get(p, -1) > self.i
+
+
 class IndexSet:
     def __init__(self, manifest: dict, index_store: Store, data_store: Store):
         self.man, self.ist, self.dst = manifest, index_store, data_store
         self._conns: dict = {}
         self.skipped: set = set()  # generations this query left out: not prefetched and too big to fetch inline
+        self._dead_idx: dict | None = None
 
     @classmethod
     def open(cls, index_store: Store, data_store: Store | None = None) -> "IndexSet | None":
@@ -655,15 +728,29 @@ class IndexSet:
             c = self._conns[g["key"]] = _open_gen(self.ist, g["key"])
         return c[0]
 
-    def _gens_for(self, prefix: str):
-        hi = prefix + "\U0010ffff"
-        return [(i, g) for i, g in enumerate(self.man["gens"]) if g["files"] and g["lo"] < hi and g["hi"] >= prefix]
+    def cold_skipped(self, prefix: str, cold) -> list:
+        """The cold prefixes a search of `prefix` leaves out ([] when cold is on or prefix lies inside one)."""
+        cp = self.man.get("cold") or []
+        if cold or not cp or is_cold(prefix, cp):
+            return []
+        return [c for c in cp if c.startswith(prefix)]
 
-    def _dead_after(self, i: int) -> set:
-        s: set = set()
-        for g in self.man["gens"][i + 1:]:
-            s.update(g.get("dead", ()))
-        return s
+    def _gens_for(self, prefix: str, cold=None):
+        hi = prefix + "\U0010ffff"
+        skip_cold = not cold and not is_cold(prefix, self.man.get("cold") or [])
+        return [(i, g) for i, g in enumerate(self.man["gens"]) if g["files"] and g["lo"] < hi and g["hi"] >= prefix
+                and not (skip_cold and g.get("cold"))]
+
+    def _dead_after(self, i: int):
+        """Paths a later generation tombstones (or holds a newer copy of): one path->last-tombstoning-gen map, built once."""
+        if self._dead_idx is None:
+            d: dict = {}
+            for j, g in enumerate(self.man["gens"]):
+                for p in g.get("dead", ()):
+                    d[p] = j
+            self._dead_idx = d
+        d = self._dead_idx
+        return _After(d, i)
 
     def _gen_hits(self, g, q, prefix, n):
         try:
@@ -704,26 +791,41 @@ class IndexSet:
                     out.append((sc_of[orig], path, off, rl, note))
         return out
 
-    def _collect(self, gens, q, prefix, pool):
+    def _collect(self, gens, q, prefix, pool, drop=()):
+        for _, g in gens:  # open serially (download/NotCached bookkeeping), query in parallel: sqlite3 drops the GIL
+            try:
+                self._conn(g)
+            except NotCached:
+                self.skipped.add(g["key"])
+        lazy = any(self._conns.get(g["key"], (None, None))[1] for _, g in gens)
+        if len(gens) > 1 and not lazy:
+            with ThreadPoolExecutor(min(len(gens), _SEARCH_THREADS)) as ex:
+                per = list(ex.map(lambda ig: self._gen_hits(ig[1], q, prefix, pool), gens))
+        else:
+            per = [self._gen_hits(g, q, prefix, pool) for _, g in gens]
         hits = []
-        for i, g in gens:
+        for (i, g), gh in zip(gens, per):
             dead = self._dead_after(i)
-            for sc, path, off, rl, note in self._gen_hits(g, q, prefix, pool):
-                if path not in dead:
+            for sc, path, off, rl, note in gh:
+                if path not in dead and not (drop and is_cold(path, drop)):
                     hits.append((sc, path, off, rl, note))
         hits.sort(key=lambda h: h[0])
         return hits
 
     def search(self, text: str, prefix: str = "", limit: int = 10, paths_only: bool = False, snippets: bool = True,
-               per_file: int = 1) -> list[dict]:
+               per_file: int = 1, cold: bool | None = None) -> list[dict]:
         """limit <= 0 means MAX_LIMIT. per_file = max hits (distinct chunks) returned per file.
         All terms are ANDed first; if that yields fewer than `limit` hits the same query ORed
-        fills the remainder (ranked after every AND hit)."""
+        fills the remainder (ranked after every AND hit).
+        cold: also search the manifest's cold prefixes (default: env TRACEDB_SEARCH_COLD=1, or a prefix inside one)."""
         limit = MAX_LIMIT if limit <= 0 else min(limit, MAX_LIMIT)
         per_file = max(1, per_file)
-        gens = self._gens_for(prefix)
+        if cold is None:
+            cold = os.environ.get("TRACEDB_SEARCH_COLD") == "1"
+        drop = self.cold_skipped(prefix, cold)
+        gens = self._gens_for(prefix, cold)
         if paths_only:
-            return self._search_paths(text, prefix, limit, gens)
+            return self._search_paths(text, prefix, limit, gens, drop)
         q = _q(text)
         pool = limit * per_file * _POOL_MULT
         queries = [q]
@@ -733,7 +835,7 @@ class IndexSet:
                 queries.append(orq)
         out, seen_chunk, per = [], set(), {}
         for qq in queries:
-            for sc, path, off, rl, note in self._collect(gens, qq, prefix, pool):
+            for sc, path, off, rl, note in self._collect(gens, qq, prefix, pool, drop):
                 if (path, off) in seen_chunk or per.get(path, 0) >= per_file:
                     continue
                 seen_chunk.add((path, off)); per[path] = per.get(path, 0) + 1
@@ -780,7 +882,7 @@ class IndexSet:
             txt = "\n".join(t for _, t, _, _ in chunks_of(o["path"], raw, o["offset"], None, False)) or raw.decode("utf8", "replace")
             o["snippet"] = make_snippet(txt, terms)
 
-    def _search_paths(self, text, prefix, limit, gens):
+    def _search_paths(self, text, prefix, limit, gens, drop=()):
         q = _q(text)
         out, seen = [], set()
         for i, g in reversed(gens):
@@ -793,7 +895,7 @@ class IndexSet:
             except Exception:
                 rows = []
             for (p,) in rows:
-                if p not in dead and p not in seen:
+                if p not in dead and p not in seen and not (drop and is_cold(p, drop)):
                     seen.add(p); out.append({"path": p, "cmd": f"tracedb get {p} --head 4096"})
         return out[:limit]
 

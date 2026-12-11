@@ -14,6 +14,10 @@ AWS=$(command -v aws || echo "$HOME/.local/bin/aws")
 for d in "$O" ${ONTOLAGNI_EXTRA_DIRS:-} $([ -d ~/.local/share/ontolagni ] && [ ! ~/.local/share/ontolagni -ef "$O" ] && echo ~/.local/share/ontolagni); do
   "$AWS" s3 sync "$CANON" "$d/" --only-show-errors --exact-timestamps --exclude 'catalog.jsonl.gz'
 done
+# Prewarm ontolagni's parsed-ontology cache: a sync that changed a file makes the next `ontolagni find` / `tracedb ask`
+# re-parse it (~12 s). Pay that here, not in a query. Skipped where ontolagni is not installed.
+OPY=${ONTOLAGNI_PY:-$HOME/tracedb-work/venv/bin/python}
+[ -x "$OPY" ] && nice "$OPY" -I -c "import os; from ontolagni.query import Onto; Onto(os.path.expanduser('$O'))" 2>/dev/null || true
 TDB=$(command -v tracedb || echo "$HOME/tracedb-work/venv/bin/tracedb")
 # A machine whose asks run on TRACEDB_ASK_HOST does not keep its own index copy (a slow link never catches up).
 [ -n "${TRACEDB_ASK_HOST:-}" ] || nice "$TDB" index prefetch
