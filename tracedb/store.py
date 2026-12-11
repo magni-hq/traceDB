@@ -225,7 +225,10 @@ class Store:
                     # match is parsed and applied as before.
                     log.info("sync: compaction replaced segments, upserting changed rows from %d segment(s)", len(ids))
                     self.db.execute("DELETE FROM segs")
-                    known = {(json.dumps(p).encode(), h.encode(), (k or "").encode(), str(o).encode())
+                    # path -> the row held for it. A path is dropped once any segment of this pass writes it, so
+                    # a newer row later in HEAD (a segment spliced after the merge, which this reader may already
+                    # hold) is applied again after the merge's older row for that path.
+                    known = {json.dumps(p).encode(): (h.encode(), (k or "").encode(), str(o).encode())
                              for p, h, k, o in self.db.execute("SELECT path,sha,pack,off FROM entries")}
                     seen = set()  # every path HEAD holds, as its JSON bytes in the segment line
                 late = [i for i in new if i not in blobs]  # a plan built before another process's rebuild
@@ -236,9 +239,11 @@ class Store:
                         keep = []
                         for l in lines:
                             m = _ROW_KEY.match(l)
-                            seen.add(m.group(1) if m else json.dumps(json.loads(l)["p"]).encode())
-                            if m is None or m.groups() not in known:
+                            p = m.group(1) if m else json.dumps(json.loads(l)["p"]).encode()
+                            seen.add(p)
+                            if m is None or known.get(p) != m.groups()[1:]:
                                 keep.append(l)
+                                known.pop(p, None)
                         lines = keep
                     self._apply([json.loads(l) for l in lines])
                     self.db.execute("INSERT OR REPLACE INTO segs VALUES(?,?)", (i, ids.index(i)))
