@@ -83,12 +83,21 @@ def describe_page(t: str) -> dict:
 STATE = pathlib.Path(os.environ.get("OPS_PUBLISH_STATE", pathlib.Path.home() / ".local/state/ops-publish"))
 
 
+def no_store_line_lost(remote, local):
+    """True when every line of the store's copy is in the local page (as many times). Then R != P was no edit made
+    elsewhere that a put would undo: e.g. the store kept an older text in another form (terms aliased by a later term
+    list, or P recorded before pages were compared in the store's form) and the local page only added lines."""
+    from collections import Counter
+    return not (Counter(remote.splitlines()) - Counter(local.splitlines()))
+
+
 def guard(st, root, items, files):
     """Never overwrite a page someone changed in traceDB from another machine (2026-11-26: a publish from the ops host's
     older local copy reverted ops/pb-team). Per page, against the sha this machine last published (P), the store's
     current sha (R) and the local page (L):  R == L: nothing to do.  R missing or R == P: local edit -> put.
     R changed elsewhere and the local page is unedited (L == P, or no record yet): pull R into the local file.
-    Both changed: keep the store's copy, save it next to the local file as .remote, report the conflict."""
+    Both changed: put the local page when it holds every line of the store's copy (no_store_line_lost); otherwise keep
+    the store's copy, save it next to the local file as .remote, report the conflict."""
     sp = STATE / f"{root}.shas.json"
     last = json.loads(sp.read_text()) if sp.exists() else {}
     keep, conflicts = [], []
@@ -103,6 +112,8 @@ def guard(st, root, items, files):
             f.write_bytes(st.read(path, max_bytes=-1))
             last[path] = R
             print(f"{path}: changed in traceDB elsewhere, pulled into {f}")
+        elif no_store_line_lost(st.read(path, max_bytes=-1), body):
+            keep.append((path, body, meta))   # the store's copy holds no line the local page lacks: nothing is lost
         else:
             f.with_name(f.name + ".remote").write_bytes(st.read(path, max_bytes=-1))
             conflicts.append(path)
