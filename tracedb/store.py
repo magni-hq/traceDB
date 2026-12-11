@@ -170,6 +170,7 @@ class Store:
         self.db.execute("PRAGMA mmap_size=268435456")
         self._pool = ThreadPoolExecutor(workers)
         self._head_etag: Optional[str] = None
+        self._head_ids: list[str] = []
         self._stamp = os.path.join(self.dir, "last_sync")
         self._warmed = False
         self._lock = threading.RLock()
@@ -178,8 +179,9 @@ class Store:
     # ------------------------------------------------------------------ sync
     def _segment_ids(self) -> list[str]:
         raw, etag = self.b.get_head()
-        self._head_etag = etag
-        return json.loads(raw)["segments"] if raw else []
+        ids = json.loads(raw)["segments"] if raw else []
+        self._head_etag, self._head_ids = etag, list(ids)
+        return ids
 
     def sync_if_stale(self, ttl: Optional[float] = None) -> Optional[dict]:
         """Skip the ~70 ms HEAD round trip if anything (this or another process) synced within ttl seconds
@@ -435,32 +437,58 @@ class Store:
                                         "d": 1} for p in have], retries)
         out = {"deleted": len(have), "missing": len(want) - len(have), "segment": sid}
         if compact:
-            out["compacted"] = self.compact(retries)["segment"]
+            out["compacted"] = self.compact(retries).get("segment")  # None: another compaction on this host
         return out
 
     def compact(self, retries: int = 20) -> dict:
         """Merge all segments into one. Old segments stay (orphans) until GC; HEAD flip is atomic.
-        The CAS uses the etag seen at the sync that built the snapshot, so a segment committed meanwhile
-        makes the CAS fail and we re-merge, instead of silently dropping that segment."""
+
+        The merge covers the segments HEAD named at the sync that built it (the snapshot). When the CAS loses to an
+        append, HEAD still starts with the snapshot, so the new HEAD is the merged segment plus the segments appended
+        since, in order: no re-merge. A merge of ~1.7M rows costs ~25 s of CPU and ~4 GB, and puts land every few
+        seconds, so re-merging on every conflict never won the CAS and pinned a core per compacting put for minutes.
+        Only when HEAD no longer starts with the snapshot (another compaction replaced it) is the merge rebuilt.
+        One compaction per cache dir at a time: a second one on this host skips (the first covers its segments)."""
+        import fcntl
+        claim = open(os.path.join(self.dir, "compact.lock"), "a")
+        try:
+            try:
+                fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log.info("compact: another process on this host is compacting this store; skipped")
+                return {"skipped": "compacting elsewhere on this host"}
+            return self._compact(retries)
+        finally:
+            claim.close()
+
+    def _compact(self, retries: int) -> dict:
         t0, attempt = time.monotonic(), 0
         while True:
             with self._lock:
                 self.sync()
-                etag = self._head_etag
+                etag, snap = self._head_etag, list(self._head_ids)
                 rows = []
                 for r in self.db.execute("SELECT path,sha,size,meta,exts FROM entries ORDER BY path"):
                     rows.append({"p": r[0], "h": r[1], "n": r[2], "m": json.loads(r[3]), "e": json.loads(r[4])})
             seg = zlib.compress("\n".join(json.dumps(self._wire_row(r), separators=(",", ":")) for r in rows).encode(), 1)
             sid = _sha(seg)
             self.b.put_if_absent(f"segments/{sid}.seg", seg)
-            try:
-                self.b.cas_head(json.dumps({"v": 1, "segments": [sid], "ts": time.time()}).encode(), etag)
+            tail: Optional[list] = []
+            while tail is not None:
+                try:
+                    self.b.cas_head(json.dumps({"v": 1, "segments": [sid] + tail, "ts": time.time()}).encode(), etag)
+                    break
+                except CASConflict:
+                    _cas_backoff(attempt, t0, retries)
+                    attempt += 1
+                    raw, etag = self.b.get_head()
+                    cur = json.loads(raw)["segments"] if raw else []
+                    # appended to since the snapshot: keep the merge, carry the new segments after it
+                    tail = cur[len(snap):] if cur[:len(snap)] == snap else None
+            if tail is not None:
                 break
-            except CASConflict:
-                _cas_backoff(attempt, t0, retries)
-                attempt += 1
         self.sync()
-        return {"entries": len(rows), "segment": sid}
+        return {"entries": len(rows), "segment": sid, "spliced": len(tail)}
 
     # ------------------------------------------------------------------ read
     def locate(self, path: str) -> Optional[dict]:

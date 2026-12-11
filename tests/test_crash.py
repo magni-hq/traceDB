@@ -1,5 +1,5 @@
 """Crash / fuzz tests: failure injection at every mutating step, random multi-store sequences, corruption."""
-import os, random, threading, glob
+import fcntl, json, os, random, threading, glob
 import pytest
 from tracedb import Store, LocalBackend
 from tracedb import store as store_mod
@@ -260,3 +260,96 @@ def test_one_store_shared_by_many_threads(tmp_path):
         return True
     with ThreadPoolExecutor(32) as ex:
         assert all(ex.map(work, range(2000)))
+
+
+# Compaction splices appends that land during its merge instead of re-merging, and runs once per cache dir.
+
+@pytest.fixture
+def no_wait(monkeypatch):
+    monkeypatch.setattr(store_mod, "_sleep", lambda s: None)
+
+
+class AppendingBackend(LocalBackend):
+    """Before each of the first `n` HEAD CAS tries, `race()` runs (another writer lands a put). Counts segment
+    uploads, which for a store that only compacts are its merges."""
+
+    def __init__(self, root, n, race):
+        super().__init__(root)
+        self.n, self.race, self.merges = n, race, 0
+
+    def put_if_absent(self, key, data):
+        if key.startswith("segments/"):
+            self.merges += 1
+        return super().put_if_absent(key, data)
+
+    def cas_head(self, data, etag):
+        if self.n > 0:
+            self.n -= 1
+            self.race()
+        return super().cas_head(data, etag)
+
+
+def head(tmp):
+    return json.loads(LocalBackend(tmp / "bucket").get_head()[0])["segments"]
+
+
+def test_appends_during_compaction_are_spliced_after_one_merge(tmp_path, no_wait):
+    w = mkstore(tmp_path, "w")
+    for i in range(4):
+        w.put([(f"a/{i}", blob(i), None)])
+    other, late = mkstore(tmp_path, "o"), []
+
+    def race():
+        k = f"late/{len(late)}"
+        other.put([(k, blob(100 + len(late)), None)])
+        late.append(k)
+
+    c = mkstore(tmp_path, "c", AppendingBackend(tmp_path / "bucket", 25, race))
+    out = c.compact()
+    assert c.b.merges == 1                      # 25 lost CAS tries, still one merge of the snapshot
+    assert out["spliced"] == 25 and len(head(tmp_path)) == 26
+    r = mkstore(tmp_path, "r"); r.sync()
+    assert [r.read(f"a/{i}") for i in range(4)] == [blob(i) for i in range(4)]
+    assert [r.read(k) for k in late] == [blob(100 + i) for i in range(25)]
+    assert r.verify(deep=True)["ok"]
+
+
+def test_a_delete_spliced_after_the_merge_still_removes_its_path(tmp_path, no_wait):
+    w = mkstore(tmp_path, "w")
+    w.put([("x/1", blob(1), None)]); w.put([("x/2", blob(2), None)])
+    other = mkstore(tmp_path, "o")
+    c = mkstore(tmp_path, "c", AppendingBackend(tmp_path / "bucket", 1, lambda: other.delete(["x/1"], compact=False)))
+    c.compact()
+    r = mkstore(tmp_path, "r"); r.sync()
+    assert r.locate("x/1") is None and r.read("x/2") == blob(2)
+
+
+def test_head_replaced_by_another_compaction_rebuilds_the_merge(tmp_path, no_wait):
+    w = mkstore(tmp_path, "w")
+    for i in range(3):
+        w.put([(f"a/{i}", blob(i), None)])
+    other = mkstore(tmp_path, "o")
+
+    def race():
+        other.put([("o/1", blob(9), None)])
+        other.compact()                         # HEAD no longer starts with c's snapshot
+
+    c = mkstore(tmp_path, "c", AppendingBackend(tmp_path / "bucket", 1, race))
+    out = c.compact()
+    assert c.b.merges == 2 and out["spliced"] == 0 and len(head(tmp_path)) == 1
+    r = mkstore(tmp_path, "r"); r.sync()
+    assert r.read("o/1") == blob(9) and all(r.read(f"a/{i}") == blob(i) for i in range(3))
+
+
+def test_second_compaction_on_the_same_cache_skips(tmp_path, no_wait):
+    w = mkstore(tmp_path, "w")
+    for i in range(3):
+        w.put([(f"a/{i}", blob(i), None)])
+    before = head(tmp_path)
+    with open(os.path.join(w.dir, "compact.lock"), "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert w.compact() == {"skipped": "compacting elsewhere on this host"}
+        assert head(tmp_path) == before
+        assert w.delete(["a/0"])["compacted"] is None   # delete still lands, its compaction is skipped
+    assert w.locate("a/0") is None
+    assert w.compact()["entries"] == 2 and len(head(tmp_path)) == 1
