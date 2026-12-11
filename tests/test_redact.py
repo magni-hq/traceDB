@@ -688,7 +688,7 @@ def test_publish_raw_term_in_local_page_is_not_a_conflict(st, terms, tmp_path, m
     page.write_text("# x\nZorblaxBot runs here\n")
     po.publish_root("ops", dry_run=False)
     page.write_text("# x\nZorblaxBot runs here\nnew line\n")  # a local edit still holding the raw form
-    po.publish_root("ops", dry_run=False)                      # a conflict would sys.exit here
+    assert po.publish_root("ops", dry_run=False) == []         # no conflict reported
     assert len(puts) == 2 and puts[0] == puts[1] and "orblax" not in puts[1][0].lower()
     [e] = st.ls("ops/", limit=100)
     assert e["path"] == puts[1][0] and b"Zorblax" not in st.read(e["path"]) and b"new line" in st.read(e["path"])
@@ -727,3 +727,20 @@ def test_guard_puts_when_no_store_line_is_lost(tmp_path, monkeypatch, remote, co
     assert (conflicts, [k[0] for k in keep]) == (([path], []) if conflict else ([], [path]))
     assert f.with_name("p.md.remote").exists() == conflict
     assert f.read_bytes() == b"local"
+
+
+def test_a_conflict_skips_its_page_and_every_root_still_publishes(tmp_path, monkeypatch):
+    """main: a root with a conflict neither stops the later roots nor fails the run; the conflicts are listed."""
+    import json
+    import sys
+    po = _publish_ops()
+    monkeypatch.setattr(po, "STATE", tmp_path)
+    monkeypatch.setattr(po, "STORE", "x")
+    monkeypatch.setattr(po, "DSTS", ["d"])
+    roots = list(po.SOURCES)
+    ran = []
+    monkeypatch.setattr(po, "publish_root", lambda r, dry: ran.append(r) or ([f"{r}/p/README.md"] if r == roots[0] else []))
+    monkeypatch.setattr(sys, "argv", ["publish_ops.py", "--root", "all"])
+    po.main()                                                   # returns: no SystemExit
+    assert ran == roots
+    assert json.loads((tmp_path / "conflicts.json").read_text()) == [f"{roots[0]}/p/README.md"]

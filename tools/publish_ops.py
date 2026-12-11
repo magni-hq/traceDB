@@ -161,8 +161,7 @@ def publish_root(root: str, dry_run: bool):
     for dst in DSTS:
         res = publish(dst, overlay=(root, nodes), render_docs=True)
         print(f"overlay {root} -> {dst}: {len(nodes)} nodes, ontology now {res['nodes']} ({res['attempts']} attempts)")
-    if conflicts:
-        sys.exit(f"{len(conflicts)} conflict(s): {conflicts}")
+    return conflicts
 
 
 def main():
@@ -172,8 +171,16 @@ def main():
     a = ap.parse_args()
     if not STORE or not DSTS:
         sys.exit("set TRACEDB_STORE and ONTOLOGY_DESTS (. ~/.config/tracedb/env)")
+    # A conflict skips its own page only: every other page and root still publishes, and the run exits 0. Each
+    # conflict is logged (a CONFLICT line per page, from guard) and listed in conflicts.json for the freshness alert.
+    conflicts = []
     for root in (SOURCES if a.root == "all" else [a.root]):
-        publish_root(root, a.dry_run)
+        conflicts += publish_root(root, a.dry_run) or []
+    if not a.dry_run:
+        STATE.mkdir(parents=True, exist_ok=True)
+        (STATE / "conflicts.json").write_text(json.dumps(sorted(conflicts), indent=1))
+    if conflicts:
+        print(f"{len(conflicts)} CONFLICT(s) skipped, other pages published: {conflicts}")
 
 
 if __name__ == "__main__":
