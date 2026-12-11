@@ -29,6 +29,33 @@ def _ask_remote(host: str, a) -> int:
     return subprocess.call(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd])
 
 
+def _facts_remote(host: str, a) -> int:
+    """`tracedb facts` on TRACEDB_ASK_HOST: the box next to the store keeps the Parquet cache warm."""
+    import shlex, subprocess
+    args = ["facts", *([a.sql] if a.sql else []), "--prefix", a.prefix, "--limit", str(a.limit)] + \
+        (["--schema"] if a.schema else []) + (["--json"] if a.json else [])
+    cmd = ("set -a; [ -f ~/.config/tracedb/env ] && . ~/.config/tracedb/env; set +a; "
+           "T=$(command -v tracedb || echo ~/.local/bin/tracedb); exec \"$T\" " + shlex.join(args))
+    return subprocess.call(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd])
+
+
+def _facts(st, a) -> int:
+    from . import facts as F
+    st.sync()
+    info = F.sync(st, a.prefix)
+    root = F.Path(info["root"])
+    if a.schema or not a.sql:
+        o = F.schema(root)
+        print(json.dumps(o, indent=1, default=str))
+        return 0
+    cols, rows = F.query(root, a.sql, a.limit)
+    if a.json:
+        print(json.dumps([dict(zip(cols, r)) for r in rows], default=str))
+    else:
+        print(F.render(cols, rows))
+    return 0
+
+
 def _ctx(a) -> int:
     """`tracedb ctx NAME`: one call for everything about a team/topic. The site supplies the provider (it knows its own
     team files): $TRACEDB_CTX_CMD, else `tracedb-ctx` on PATH, else $TRACEDB_ASK_HOST's `tracedb ctx` over ssh.
@@ -89,6 +116,10 @@ def main(argv=None):
     p.add_argument("--no-page", action="store_true", help="do not print the best page inline")
     p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p.add_argument("--index-store", help="store holding the v3 index (default: the data store)")
+    p = sp.add_parser("facts", help="SQL (DuckDB) over the store's facts/ Parquet tables; --schema lists tables + columns")
+    p.add_argument("sql", nargs="?"); p.add_argument("--schema", action="store_true")
+    p.add_argument("--prefix", default="facts/"); p.add_argument("--limit", type=int, default=1000)
+    p.add_argument("--local", action="store_true", help="never route to $TRACEDB_ASK_HOST")
     p = sp.add_parser("ctx", help="everything about one team or topic in one call (site provider: $TRACEDB_CTX_CMD / tracedb-ctx)")
     p.add_argument("name", nargs="+"); p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p = sp.add_parser("health", help="sync box heartbeat age (s3://<bucket>/health/heartbeat.json); exit 2 if stale")
@@ -104,6 +135,10 @@ def main(argv=None):
         # before open_store: the local catalog's write lock (held while a slow-link sync runs) must not delay a remote ask
         rc = _ask_remote(os.environ["TRACEDB_ASK_HOST"], a)
         if rc != 255:  # 255 = ssh itself failed: answer locally instead
+            return rc
+    if a.cmd == "facts" and os.environ.get("TRACEDB_ASK_HOST") and not a.local:
+        rc = _facts_remote(os.environ["TRACEDB_ASK_HOST"], a)
+        if rc != 255:
             return rc
     if a.cmd == "ctx":
         rc = _ctx(a)
@@ -184,6 +219,11 @@ def main(argv=None):
             else:
                 d = get_blob(st, a.path, a.start, a.end, a.max_bytes)
                 (open(a.out, "wb") if a.out else sys.stdout.buffer).write(d)
+        elif a.cmd == "facts":
+            try:
+                return _facts(st, a)
+            except RuntimeError as e:  # duckdb missing
+                print(e, file=sys.stderr); return 2
         elif a.cmd == "ask":
             from .ask import ask, render
             r = ask(st, " ".join(a.text), a.limit, not a.no_page, open_store(a.index_store) if a.index_store else None)

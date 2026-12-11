@@ -376,6 +376,21 @@ def also(question: str) -> dict | None:
     return {"cmd": os.path.basename(cmd), "text": text} if text else None
 
 
+def facts_numbers(store, question: str) -> dict | None:
+    """The "numbers" section: facts/ measurements matching a numeric question (tracedb.facts.numbers). Off when the
+    store has no facts/ tables or duckdb is missing; an error is reported, never raised."""
+    from . import facts as F
+    if not set(F.words(question)) & F.NUM_WORDS or os.environ.get("TRACEDB_ASK_FACTS", "1") == "0":
+        return None
+    try:
+        import importlib.util
+        if importlib.util.find_spec("duckdb") is None:
+            return None
+        return F.numbers(F.Path(F.sync(store, os.environ.get("TRACEDB_FACTS_PREFIX", "facts/"))["root"]), question)
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"[:300]}
+
+
 def ask(store, question: str, limit: int = 8, page: bool = True, index_store=None) -> dict:
     from .index import IndexSet
     t0 = time.time()
@@ -386,9 +401,10 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         store.sync_if_stale(float(os.environ.get("TRACEDB_ASK_SYNC_TTL", 1800)))
         return IndexSet.open(index_store or store, store)
 
-    with ThreadPoolExecutor(2) as ex:
+    with ThreadPoolExecutor(3) as ex:
         f_ix = ex.submit(open_index)
         f_also = ex.submit(also, question)
+        f_num = ex.submit(facts_numbers, store, question)
         onto = _load_onto()
         try:
             ix = f_ix.result()
@@ -400,6 +416,9 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
             r, q = _rank(part, onto, ix, limit, timing)
             lists.append(r); queries.append(q)
         extra = f_also.result()
+        t = time.time()
+        num = f_num.result()
+        timing["numbers_wait"] = round(time.time() - t, 2)
     ranked, seen = [], set()
     for i in range(limit):  # interleave the parts' rankings: each ask gets its best answers near the top
         for L in lists:
@@ -411,6 +430,8 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
     out = {"question": question, "query": q, "hits": ranked, "timing": timing}
     if extra:
         out["also"] = extra
+    if num:
+        out["numbers"] = num
     if ix is not None and ix.skipped:
         timing["index_skipped_gens"] = len(ix.skipped)
     if {w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS:
@@ -463,6 +484,14 @@ def render(r: dict) -> str:
         L += ["", f"## best page: {p['id']}   (tracedb get {p['path']})", "", p["text"].rstrip()]
         if len(p["text"]) >= PAGE_BUDGET:
             L.append(f"... (truncated at {PAGE_BUDGET} B: tracedb get {p['path']})")
+    n = r.get("numbers")
+    if n:
+        L += ["", "## numbers (facts/measurements; refine: tracedb facts \"<sql>\", tracedb facts --schema)"]
+        if "error" in n:
+            L.append(f"unavailable: {n['error']}")
+        else:
+            L += ["\t".join(n["columns"])] + ["\t".join("" if v is None else str(v) for v in row) for row in n["rows"]]
+            L.append(f"sql: {n['sql']}")
     a = r.get("also")
     if a:
         L += ["", f"## also ({a['cmd']})", a.get("text") or f"unavailable: {a['error']}"]
