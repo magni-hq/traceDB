@@ -48,6 +48,7 @@ except ImportError:  # pragma: no cover - depends on the environment
     ijson = None
 
 NAME_MAX = 300
+MAX_KERNEL_NS = 60 * 10**9  # a longer kernel record is a capture artifact (in flight at stop, clock jump)
 LONG_STR = 200
 EXTRA_MAX = 4000
 
@@ -141,11 +142,11 @@ _CLASSES = [
                         r"rccl|nvshmem|mscclpp|ar_fusion|allreduce", re.I)),
     ("memcpy", re.compile(r"^memcpy|^memset|memcpy[a-z]*to[a-z]*|\bmemset\b", re.I)),
     ("moe", re.compile(r"moe|fused_experts|expert|topk_softmax|grouped_?gemm|group_gemm|routing", re.I)),
+    ("norm", re.compile(r"norm(?!al)|rms", re.I)),
     ("attention", re.compile(r"attn|attention|flash|fmha|\bmha|mla|paged|flashinfer|batchprefill|batchdecode|xqa|"
                              r"reshape_and_cache|concat_and_cache|kv_?cache", re.I)),
     ("gemm", re.compile(r"gemm|gemv|matmul|cutlass|cublas|nvjet|xmma|wgmma|bmm|cijk_|hipblaslt|scaled_mm|marlin|"
                         r"machete|deep_gemm|triton_tem_fused_mm|mfma|sm\d+_xmma|ampere_|hopper_", re.I)),
-    ("norm", re.compile(r"norm|rms|layernorm", re.I)),
     ("sampling", re.compile(r"sampl|topk|top_k|top_p|argmax|multinomial|gumbel|penalt|logit", re.I)),
     ("elementwise", re.compile(r"elementwise|vectorized|act_and_mul|silu|gelu|swiglu|activation|copy|fill|cast|"
                                r"convert|reduce_kernel|index|rotary|rope|triton_poi|triton_red|softmax|quant", re.I)),
@@ -328,7 +329,10 @@ def parse_nsys_sqlite(local: str, facts: dict) -> tuple[list[dict], dict]:
             raise Skip("kernel table without a name column")
         agg = KernelAgg()
         q = ("SELECT substr(s.value,1,%d), count(*), sum(k.end-k.start), max(k.end-k.start) "
-             "FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id=k.%s GROUP BY 1" % (NAME_MAX, name_col))
+             "FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id=k.%s "
+             "WHERE k.end-k.start BETWEEN 0 AND %d GROUP BY 1" % (NAME_MAX, name_col, MAX_KERNEL_NS))
+        dropped = db.execute("SELECT count(*) FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE NOT (end-start BETWEEN 0 AND ?)",
+                             (MAX_KERNEL_NS,)).fetchone()[0]
         for name, calls, tot, mx in db.execute(q):
             agg.add("kernel", name, (tot or 0) / 1e3, calls, (mx or 0) / 1e3)
         if "CUPTI_ACTIVITY_KIND_MEMCPY" in tables:
@@ -358,7 +362,7 @@ def parse_nsys_sqlite(local: str, facts: dict) -> tuple[list[dict], dict]:
                         None)
             if chip:
                 facts = dict(facts, chip=chip)
-        return agg.rows(facts, "nsys"), {}
+        return agg.rows(facts, "nsys"), {"dropped": dropped}
     except sqlite3.DatabaseError as e:
         raise Skip("unreadable sqlite: %s" % e)
     finally:
@@ -650,9 +654,11 @@ def process_one(item: tuple) -> dict:
                 exp = os.path.join(work, "export.sqlite")
                 nsys_export(nsys, local, exp)
                 os.unlink(local)
-                rows, _ = parse_nsys_sqlite(exp, facts)
+                rows, info = parse_nsys_sqlite(exp, facts)
+                res["rows_dropped"] = info["dropped"]
             else:
-                rows, _ = parse_nsys_sqlite(local, facts)
+                rows, info = parse_nsys_sqlite(local, facts)
+                res["rows_dropped"] = info["dropped"]
             _write_part(_part(parts, "kernels", sha), rows, KERNEL_SCHEMA)
             res["rows_out"] = len(rows)
     except Skip as e:
