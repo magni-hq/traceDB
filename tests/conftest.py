@@ -13,3 +13,6 @@ def _no_host_env_file(tmp_path, monkeypatch):
     monkeypatch.setattr(redact, "ETC_MARKER", str(tmp_path / "no-etc-marker"))
     monkeypatch.delenv("TRACEDB_ENV_FILE", raising=False)
     monkeypatch.delenv("TRACEDB_REDACT_REQUIRED_FILE", raising=False)
+    # a store opened without cache_dir caches under $TRACEDB_CACHE: keep it in tmp (the suite left ~1,000
+    # ~/.cache/tracedb/local-* dirs behind on the ops host)
+    monkeypatch.setenv("TRACEDB_CACHE", str(tmp_path / "tdbcache"))
