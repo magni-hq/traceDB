@@ -659,23 +659,39 @@ def _publish_ops():
 
 
 def test_publish_raw_term_in_local_page_is_not_a_conflict(st, terms, tmp_path, monkeypatch):
+    """publish_root end to end (store and ontology stubbed): publish, edit the local page (still raw), publish again.
+    The 2nd publish must put the edit, not report a conflict, and every path the store or the state file holds is aliased."""
+    import sys
+    import types
     po = _publish_ops()
+    src = tmp_path / "ops-src"
+    (src / "zorblax-box").mkdir(parents=True)
+    page = src / "zorblax-box" / "README.md"
     monkeypatch.setattr(po, "STATE", tmp_path / "state")
-    page = tmp_path / "README.md"
-
-    def publish():
-        items = po.store_form(st, [("ops/x/README.md", po.redact(page.read_bytes()), {})])
-        keep, last, sp, conflicts = po.guard(st, "ops", items, [page])
-        if keep:
-            st.put(keep)
-            last.update({p: hashlib.sha256(b).hexdigest() for p, b, _ in keep})
-        sp.parent.mkdir(parents=True, exist_ok=True)
-        sp.write_text(po.json.dumps(last))
-        return [k[0] for k in keep], conflicts
+    monkeypatch.setattr(po, "DSTS", [])
+    monkeypatch.setitem(po.SOURCES, "ops", (src, "*/README.md", "ops"))
+    store_mod = sys.modules[Store.__module__]   # publish_root imports open_store from the Store class's module
+    monkeypatch.setattr(store_mod, "open_store", lambda _label: st)
+    import inspect
+    import re
+    pkg = re.search(r"from (\w+)\.build import build", inspect.getsource(po.publish_root)).group(1)  # the ontology package
+    onto = types.ModuleType(pkg)
+    b, pu = types.ModuleType(pkg + ".build"), types.ModuleType(pkg + ".publish")
+    b.build = lambda lines, **kw: ([], None)
+    pu.publish = lambda *a, **kw: {"nodes": 0, "attempts": 1}
+    for name, mod in ((pkg, onto), (pkg + ".build", b), (pkg + ".publish", pu)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    puts = []
+    real_put = st.put
+    monkeypatch.setattr(st, "put", lambda items, **kw: (puts.append([i[0] for i in items]), real_put(items, **kw))[1])
 
     page.write_text("# x\nZorblaxBot runs here\n")
-    assert publish() == (["ops/x/README.md"], [])
-    assert publish() == ([], [])                               # unchanged: the store's aliased copy is the same page
+    po.publish_root("ops", dry_run=False)
     page.write_text("# x\nZorblaxBot runs here\nnew line\n")  # a local edit still holding the raw form
-    assert publish() == (["ops/x/README.md"], [])
-    assert b"Zorblax" not in st.read("ops/x/README.md") and b"new line" in st.read("ops/x/README.md")
+    po.publish_root("ops", dry_run=False)                      # a conflict would sys.exit here
+    assert len(puts) == 2 and puts[0] == puts[1] and "orblax" not in puts[1][0].lower()
+    [e] = st.ls("ops/", limit=100)
+    assert e["path"] == puts[1][0] and b"Zorblax" not in st.read(e["path"]) and b"new line" in st.read(e["path"])
+    state = (tmp_path / "state" / "ops.shas.json").read_text()
+    assert "orblax" not in state.lower() and e["sha"] in state
+    assert not page.with_name("README.md.remote").exists()
