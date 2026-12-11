@@ -1,3 +1,4 @@
+import stat
 from tracedb import ask
 
 
@@ -28,3 +29,43 @@ def test_dated_copies_of_one_plan_take_one_slot_the_newest():
     out = ask.collapse_series(ranked)
     assert [(c["id"], c["score"], c.get("older")) for c in out] == [
         ("rsi/inbox/20261203-fill-plan-2026-12-03", 0.9, 2), ("ops/block-page", 0.8, None)]
+
+
+# ASK_ALSO_CMD
+
+
+def _exe(tmp_path, body):
+    p = tmp_path / "also.sh"
+    p.write_text("#!/bin/sh\n" + body + "\n")
+    p.chmod(p.stat().st_mode | stat.S_IXUSR)
+    return str(p)
+
+
+def test_also_gets_the_question_and_its_output_is_rendered(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASK_ALSO_CMD", _exe(tmp_path, 'echo "seen: $1"'))
+    a = ask.also("blue kettle")
+    assert a == {"cmd": "also.sh", "text": "seen: blue kettle"}
+    out = ask.render({"question": "q", "query": "q", "hits": [], "timing": {"total": 0.1}, "also": a})
+    assert "## also (also.sh)\nseen: blue kettle" in out
+
+
+def test_unset_runs_nothing(monkeypatch, tmp_path):
+    monkeypatch.setenv("ASK_ALSO_CMD", "")
+    assert ask.also("x") is None
+
+
+def test_a_failing_or_slow_command_is_reported_not_raised(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASK_ALSO_CMD", _exe(tmp_path, "echo partial; exit 3"))
+    assert ask.also("x") == {"cmd": "also.sh", "error": "exit 3"}
+    monkeypatch.setenv("ASK_ALSO_CMD", str(tmp_path / "missing"))
+    assert ask.also("x")["error"] == "FileNotFoundError"
+    monkeypatch.setattr(ask, "ALSO_TIMEOUT", 0.3)
+    monkeypatch.setenv("ASK_ALSO_CMD", _exe(tmp_path, "sleep 5"))
+    assert ask.also("x") == {"cmd": "also.sh", "error": "TimeoutExpired"}
+    out = ask.render({"question": "q", "query": "q", "hits": [], "timing": {"total": 0.1}, "also": ask.also("x")})
+    assert "## also (also.sh)\nunavailable: TimeoutExpired" in out
+
+
+def test_output_is_capped(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASK_ALSO_CMD", _exe(tmp_path, "head -c 9000 /dev/zero | tr '\\\\0' x"))
+    assert len(ask.also("x")["text"]) == ask.ALSO_BYTES

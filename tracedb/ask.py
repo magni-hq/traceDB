@@ -12,7 +12,7 @@ The ontology is optional (ontolagni importable and $ONTOLAGNI_DIR / $ONTOLOGY_DI
 only the full-text index answers.
 """
 from __future__ import annotations
-import os, re, time
+import os, re, subprocess, time
 from concurrent.futures import ThreadPoolExecutor
 
 # question words that only dilute an AND query ("where is the dashboard" -> "dashboard")
@@ -356,6 +356,26 @@ def collapse_series(ranked: list) -> list:
     return out
 
 
+# ASK_ALSO_CMD: an executable run beside every ask with the question as its one argument (e.g. a search over a
+# library this index does not hold); its stdout is shown under "## also". Set it in the env file; unset: nothing runs.
+ALSO_TIMEOUT = 8.0
+ALSO_BYTES = 4000
+
+
+def also(question: str) -> dict | None:
+    cmd = _setting("ASK_ALSO_CMD")
+    if not cmd:
+        return None
+    try:  # an extra: a slow or broken command must never cost the answer
+        p = subprocess.run([cmd, question], capture_output=True, timeout=ALSO_TIMEOUT, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"cmd": os.path.basename(cmd), "error": type(e).__name__}
+    text = p.stdout[:ALSO_BYTES].decode("utf8", "replace").rstrip()
+    if p.returncode:
+        return {"cmd": os.path.basename(cmd), "error": f"exit {p.returncode}"}
+    return {"cmd": os.path.basename(cmd), "text": text} if text else None
+
+
 def ask(store, question: str, limit: int = 8, page: bool = True, index_store=None) -> dict:
     from .index import IndexSet
     t0 = time.time()
@@ -366,18 +386,20 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         store.sync_if_stale(float(os.environ.get("TRACEDB_ASK_SYNC_TTL", 1800)))
         return IndexSet.open(index_store or store, store)
 
-    with ThreadPoolExecutor(1) as ex:
+    with ThreadPoolExecutor(2) as ex:
         f_ix = ex.submit(open_index)
+        f_also = ex.submit(also, question)
         onto = _load_onto()
         try:
             ix = f_ix.result()
         except Exception as e:
             ix, timing["search_error"] = None, repr(e)[:200]
-    parts = split_parts(question)
-    lists, queries = [], []
-    for part in parts:
-        r, q = _rank(part, onto, ix, limit, timing)
-        lists.append(r); queries.append(q)
+        parts = split_parts(question)
+        lists, queries = [], []
+        for part in parts:
+            r, q = _rank(part, onto, ix, limit, timing)
+            lists.append(r); queries.append(q)
+        extra = f_also.result()
     ranked, seen = [], set()
     for i in range(limit):  # interleave the parts' rankings: each ask gets its best answers near the top
         for L in lists:
@@ -387,6 +409,8 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
     q = " | ".join(queries)
 
     out = {"question": question, "query": q, "hits": ranked, "timing": timing}
+    if extra:
+        out["also"] = extra
     if ix is not None and ix.skipped:
         timing["index_skipped_gens"] = len(ix.skipped)
     if {w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS:
@@ -439,6 +463,9 @@ def render(r: dict) -> str:
         L += ["", f"## best page: {p['id']}   (tracedb get {p['path']})", "", p["text"].rstrip()]
         if len(p["text"]) >= PAGE_BUDGET:
             L.append(f"... (truncated at {PAGE_BUDGET} B: tracedb get {p['path']})")
+    a = r.get("also")
+    if a:
+        L += ["", f"## also ({a['cmd']})", a.get("text") or f"unavailable: {a['error']}"]
     L += ["", "## hits"]
     for i, c in enumerate(r["hits"], 1):
         what = c.get("summary") or c.get("snippet") or ""
