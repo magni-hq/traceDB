@@ -12,7 +12,7 @@ The ontology is optional (ontolagni importable and $ONTOLAGNI_DIR / $ONTOLOGY_DI
 only the full-text index answers.
 """
 from __future__ import annotations
-import os, re, subprocess, time
+import os, re, subprocess, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 # question words that only dilute an AND query ("where is the dashboard" -> "dashboard")
@@ -386,7 +386,9 @@ def facts_numbers(store, question: str) -> dict | None:
         import importlib.util
         if importlib.util.find_spec("duckdb") is None:
             return None
-        return F.numbers(F.Path(F.sync(store, os.environ.get("TRACEDB_FACTS_PREFIX", "facts/"))["root"]), question)
+        root = F.sync(store, os.environ.get("TRACEDB_FACTS_PREFIX", "facts/"),
+                      ttl=float(os.environ.get("TRACEDB_ASK_FACTS_TTL", 300)), wait=False)["root"]
+        return F.numbers(F.Path(root), question)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"[:300]}
 
@@ -404,7 +406,9 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
     with ThreadPoolExecutor(3) as ex:
         f_ix = ex.submit(open_index)
         f_also = ex.submit(also, question)
-        f_num = ex.submit(facts_numbers, store, question)
+        num_box: list = []  # own daemon thread: a pool's exit (and atexit) would join a slow numbers leg
+        num_t = threading.Thread(target=lambda: num_box.append(facts_numbers(store, question)), daemon=True)
+        num_t.start()
         onto = _load_onto()
         try:
             ix = f_ix.result()
@@ -417,7 +421,8 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
             lists.append(r); queries.append(q)
         extra = f_also.result()
         t = time.time()
-        num = f_num.result()
+        num_t.join(float(os.environ.get("TRACEDB_ASK_FACTS_TIMEOUT", 3)))
+        num = num_box[0] if num_box else {"error": "timeout"}
         timing["numbers_wait"] = round(time.time() - t, 2)
     ranked, seen = [], set()
     for i in range(limit):  # interleave the parts' rankings: each ask gets its best answers near the top
