@@ -314,6 +314,25 @@ def test_appends_during_compaction_are_spliced_after_one_merge(tmp_path, no_wait
     assert r.verify(deep=True)["ok"]
 
 
+def test_a_reader_that_held_the_spliced_tail_keeps_its_newer_rows(tmp_path, no_wait):
+    w = mkstore(tmp_path, "w")
+    for i in range(3):
+        w.put([(f"a/{i}", blob(i), None)])
+    r = mkstore(tmp_path, "r"); r.sync()
+    other = mkstore(tmp_path, "o")
+
+    def race():                                 # a/0 overwritten after the snapshot; r loads that tail segment
+        other.put([("a/0", blob(50), None)]); r.sync()
+
+    c = mkstore(tmp_path, "c", AppendingBackend(tmp_path / "bucket", 1, race))
+    assert c.compact()["spliced"] == 1
+    assert r.read("a/0") == blob(50)
+    r.sync()                                    # HEAD is [merge, tail]: the merge holds the old a/0
+    assert [r.read(f"a/{i}") for i in range(3)] == [blob(50), blob(1), blob(2)]
+    fresh = mkstore(tmp_path, "f"); fresh.sync()
+    assert fresh.read("a/0") == blob(50)
+
+
 def test_a_delete_spliced_after_the_merge_still_removes_its_path(tmp_path, no_wait):
     w = mkstore(tmp_path, "w")
     w.put([("x/1", blob(1), None)]); w.put([("x/2", blob(2), None)])
