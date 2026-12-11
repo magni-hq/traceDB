@@ -83,42 +83,70 @@ def describe_page(t: str) -> dict:
 STATE = pathlib.Path(os.environ.get("OPS_PUBLISH_STATE", pathlib.Path.home() / ".local/state/ops-publish"))
 
 
-def no_store_line_lost(remote, local):
-    """True when every line of the store's copy is in the local page (as many times). Then R != P was no edit made
-    elsewhere that a put would undo: e.g. the store kept an older text in another form (terms aliased by a later term
-    list, or P recorded before pages were compared in the store's form) and the local page only added lines."""
+def lines_lost(a, b):
+    """The lines of page a (bytes) that page b lacks, counted: a line held twice in a and once in b is lost once."""
     from collections import Counter
-    return not (Counter(remote.splitlines()) - Counter(local.splitlines()))
+    return Counter(a.splitlines()) - Counter(b.splitlines())
+
+
+def aliased(st, b):
+    """b in the form the store keeps under its current term list (a page recorded before the list grew holds a raw term)."""
+    red = getattr(st, "redactor", lambda: None)()
+    return red.data(b)[0] if red else b
+
+
+def rec(v):
+    """A state record -> (sha, body or None). {"sha", "body"} since 2026-12-11; a bare sha before."""
+    if isinstance(v, dict):
+        return v.get("sha"), (v["body"].encode("utf-8", "surrogateescape") if v.get("body") is not None else None)
+    return v, None
+
+
+def mkrec(sha, body):
+    return {"sha": sha, "body": body.decode("utf-8", "surrogateescape")}
 
 
 def guard(st, root, items, files):
     """Never overwrite a page someone changed in traceDB from another machine (2026-11-26: a publish from the ops host's
-    older local copy reverted ops/pb-team). Per page, against the sha this machine last published (P), the store's
-    current sha (R) and the local page (L):  R == L: nothing to do.  R missing or R == P: local edit -> put.
-    R changed elsewhere and the local page is unedited (L == P, or no record yet): pull R into the local file.
-    Both changed: put the local page when it holds every line of the store's copy (no_store_line_lost); otherwise keep
-    the store's copy, save it next to the local file as .remote, report the conflict."""
+    older local copy reverted ops/pb-team). Per page, against what this machine last published (P: its sha, and its
+    body B as the store kept it), the store's current sha (R) and the local page (L):  R == L: nothing to do.
+    R missing or R == P: local edit -> put.  R changed elsewhere and the local page is unedited (L == P, or no record
+    yet): pull R into the local file.  Both changed: put the local page only when the store side removed no line of B
+    and the local page holds every line of the store's copy (lines_lost); a store-side scrub is never undone, and a
+    record without B never merges.  Otherwise keep the store's copy, save it next to the local file as .remote, report
+    the conflict."""
     sp = STATE / f"{root}.shas.json"
     last = json.loads(sp.read_text()) if sp.exists() else {}
     keep, conflicts = [], []
     for (path, body, meta), f in zip(items, files):
         e = st.locate(path)
-        L, R, P = hashlib.sha256(body).hexdigest(), (e or {}).get("sha"), last.get(path)
+        L, R = hashlib.sha256(body).hexdigest(), (e or {}).get("sha")
+        P, B = rec(last.get(path))
         if R == L:
-            last[path] = L
-        elif R is None or R == P:
+            last[path] = mkrec(L, body)
+            continue
+        if R is None or R == P:
             keep.append((path, body, meta))
-        elif P is None or L == P:
-            f.write_bytes(st.read(path, max_bytes=-1))
-            last[path] = R
+            continue
+        remote = st.read(path, max_bytes=-1)
+        if P is None or L == P:
+            f.write_bytes(remote)
+            last[path] = mkrec(R, remote)
             print(f"{path}: changed in traceDB elsewhere, pulled into {f}")
-        elif no_store_line_lost(st.read(path, max_bytes=-1), body):
-            keep.append((path, body, meta))   # the store's copy holds no line the local page lacks: nothing is lost
+        elif B is not None and not lines_lost(aliased(st, B), remote) and not lines_lost(remote, body):
+            keep.append((path, body, meta))   # the store only added lines, and the local page holds them all
         else:
-            f.with_name(f.name + ".remote").write_bytes(st.read(path, max_bytes=-1))
+            f.with_name(f.name + ".remote").write_bytes(remote)
             conflicts.append(path)
             print(f"{path}: CONFLICT, changed both here and in traceDB; kept traceDB's copy, merge {f}.remote into {f}")
     return keep, last, sp, conflicts
+
+
+def record(st, last, put_items):
+    """After a put: remember each page as the store now holds it (sha and body)."""
+    for path, body, _ in put_items:
+        e = st.locate(path)
+        last[path] = mkrec(e["sha"], st.read(path, max_bytes=-1)) if e else mkrec(hashlib.sha256(body).hexdigest(), body)
 
 
 def publish_root(root: str, dry_run: bool):
@@ -141,10 +169,10 @@ def publish_root(root: str, dry_run: bool):
     items, last, state_file, conflicts = guard(st, root, items, pages)
     res = st.put(items) if items else {"added": 0}
     print("traceDB put:", json.dumps(res))
-    for path, body, _ in items:
-        last[path] = hashlib.sha256(body).hexdigest()
+    record(st, last, items)
     STATE.mkdir(parents=True, exist_ok=True)
     state_file.write_text(json.dumps(last, indent=1, sort_keys=True))
+    state_file.chmod(0o600)   # it holds page bodies
     ents = st.ls(root + "/", limit=10 ** 7)
     desc = {}
     for e in ents:
@@ -171,16 +199,16 @@ def main():
     a = ap.parse_args()
     if not STORE or not DSTS:
         sys.exit("set TRACEDB_STORE and ONTOLOGY_DESTS (. ~/.config/tracedb/env)")
-    # A conflict skips its own page only: every other page and root still publishes, and the run exits 0. Each
-    # conflict is logged (a CONFLICT line per page, from guard) and listed in conflicts.json for the freshness alert.
+    # A conflict skips its own page only: every other page and root still publishes. Each conflict is logged (a
+    # CONFLICT line per page, from guard) and listed in conflicts.json, and the run then exits nonzero.
     conflicts = []
     for root in (SOURCES if a.root == "all" else [a.root]):
         conflicts += publish_root(root, a.dry_run) or []
     if not a.dry_run:
         STATE.mkdir(parents=True, exist_ok=True)
         (STATE / "conflicts.json").write_text(json.dumps(sorted(conflicts), indent=1))
-    if conflicts:
-        print(f"{len(conflicts)} CONFLICT(s) skipped, other pages published: {conflicts}")
+    if conflicts:   # every other page and root is published by now; the nonzero exit fails the unit and alerts
+        sys.exit(f"{len(conflicts)} CONFLICT(s) skipped, other pages published: {conflicts}")
 
 
 if __name__ == "__main__":

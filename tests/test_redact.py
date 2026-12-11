@@ -709,28 +709,64 @@ class _FakeStore:
         return self.pages[path]
 
 
-@pytest.mark.parametrize("remote, conflict", [
-    (b"# x\nredacted-qq runs here\n", False),   # store copy in another form of an older text; local only added a line
-    (b"# x\nredacted-qq runs here\nedited elsewhere\n", True),   # a line only the store has: still a conflict
+class _Aliaser:
+    def data(self, b):
+        return b.replace(b"Qq", b"redacted-qq"), None
+
+
+B = b"# x\nredacted-qq runs here\nsecond\n"   # the page as the store kept it at the last publish
+
+
+@pytest.mark.parametrize("record, remote, local, conflict", [
+    # the store only added a line and the local page holds it plus its own: put
+    ({"body": B}, B + b"from elsewhere\n", B + b"from elsewhere\nnew line\n", False),
+    # a line scrubbed on the store side (R = B minus a line), local added one: a put would undo the scrub
+    ({"body": B}, b"# x\nredacted-qq runs here\n", B + b"new line\n", True),
+    # the store holds a line twice, the local page once: a put would drop one
+    ({"body": B}, B + b"second\n", B + b"new line\n", True),
+    # a line only the store has
+    ({"body": B}, B + b"edited elsewhere\n", B + b"new line\n", True),
+    # a record without the body (before 2026-12-11) never merges
+    ({}, B + b"from elsewhere\n", B + b"from elsewhere\nnew line\n", True),
+    # the body was recorded with a raw term, which the store's term list now aliases: still the same line
+    ({"body": b"# x\nQq runs here\nsecond\n"}, B + b"from elsewhere\n", B + b"from elsewhere\nnew line\n", False),
 ])
-def test_guard_puts_when_no_store_line_is_lost(tmp_path, monkeypatch, remote, conflict):
-    """P (last published sha) matches neither the store's copy nor the local page, as when P was recorded for the raw
-    form or the store re-aliased the page under a longer term list. A put that keeps every store line is no conflict."""
+def test_guard_merges_only_when_no_line_is_lost_either_side(tmp_path, monkeypatch, record, remote, local, conflict):
+    """Both the local page and the store's copy changed since the last publish (P). The local page is put only when
+    the store side removed no line of the last published body and the local page keeps every line of the store's copy."""
     import json
     po = _publish_ops()
     monkeypatch.setattr(po, "STATE", tmp_path)
     path, f = "memory/p/README.md", tmp_path / "p.md"
     f.write_bytes(b"local")
-    (tmp_path / "memory.shas.json").write_text(json.dumps({path: hashlib.sha256(b"# x\nQq runs here\n").hexdigest()}))
-    local = b"# x\nredacted-qq runs here\nnew line\n"
-    keep, last, _, conflicts = po.guard(_FakeStore({path: remote}), "memory", [(path, local, {})], [f])
+    P = hashlib.sha256(b"an older text\n").hexdigest()
+    rec = {"sha": P, "body": record["body"].decode()} if "body" in record else P
+    (tmp_path / "memory.shas.json").write_text(json.dumps({path: rec}))
+    fs = _FakeStore({path: remote})
+    fs.redactor = lambda: _Aliaser()
+    keep, last, _, conflicts = po.guard(fs, "memory", [(path, local, {})], [f])
     assert (conflicts, [k[0] for k in keep]) == (([path], []) if conflict else ([], [path]))
     assert f.with_name("p.md.remote").exists() == conflict
     assert f.read_bytes() == b"local"
 
 
+def test_guard_records_the_body_and_reads_it_back(tmp_path, monkeypatch):
+    """An unchanged page is recorded with its body; the next run merges against that body."""
+    import json
+    po = _publish_ops()
+    monkeypatch.setattr(po, "STATE", tmp_path)
+    path, f = "memory/p/README.md", tmp_path / "p.md"
+    fs = _FakeStore({path: B})
+    _, last, sp, _ = po.guard(fs, "memory", [(path, B, {})], [f])
+    sp.write_text(json.dumps(last))
+    assert json.loads(sp.read_text())[path] == {"sha": hashlib.sha256(B).hexdigest(), "body": B.decode()}
+    fs.pages[path] = B + b"from elsewhere\n"
+    keep, _, _, conflicts = po.guard(fs, "memory", [(path, B + b"from elsewhere\nmine\n", {})], [f])
+    assert (conflicts, [k[0] for k in keep]) == ([], [path])
+
+
 def test_a_conflict_skips_its_page_and_every_root_still_publishes(tmp_path, monkeypatch):
-    """main: a root with a conflict neither stops the later roots nor fails the run; the conflicts are listed."""
+    """main: a root with a conflict does not stop the later roots; the conflicts are listed and the run exits nonzero."""
     import json
     import sys
     po = _publish_ops()
@@ -741,6 +777,8 @@ def test_a_conflict_skips_its_page_and_every_root_still_publishes(tmp_path, monk
     ran = []
     monkeypatch.setattr(po, "publish_root", lambda r, dry: ran.append(r) or ([f"{r}/p/README.md"] if r == roots[0] else []))
     monkeypatch.setattr(sys, "argv", ["publish_ops.py", "--root", "all"])
-    po.main()                                                   # returns: no SystemExit
+    with pytest.raises(SystemExit) as ex:
+        po.main()
+    assert ex.value.code and "1 CONFLICT" in str(ex.value.code)   # nonzero: the unit fails and alerts
     assert ran == roots
     assert json.loads((tmp_path / "conflicts.json").read_text()) == [f"{roots[0]}/p/README.md"]
