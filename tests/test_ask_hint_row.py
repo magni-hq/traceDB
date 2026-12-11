@@ -1,3 +1,4 @@
+import os
 import stat
 from tracedb import ask
 
@@ -69,3 +70,18 @@ def test_a_failing_or_slow_command_is_reported_not_raised(tmp_path, monkeypatch)
 def test_output_is_capped(tmp_path, monkeypatch):
     monkeypatch.setenv("ASK_ALSO_CMD", _exe(tmp_path, "head -c 9000 /dev/zero | tr '\\\\0' x"))
     assert len(ask.also("x")["text"]) == ask.ALSO_BYTES
+
+
+def test_the_command_never_reads_the_callers_stdin(tmp_path, monkeypatch):
+    r, w = os.pipe()  # an open pipe nobody writes to: a command that read our stdin would block until the timeout
+    monkeypatch.setattr(ask, "ALSO_TIMEOUT", 2.0)
+    monkeypatch.setenv("ASK_ALSO_CMD", _exe(tmp_path, 'cat; echo "eof: $1"'))
+    saved = os.dup(0)
+    os.dup2(r, 0)
+    try:
+        assert ask.also("q") == {"cmd": "also.sh", "text": "eof: q"}
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
+        os.close(r)
+        os.close(w)
