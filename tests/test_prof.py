@@ -54,7 +54,7 @@ def fake_nsys_sqlite(path):
         INSERT INTO StringIds VALUES (1, 'void fused_moe_kernel<bf16>(int)'), (2, 'fused_moe_kernel'),
                                      (3, 'cudaLaunchKernel'), (4, 'void silu_and_mul_kernel(float)');
         INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 3000, 0, 1, 2, 2), (5000, 6000, 0, 1, 2, 2),
-                                                      (7000, 8000, 0, 4, 4, 4);
+                                                      (7000, 8000, 0, 4, 4, 4), (9000, 90000000009000, 0, 4, 4, 4);
         INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (0, 1000, 64, 1);
         INSERT INTO ENUM_CUDA_MEMCPY_OPER VALUES (1, 'CUDA_MEMCPY_KIND_HTOD', 'Host-to-Device');
         INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (0, 500, 3);
@@ -149,6 +149,7 @@ def test_end_to_end(store, tmp_path):
     assert (c[2], c[5], c[6], c[7], c[8], c[9]) == (2000.0, 7, 3, True, "completed", 1765400001.5)
     assert json.loads(c[10]) == {"request_id": "r", "usage": {"total_tokens": 10}}
     assert src["traces/laneD/bench/requests.jsonl"]["rows_dropped"] == 3
+    assert src["traces/laneC/deepseek-v3-b200/out/nsys-1.sqlite"]["rows_dropped"] == 1  # 90 000 s kernel record
 
 
 def test_resume_skips_journaled(store, tmp_path):
@@ -191,6 +192,8 @@ def test_truncated_torch_trace_is_skipped(tmp_path):
     ("Cijk_Alik_Bljk_BBS_BH", "kernel", "gemm"),
     ("triton_poi_fused_add_0", "kernel", "elementwise"),
     ("fused_add_rms_norm_kernel", "kernel", "norm"),
+    ("kernel_cutlass_kernel_flashinfernormkernelsfused_add_rmsnorm", "kernel", "norm"),
+    ("void deep_gemm::fp8_gemm_kernel<4096, deep_gemm::NormalScheduler<128>>", "kernel", "gemm"),
     ("topKPerRow", "kernel", "sampling"),
     ("something_else", "kernel", "other"),
     ("Memset", "memset", "memcpy"),
