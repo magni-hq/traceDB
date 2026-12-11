@@ -44,6 +44,16 @@ def redact(b):
     return b
 
 
+def store_form(st, items):
+    """items as the store keeps them: Store.put aliases configured terms (the redact module, the leak scanner's word and
+    CamelCase forms) in path and body. guard() compares these shas with the store's, so a page whose local copy holds
+    the raw form is not a change made elsewhere (it was a CONFLICT on every later local edit)."""
+    red = st.redactor()
+    if not red:
+        return items
+    return [(red.text(p)[0], red.data(b)[0], m) for p, b, m in items]
+
+
 def one_line(s, n):
     s = " ".join(str(s or "").split())
     return s if len(s) <= n else s[: n - 1] + "…"
@@ -116,6 +126,7 @@ def publish_root(root: str, dry_run: bool):
     from ontolagni.publish import publish
     st = open_store(STORE)
     st.sync()
+    items = store_form(st, items)
     items, last, state_file, conflicts = guard(st, root, items, pages)
     res = st.put(items) if items else {"added": 0}
     print("traceDB put:", json.dumps(res))
