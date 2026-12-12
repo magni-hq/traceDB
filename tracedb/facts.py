@@ -204,9 +204,12 @@ def claims_db(root: Path) -> Path | None:
                     return db
         except sqlite3.Error:
             pass
-    for old in root.glob(".claims.*.tmp"):  # a build killed with its process (ask's leg is a daemon thread)
-        if time.time() - old.stat().st_mtime > 600:
-            old.unlink(missing_ok=True)
+    for old in root.glob(".claims.*.tmp"):  # a build killed with its process (ask's leg is a daemon thread);
+        try:                                  # a younger one is another process's build in flight
+            if time.time() - old.stat().st_mtime > 600:
+                old.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
     tmp = root / f".claims.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp.unlink(missing_ok=True)
     try:
@@ -231,8 +234,9 @@ def claims_db(root: Path) -> Path | None:
             c.commit()
         os.replace(tmp, db)
     except sqlite3.OperationalError:  # this SQLite has no FTS5
-        tmp.unlink(missing_ok=True)
         return None
+    finally:  # a failed build leaves the old db in place and no tmp behind
+        tmp.unlink(missing_ok=True)
     return db
 
 
