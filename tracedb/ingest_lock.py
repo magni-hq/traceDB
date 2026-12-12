@@ -18,6 +18,8 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
+import signal
+import threading
 import time
 
 RC_LOCK_TIMEOUT = 75          # EX_TEMPFAIL: the ingest lock was not free within TRACEDB_INGEST_LOCK_WAIT
@@ -93,6 +95,37 @@ def held_by_ancestor(path: str, pid: int | None = None) -> bool:
     return any(h in anc and _has_fd_on(h, st) for h in holders(path))
 
 
+class _Expired(Exception):
+    pass
+
+
+def _blocking_wait(fd: int, wait_s: float, path: str) -> bool:
+    """Wait in the kernel's queue for the lock (a blocking flock under a one-shot SIGALRM), so put takes its turn among
+    `flock -w` wrappers. A 0.2 s LOCK_NB poll loses every hand-off to a blocked waiter and could starve while any
+    wrapper waits. -> True when the lock is held. Raises LockTimeout when wait_s ran out. False when a blocking wait
+    is not possible here (not the main thread, or SIGALRM / ITIMER_REAL is already in use): the caller polls."""
+    if threading.current_thread() is not threading.main_thread() or wait_s <= 0:
+        return False
+    if signal.getitimer(signal.ITIMER_REAL)[0] or signal.getsignal(signal.SIGALRM) not in (signal.SIG_DFL, None):
+        return False
+
+    def expire(_sig, _frm):
+        raise _Expired()
+    prev = signal.signal(signal.SIGALRM, expire)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, wait_s)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        return True
+    except _Expired:
+        os.close(fd)
+        raise LockTimeout(f"ingest lock {path} not free after {wait_s:.0f} s") from None
+    finally:
+        signal.signal(signal.SIGALRM, prev)
+
+
 def acquire(path: str | None = None, wait_s: float | None = None):
     """-> an open fd holding the lock (close it to release), or None when no lock is configured or an ancestor holds it.
     Raises LockTimeout after wait_s."""
@@ -103,6 +136,8 @@ def acquire(path: str | None = None, wait_s: float | None = None):
         return None
     wait_s = float(wait_s if wait_s is not None else os.environ.get("TRACEDB_INGEST_LOCK_WAIT", "900"))
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
+    if _blocking_wait(fd, wait_s, path):
+        return fd
     t0 = time.monotonic()
     while True:
         try:
