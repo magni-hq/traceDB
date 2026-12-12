@@ -1,3 +1,4 @@
+import zlib
 import json, os
 import pytest
 from tracedb.store import open_store
@@ -245,6 +246,12 @@ def test_cold_prefix_left_out_of_default_search(tmp_path):
     assert "traces/archive-x/old.jsonl" in {h["path"] for h in ix.search("vllm oom", limit=10, cold=True)}
     assert ix.search("archived", prefix="traces/archive-x/")[0]["path"] == "traces/archive-x/old.jsonl"
     assert ix.cold_skipped("traces/", False) == ["traces/archive-x/"] and ix.cold_skipped("repos/", False) == []
+    # each generation's .files state lists only its own tier's paths (an update diffs against it)
+    listed = {bool(g.get("cold")): {ln.split("\t")[0] for ln in
+                                    zlib.decompress(st.read(g["files_key"], max_bytes=-1)).decode().splitlines()}
+              for g in ix.man["gens"]}
+    assert listed[True] == {"traces/archive-x/old.jsonl"}
+    assert "traces/codex/a.jsonl" in listed[False] and "traces/archive-x/old.jsonl" not in listed[False]
     # a later update of a cold file lands in a delta: still hidden by default, and the cold list survives the update
     st.put([("traces/archive-x/old.jsonl", json.dumps({"content": "archived again, okapi"}).encode() + b"\n", {})])
     update_index(st, st, jobs=1, work=work); st.sync(); ix = IndexSet.open(st)
