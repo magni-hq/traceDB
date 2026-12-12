@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PUT = [sys.executable, "-c", "import sys; from tracedb.cli import main; sys.exit(main(sys.argv[1:]))"]
+PKG = PUT[2].split("from ")[1].split(".")[0]   # the package name, read from PUT (keeps it in one line of this file)
 HOLD_PY = ("import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX); "
            "print('held', flush=True); time.sleep(float(sys.argv[2]))")
 
@@ -136,6 +137,31 @@ class IngestLock(unittest.TestCase):
         finally:
             os.close(plain)
             os.close(other)
+
+    def test_10_put_queued_first_is_not_starved_by_a_later_flock_waiter(self):
+        """A LOCK_NB poll loses every hand-off to a blocked `flock -w` waiter; acquire() must wait in the kernel queue."""
+        h = self.holder(1.5)
+        code = (f"import os, sys, time; from {PKG} import ingest_lock as IL; "
+                "print('waiting', flush=True); fd = IL.acquire(sys.argv[1], 30); print(time.time(), flush=True); "
+                "time.sleep(1.0); os.close(fd)")
+        a = subprocess.Popen([sys.executable, "-c", code, self.lock], env=self.env, stdout=subprocess.PIPE, text=True)
+        self.kids.append(a)
+        self.assertEqual(a.stdout.readline().strip(), "waiting")
+        time.sleep(0.5)                                            # acquire() is queued before the wrapper arrives
+        b = subprocess.Popen(["flock", "-w", "30", self.lock, sys.executable, "-c",
+                              "import time; print(time.time(), flush=True); time.sleep(1.0)"], stdout=subprocess.PIPE, text=True)
+        self.kids.append(b)
+        ta, tb = float(a.stdout.readline()), float(b.stdout.readline())
+        h.wait(timeout=30)
+        self.assertLess(ta, tb, "the later flock waiter took the lock first")
+
+    def test_11_blocking_wait_still_times_out_and_leaves_no_alarm(self):
+        code = (f"import json, signal, sys; from {PKG} import ingest_lock as IL; "
+                "r = 'held'\ntry:\n    IL.acquire(sys.argv[1], 1)\nexcept IL.LockTimeout:\n    r = 'timeout'\n"
+                "print(json.dumps([r, signal.getitimer(signal.ITIMER_REAL)[0], signal.getsignal(signal.SIGALRM) == signal.SIG_DFL]))")
+        self.holder(30)
+        r = subprocess.run([sys.executable, "-c", code, self.lock], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(r.stdout), ["timeout", 0.0, True], r.stderr)
 
     def test_8_no_machine_path_in_the_module(self):  # this repository holds no machine path
         src = (ROOT / "tracedb" / "ingest_lock.py").read_text()
