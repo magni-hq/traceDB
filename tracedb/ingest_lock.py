@@ -106,7 +106,8 @@ def _blocking_wait(fd: int, wait_s: float, path: str) -> bool:
     is not possible here (not the main thread, or SIGALRM / ITIMER_REAL is already in use): the caller polls."""
     if threading.current_thread() is not threading.main_thread() or wait_s <= 0:
         return False
-    if signal.getitimer(signal.ITIMER_REAL)[0] or signal.getsignal(signal.SIGALRM) not in (signal.SIG_DFL, None):
+    # None = a handler set outside Python: in use, and signal.signal(SIGALRM, None) could not restore it
+    if signal.getitimer(signal.ITIMER_REAL)[0] or signal.getsignal(signal.SIGALRM) is not signal.SIG_DFL:
         return False
 
     def expire(_sig, _frm):

@@ -163,6 +163,14 @@ class IngestLock(unittest.TestCase):
         r = subprocess.run([sys.executable, "-c", code, self.lock], env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(json.loads(r.stdout), ["timeout", 0.0, True], r.stderr)
 
+    def test_12_a_handler_set_outside_python_means_poll_not_block(self):
+        code = (f"import json, os, signal, sys; from {PKG} import ingest_lock as IL; "
+                "signal.getsignal = lambda s: None\n"                 # what getsignal reports for a C-level handler
+                "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\n"
+                "print(json.dumps(IL._blocking_wait(fd, 1, sys.argv[1])))")
+        r = subprocess.run([sys.executable, "-c", code, self.lock], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(r.stdout), False, r.stderr)
+
     def test_8_no_machine_path_in_the_module(self):  # this repository holds no machine path
         src = (ROOT / "tracedb" / "ingest_lock.py").read_text()
         self.assertIsNone(re.search(r"[\"'](?:/home/|/Users/|/root/|~/)", src))     # no absolute / home path literal
