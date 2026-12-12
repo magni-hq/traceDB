@@ -1,0 +1,144 @@
+"""`tracedb facts`: SQL over a store's facts/ Parquet, cached by sha, changes picked up, deletions dropped."""
+import io
+import json
+
+import pytest
+
+from tracedb.cli import main
+
+pq = pytest.importorskip("pyarrow.parquet")
+pa = pytest.importorskip("pyarrow")
+pytest.importorskip("duckdb")
+
+
+def _parquet(rows):
+    buf = io.BytesIO()
+    pq.write_table(pa.Table.from_pylist(rows), buf)
+    return buf.getvalue()
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    from tracedb import facts
+    from tracedb.store import open_store
+    monkeypatch.setattr(facts, "CACHE", tmp_path / "cache")
+    monkeypatch.delenv("TRACEDB_ASK_HOST", raising=False)
+    root = str(tmp_path / "store")
+    st = open_store(root)
+    st.put([("facts/m/p=a/part.parquet", _parquet([{"k": "a", "v": 1.0}]), {}),
+            ("facts/m/p=b/part.parquet", _parquet([{"k": "b", "v": 2.0}]), {}),
+            ("facts/_manifest.json", json.dumps({"schema": "x/v1", "generated": "2026-01-01T00:00:00Z"}).encode(), {}),
+            ("other/x.parquet", _parquet([{"z": 1}]), {})])
+    return root, st
+
+
+def test_query_schema_and_refresh(store, capfd):
+    root, st = store
+    assert main(["--store", root, "facts", "SELECT k, v FROM m ORDER BY k"]) == 0
+    assert capfd.readouterr().out == "k\tv\na\t1.0\nb\t2.0\n"
+    assert main(["--store", root, "facts", "--schema"]) == 0
+    sch = json.loads(capfd.readouterr().out)
+    assert list(sch["tables"]) == ["m"]                                # other/ is outside the prefix
+    assert sch["tables"]["m"] == {"rows": 2, "columns": {"k": "VARCHAR", "v": "DOUBLE"}}
+    assert sch["manifest"]["generated"] == "2026-01-01T00:00:00Z"
+    st.put([("facts/m/p=a/part.parquet", _parquet([{"k": "a", "v": 9.0}]), {})])
+    st.delete(["facts/m/p=b/part.parquet"])
+    assert main(["--store", root, "--json", "facts", "SELECT k, v FROM m ORDER BY k"]) == 0
+    assert json.loads(capfd.readouterr().out) == [{"k": "a", "v": 9.0}]
+
+
+def test_sync_fetches_only_changed(store):
+    from tracedb import facts
+    _, st = store
+    assert facts.sync(st)["fetched"] == 3
+    assert facts.sync(st) | {"root": None} == {"root": None, "files": 3, "fetched": 0, "removed": 0}
+
+
+def _measurements(store):
+    root, st = store
+    rows = [{"metric": "ttft_ms", "chip_id": "h100", "model_family": "qwen", "engine": "e", "n_gpu": 1, "isl": 1024,
+             "osl": 128, "concurrency": 1, "value": v, "ts": "2026-01-01"} for v in (10.0, 20.0, 30.0)]
+    rows += [{"metric": "out_tok_s", "chip_id": "a100-40gb", "model_family": "llama", "engine": "e", "n_gpu": 1,
+              "isl": 1024, "osl": 128, "concurrency": 64, "value": 900.0, "ts": "2026-01-02"}]
+    st.put([("facts/measurements/part.parquet", _parquet(rows), {})])
+    return st
+
+
+def test_ask_numbers_filters_from_the_data(store):
+    from tracedb import ask
+    st = _measurements(store)
+    n = ask.facts_numbers(st, "what is the ttft of qwen on h100")
+    assert n["filters"] == {"chip_id": ["h100"], "model_family": ["qwen"], "metric": ["ttft_ms"]}
+    row = dict(zip(n["columns"], n["rows"][0]))
+    assert (row["n"], row["median"], row["min"], row["max"]) == (3, 20.0, 10.0, 30.0)
+    assert ask.facts_numbers(st, "throughput of a100")["filters"] == {"chip_id": ["a100-40gb"], "metric": ["out_tok_s"]}
+    assert ask.facts_numbers(st, "how fast is the search index") is None     # names no chip or family
+    assert ask.facts_numbers(st, "where is the qwen page") is None           # no number word
+    assert "## numbers" in ask.render({"question": "q", "query": "q", "hits": [], "timing": {},
+                                       "numbers": ask.facts_numbers(st, "qwen ttft")})
+
+
+def test_ask_sync_skips_fresh_mirror_and_held_lock(store):
+    import fcntl
+    from tracedb import facts
+    _, store = store
+    first = facts.sync(store)
+    assert first["fetched"] == first["files"] > 0
+    store.put([("facts/m/p=a/part.parquet", _parquet([{"k": "a", "v": 9.0}]), {})])
+    assert facts.sync(store, ttl=300)["skipped"] == "fresh"                 # no catalog listing inside the ttl
+    root = facts._root("facts/")
+    with open(root / ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)                                       # another ask or `tracedb facts` holds it
+        assert facts.sync(store, ttl=0, wait=False)["skipped"] == "locked"
+    assert facts.sync(store, ttl=0)["fetched"] == 1                          # past the ttl: the change is picked up
+
+
+def test_ask_returns_on_time_without_a_slow_numbers_leg(store, monkeypatch):
+    import time
+    from tracedb import ask
+    monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "0.5")
+    _, st = store
+    monkeypatch.setattr(ask, "facts_numbers", lambda st, q: None)
+    t = time.time()
+    ask.ask(st, "what is the ttft of qwen on h100")
+    base = time.time() - t                                                   # ask without a numbers leg
+    monkeypatch.setattr(ask, "facts_numbers", lambda st, q: time.sleep(20) or {"rows": []})
+    t = time.time()
+    r = ask.ask(st, "what is the ttft of qwen on h100")
+    assert time.time() - t < base + 0.5 + 1.0                               # the limit + 1 s, never the 20 s leg
+    assert r["numbers"] == {"error": "timeout"} and "hits" in r
+    assert "unavailable: timeout" in ask.render(r)
+
+
+def test_ask_numbers_reuses_a_fresh_mirror_and_never_waits_on_the_lock(store):
+    import fcntl
+    import importlib
+    import os
+    import threading
+    pkg = main.__module__.rpartition(".")[0]
+    ask, facts = (importlib.import_module(f"{pkg}.{m}") for m in ("ask", "facts"))
+    st = _measurements(store)
+    q = "what is the ttft of qwen on h100"
+    med = lambda n: dict(zip(n["columns"], n["rows"][0]))["median"]
+    assert med(ask.facts_numbers(st, q)) == 20.0
+    rows = [{"metric": "ttft_ms", "chip_id": "h100", "model_family": "qwen", "engine": "e", "n_gpu": 1, "isl": 1024,
+             "osl": 128, "concurrency": 1, "value": 99.0, "ts": "2026-01-03"}]
+    st.put([("facts/measurements/part.parquet", _parquet(rows), {})])
+    assert med(ask.facts_numbers(st, q)) == 20.0                             # inside the ttl: the mirror, no listing
+    root = facts._root("facts/")
+    os.utime(root / ".shas.json", (0, 0))                                    # the mirror is now past ask's ttl
+    out = {}
+    with open(root / ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)                                       # another reader holds the mirror
+        t = threading.Thread(target=lambda: out.setdefault("n", ask.facts_numbers(st, q)), daemon=True)
+        t.start(); t.join(5)
+        assert not t.is_alive()                                              # ask never waits on the lock
+    assert med(out["n"]) == 20.0
+    assert med(ask.facts_numbers(st, q)) == 99.0                             # lock free, past the ttl: picked up
+
+
+def test_bad_sql_is_one_line_and_rc_2(store, capfd):
+    root, _ = store
+    assert main(["--store", root, "facts", "select nope from m"]) == 2
+    err = capfd.readouterr().err.strip()
+    assert len(err.splitlines()) == 1 and "nope" in err and "tables: m;" in err
