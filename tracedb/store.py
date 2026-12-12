@@ -212,7 +212,14 @@ class Store:
             blobs = self._fetch_segments(plan[1])
             self.db.begin_write()
             try:
-                rebuild, new = self._missing(ids) or (False, [])
+                plan = self._missing(ids)
+                if plan and plan[0]:
+                    # ids were read before the lock: a process sharing this catalog may have applied a newer segment
+                    # meanwhile, which looks like a compaction. Re-read HEAD so only a real one rebuilds; a stale
+                    # rebuild cost minutes under the lock and dropped that segment's rows until the next sync.
+                    ids = self._segment_ids()
+                    plan = self._missing(ids)
+                rebuild, new = plan or (False, [])
                 known = None
                 if rebuild:
                     # HEAD is only appended to or compacted, and a compaction keeps every path but deleted ones, so the
