@@ -10,7 +10,7 @@
 #   4 venv ~/tracedb-work/venv without sudo (python3 -m venv --without-pip + the pinned pip wheel, sha256-checked)
 #   5 traceDB + ontolagni checkouts in ~/code (git bundles from <setup>/src/, origin -> GitHub; tarball if no git)
 #   6 pip install -e both + extras    7 ~/.local/bin: tracedb ontolagni keys skills (+ extra CLIs)
-#   8 a managed block in ~/.bashrc / ~/.zshrc (PATH + env)
+#   8 a managed block in ~/.bashrc / ~/.zshrc and the login profile (PATH + env): tools/shell_block.sh
 #   9 keys pull: every SSH key, ~/.ssh/config, credentials, CLAUDE.md, settings.json, memory (exact bytes + modes;
 #     anything replaced goes to ~/.keys-backup/<stamp>/)       10 skills pull: the user skill set into ~/.claude/skills
 #   11 ontology -> ~/ontology        12 report: keys status, skills status, box registry, reachability (keys doctor)
@@ -205,25 +205,7 @@ done
 ls "$HOME/.local/bin"
 
 step "8 shell"
-BLOCK='# >>> tracedb bootstrap >>> (managed by traceDB tools/bootstrap.sh; edits inside are overwritten)
-export PATH="$HOME/.local/bin:$PATH"
-[ -f "$HOME/.config/tracedb/env" ] && { set -a; . "$HOME/.config/tracedb/env"; [ -f "$HOME/.config/tracedb/env.local" ] && . "$HOME/.config/tracedb/env.local"; set +a; }
-# <<< tracedb bootstrap <<<'
-RCS="$HOME/.bashrc"; { [ "$OS" = Darwin ] || [ -f "$HOME/.zshrc" ]; } && RCS="$RCS $HOME/.zshrc"
-for rc in $RCS; do
-  touch "$rc"
-  python3 - "$rc" "$BLOCK" <<'PY'
-import sys, re, os
-p, block = sys.argv[1], sys.argv[2]
-s = open(p).read()
-new = re.sub(r"(?s)# >>> tracedb bootstrap >>>.*?# <<< tracedb bootstrap <<<\n?", lambda m: block + "\n", s) if "# >>> tracedb bootstrap >>>" in s \
-      else s + ("" if s.endswith("\n") or not s else "\n") + block + "\n"
-if new != s:
-    open(p + ".tmp", "w").write(new); os.replace(p + ".tmp", p); print("updated", p)
-else:
-    print("ok", p)
-PY
-done
+OS=$OS bash "$CODE/traceDB/tools/shell_block.sh"
 
 step "9 keys pull (vault canonical keys/)"
 "$HOME/.local/bin/keys" pull
