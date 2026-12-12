@@ -221,3 +221,53 @@ def test_kind_of():
     assert prof.kind_of("a/cuda_gpu_kern_sum.csv") == "csv"
     assert prof.kind_of("a/per_req/x.jsonl") == "requests"
     assert prof.kind_of("a/rank0.trace.json.gz") == "torch"
+
+
+def test_truncated_torch_trace_with_kernels_keeps_them_with_a_note(tmp_path, monkeypatch):
+    # the stream breaks after two complete kernel events (what ijson does on a cut file)
+    def events(local):
+        yield {"ph": "X", "cat": "kernel", "name": "fused_moe_kernel", "dur": 7.0}
+        yield {"ph": "X", "cat": "kernel", "name": "fused_moe_kernel", "dur": 3.0}
+        raise ValueError("incomplete JSON")
+    monkeypatch.setattr(prof, "_torch_events", events)
+    p = tmp_path / "trace.json"
+    p.write_text("{}")
+    rows, info = prof.parse_torch(str(p), prof.path_facts("traces/l/r/trace.json"))
+    assert [(r["kernel"], r["calls"], r["total_us"], r["max_us"]) for r in rows] == [("fused_moe_kernel", 2, 10.0, 7.0)]
+    assert info == {"note": "truncated after 2 events"}
+
+
+def test_truncated_torch_trace_without_kernels_is_skipped(tmp_path):
+    p = tmp_path / "trace.json"
+    p.write_text('{"traceEvents": [{"ph": "X", "ca')
+    with pytest.raises(prof.Skip, match="unparseable JSON"):
+        prof.parse_torch(str(p), prof.path_facts("traces/l/r/trace.json"))
+
+
+def test_kernel_agg_keeps_the_largest_max_across_merged_rows():
+    agg = prof.KernelAgg()
+    agg.add("kernel", "k", 10.0, 2, 8.0)
+    agg.add("kernel", "k", 5.0, 1, 5.0)
+    agg.add("kernel", "k", 9.0, 1, 9.0)
+    agg.add("kernel", "k", 1.0, 1, None)  # no max given: its own duration
+    (r,) = agg.rows(prof.path_facts("traces/l/r/x.csv"), "csv")
+    assert (r["calls"], r["total_us"], r["max_us"], r["mean_us"]) == (5, 25.0, 9.0, 5.0)
+
+
+def test_request_ms_epoch_start_becomes_seconds():
+    r = prof.norm_request({"t_start": 1765500000123.0, "ttft_ms": 50.0})
+    assert r["t_start"] == pytest.approx(1765500000.123)
+    assert prof.norm_request({"t_start": 1765500000.5, "ttft_ms": 50.0})["t_start"] == 1765500000.5
+
+
+def test_request_extra_over_the_cap_keeps_only_key_names():
+    big = {"ttft_ms": 1.0, **{f"k{i:03d}": "x" * 100 for i in range(60)}}
+    ex = json.loads(prof.norm_request(big)["extra"])
+    assert ex["truncated"] is True and ex["keys"][:2] == ["k000", "k001"] and len(ex["keys"]) == 60
+    small = json.loads(prof.norm_request({"ttft_ms": 1.0, "note": "x"})["extra"])
+    assert small == {"note": "x"}
+
+
+@pytest.mark.parametrize("code,ok", [(200, True), (204, True), (429, False), (500, False), (199, False)])
+def test_request_http_code_sets_ok(code, ok):
+    assert prof.norm_request({"ttft_ms": 1.0, "http_status": code})["ok"] is ok
