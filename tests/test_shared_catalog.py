@@ -53,3 +53,34 @@ def test_concurrent_rebuilds_all_succeed(tmp_path):
     ps = [ctx.Process(target=_sync, args=(bucket, cache, q)) for _ in range(6)]
     [p.start() for p in ps]; [p.join(60) for p in ps]
     assert sorted(q.get(timeout=5) for _ in ps) == [("ok", 4)] * 6
+
+
+def test_sync_with_a_stale_head_read_does_not_rebuild_or_drop_newer_rows(tmp_path):
+    """sync reads HEAD before it takes the catalog write lock. A writer sharing the catalog that appends and applies
+    a newer segment in between leaves the catalog holding a segment this HEAD view lacks. That is not a compaction:
+    sync must not do the full rebuild (minutes and ~2 GB on a 1.7M-row catalog) or drop the newer segment's rows."""
+    import json
+    bucket, cache = str(tmp_path / "bucket"), str(tmp_path / "cache")
+    p = Store(LocalBackend(bucket), cache_dir=cache, name="t")
+    q = Store(LocalBackend(bucket), cache_dir=cache, name="t")
+    p.put([("a/0.txt", b"v0", None)], compact=False)
+    stale = json.loads(LocalBackend(bucket).get("HEAD"))["segments"]
+    q.put([("a/1.txt", b"v1", None)], compact=False)  # appends and applies the newer segment to the shared catalog
+    real, calls = p._segment_ids, []
+
+    def first_call_stale():
+        calls.append(1)
+        if len(calls) == 1:
+            real()  # keep the etag bookkeeping, then answer with the view from before q's segment
+            p._head_ids = list(stale)
+            return list(stale)
+        return real()
+    p._segment_ids = first_call_stale
+    applied = []
+    orig = p._apply
+    p._apply = lambda rows: (applied.extend(r["p"] for r in rows), orig(rows))
+    p.sync()
+    assert applied == []  # nothing re-applied: no rebuild
+    assert p.read("a/1.txt") == b"v1" and p.count() == 2
+    head = set(json.loads(LocalBackend(bucket).get("HEAD"))["segments"])
+    assert {r[0] for r in p.db.execute("SELECT id FROM segs")} == head
