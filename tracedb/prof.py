@@ -217,7 +217,11 @@ class KernelAgg:
 
 
 class Skip(Exception):
-    """The file is not a source of this kind (reason in the message)."""
+    """The file is not a source of this kind (reason in the message); dropped: records discarded before giving up."""
+
+    def __init__(self, reason: str, dropped: int = 0):
+        super().__init__(reason)
+        self.dropped = dropped
 
 
 # --------------------------------------------------------------------------------------------- torch traces
@@ -302,6 +306,8 @@ def parse_torch(local: str, facts: dict) -> tuple[list[dict], dict]:
             raise Skip("unparseable JSON: %s" % type(e).__name__)
         facts = dict(facts, note="truncated after %d events" % n)
     if not any(c != "cuda_runtime" for c, _ in agg.d):
+        if dropped:
+            raise Skip("all %d GPU records outside 0-60 s" % dropped, dropped)
         raise Skip("no GPU kernel events" if n else "no trace events")
     devs = _torch_devices(local)
     chip = next((c for c in map(chip_of, devs) if c), None)
@@ -367,7 +373,8 @@ def parse_nsys_sqlite(local: str, facts: dict) -> tuple[list[dict], dict]:
                     "FROM CUPTI_ACTIVITY_KIND_RUNTIME r JOIN StringIds s ON s.id=r.nameId GROUP BY 1" % NAME_MAX):
                 agg.add("cuda_runtime", name, (tot or 0) / 1e3, calls, (mx or 0) / 1e3)
         if not agg.d:
-            raise Skip("no CUDA kernel activity in report")
+            raise Skip("all %d GPU records outside 0-60 s" % dropped if dropped
+                       else "no CUDA kernel activity in report", dropped)
         if "TARGET_INFO_GPU" in tables and "name" in _cols(db, "TARGET_INFO_GPU"):
             chip = next((c for (n,) in db.execute("SELECT DISTINCT name FROM TARGET_INFO_GPU") if (c := chip_of(n))),
                         None)
@@ -570,8 +577,8 @@ def parse_requests(local: str, facts: dict, sink) -> tuple[int, int]:
     """Streams lines into sink(batch); returns (rows_out, rows_dropped)."""
     kept = dropped = bad = 0
     batch = []
-    with _open_maybe_gz(local) as fh:
-        for i, raw in enumerate(io.TextIOWrapper(fh, encoding="utf-8", errors="replace")):
+    with _open_maybe_gz(local) as fh, io.TextIOWrapper(fh, encoding="utf-8", errors="replace") as text:
+        for i, raw in enumerate(text):
             raw = raw.strip()
             if not raw:
                 continue
@@ -595,7 +602,7 @@ def parse_requests(local: str, facts: dict, sink) -> tuple[int, int]:
     if batch:
         sink(batch)
     if kept == 0:
-        raise Skip("no request lines with a latency metric (%d lines, %d not JSON)" % (dropped, bad))
+        raise Skip("no request lines with a latency metric (%d lines, %d not JSON)" % (dropped, bad), dropped)
     return kept, dropped
 
 
@@ -674,7 +681,7 @@ def process_one(item: tuple) -> dict:
             _write_part(_part(parts, "kernels", sha), rows, KERNEL_SCHEMA)
             res["rows_out"] = len(rows)
     except Skip as e:
-        res.update(status="skipped", reason=str(e)[:300])
+        res.update(status="skipped", reason=str(e)[:300], rows_dropped=e.dropped)
     except subprocess.TimeoutExpired:
         res.update(status="error", reason="nsys export timed out")
     except Exception as e:  # one bad file never stops the run; it is listed in sources with the error
