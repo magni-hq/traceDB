@@ -16,3 +16,5 @@ def _no_host_env_file(tmp_path, monkeypatch):
     # a store opened without cache_dir caches under $TRACEDB_CACHE: keep it in tmp (the suite left ~1,000
     # ~/.cache/tracedb/local-* dirs behind on the ops host)
     monkeypatch.setenv("TRACEDB_CACHE", str(tmp_path / "tdbcache"))
+    # a host's warm `tracedb ask-serve` must never answer a test's ask
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", "0")

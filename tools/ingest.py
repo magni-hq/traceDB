@@ -9,7 +9,8 @@ Never uploads: private keys, auth/credential files, .env, weights/checkpoints/bi
 import json, os, re, sys, time
 sys.path.insert(0, os.path.expanduser("~/tracedb-work/traceDB"))
 from tracedb.store import Store  # noqa
-from tracedb.cli import sniff, open_store  # noqa
+from tracedb.cli import sniff  # noqa
+from tracedb.store import open_store  # noqa
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".cache", ".next",
              "target", ".gradle", "site-packages", ".tox", "dist-packages", ".ruff_cache", "Pods", ".terraform"}

@@ -236,6 +236,19 @@ def _onto_dir() -> str | None:
     return None
 
 
+_ONTO: dict = {}  # a long-lived process (tracedb ask-serve) keeps the loaded ontology: {"key": ..., "onto": ...}
+_ONTO_LOCK = threading.Lock()
+
+
+def _onto_key(d: str):
+    """What a loaded ontology depends on: the files' size+mtime (ontology-sync rewrites them every ~5 min)."""
+    try:
+        return (os.path.abspath(d),) + tuple((s.st_size, s.st_mtime_ns) for s in
+                                             (os.stat(os.path.join(d, f)) for f in ("ontology.jsonl", "meta.json")))
+    except OSError:
+        return None
+
+
 def _load_onto():
     d = _onto_dir()
     if not d:
@@ -244,7 +257,14 @@ def _load_onto():
         from ontolagni.query import Onto
     except ImportError:
         return None
-    return Onto(d)
+    key = _onto_key(d)
+    with _ONTO_LOCK:  # one load at a time; a repeat ask in the same process reuses it until the files change
+        if key is not None and _ONTO.get("key") == key:
+            return _ONTO["onto"]
+        onto = Onto(d)
+        if key is not None:
+            _ONTO.update(key=key, onto=onto)
+        return onto
 
 
 def _owner(onto, path: str) -> str:
