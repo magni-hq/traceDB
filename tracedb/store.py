@@ -502,8 +502,30 @@ class Store:
                     tail = cur[len(snap):] if cur[:len(snap)] == snap else None
             if tail is not None:
                 break
+        self._adopt_merge(sid, snap, tail)
         self.sync()
         return {"entries": len(rows), "segment": sid, "spliced": len(tail)}
+
+    def _adopt_merge(self, sid: str, snap: list, tail: list) -> bool:
+        """The merged segment holds the rows this catalog held for snap, so a catalog still on snap (plus any of the
+        spliced tail) only renames its segments. Without this the compactor's own sync rebuilt the shared catalog
+        (~1.7M rows, minutes under the write lock) and every writer on the host waited. False = catalog moved on."""
+        with self._lock:
+            self.db.begin_write()
+            try:
+                have = {r[0] for r in self.db.execute("SELECT id FROM segs")}
+                if not set(snap) <= have <= set(snap) | set(tail):
+                    self.db.rollback()
+                    return False
+                ids = [sid] + tail
+                self.db.executemany("DELETE FROM segs WHERE id=?", [(i,) for i in snap])
+                self.db.executemany("INSERT OR REPLACE INTO segs VALUES(?,?)",
+                                    [(i, n) for n, i in enumerate(ids) if n == 0 or i in have])
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                raise
+        return True
 
     # ------------------------------------------------------------------ read
     def locate(self, path: str) -> Optional[dict]:
