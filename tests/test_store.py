@@ -300,8 +300,7 @@ def test_reader_that_synced_a_delete_on_old_code_drops_stale_rows_once(tmp_path)
 
 
 def test_put_without_compact_never_merges_past_the_threshold(tmp_path, monkeypatch):
-    import tracedb.store as S
-    monkeypatch.setattr(S, "SEG_COMPACT_AT", 3)
+    monkeypatch.setattr("tracedb.store.SEG_COMPACT_AT", 3)
     st = Store(LocalBackend(tmp_path / "b"), cache_dir=str(tmp_path / "c"), name="t")
     for i in range(5):
         st.put([(f"x/{i}", f"v{i}".encode(), None)], compact=False)
