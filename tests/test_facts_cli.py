@@ -170,12 +170,12 @@ def test_ask_model_key_edges(store):
     _, st = store
     row = {"metric": "ttft_ms", "chip_id": "h100", "engine": "e", "n_gpu": 1, "isl": 1024, "osl": 128,
            "concurrency": 1, "ts": "2026-01-01", "value": 1.0}
-    models = [("openai/gpt-oss-120b", "gpt-oss"), ("Qwen/Qwen3-8B", "qwen"), ("Qwen3-8B-Instruct", "qwen"),
+    models = [("openai/gpt-oss-120b", "GPT-OSS"), ("Qwen/Qwen3-8B", "qwen"), ("Qwen3-8B-Instruct", "qwen"),
               ("qwen3-8b@fp8", "qwen"), ("Qwen3-8Bx", "qwen"), ("/models/Qwen3-8B", "qwen")]
     st.put([("facts/measurements/part.parquet",
              _parquet([row | {"model": m, "model_family": f} for m, f in models]), {})])
     n = ask.facts_numbers(st, "ttft of gpt-oss on h100")
-    assert n["filters"] == {"chip_id": ["h100"], "model_family": ["gpt-oss"], "metric": ["ttft_ms"]}
+    assert n["filters"] == {"chip_id": ["h100"], "model_family": ["GPT-OSS"], "metric": ["ttft_ms"]}  # family case: no model_key
     n = ask.facts_numbers(st, "ttft of gpt-oss-120b on h100")
     assert n["filters"]["model_key"] == ["gpt-oss-120b"]
     n = ask.facts_numbers(st, "ttft of qwen3-8b on h100")
