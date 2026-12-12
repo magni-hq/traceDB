@@ -190,19 +190,61 @@ def _claim_rows(root: Path):
                     f"{r['value']} {r.get('unit') or ''}{d}")
             src = f"{r.get('src_path') or ''}:{r['src_line']}" if r.get("src_line") is not None else str(r.get("src_path") or "")
             yield " ".join(text.split()), "measure", src, (r.get("model"), r.get("model_family"), r.get("chip_id"))
+    runs = root / "run_summaries" / "runs.parquet"
+    if runs.is_file():
+        have = set(pq.read_schema(runs).names)
+        for r in pq.read_table(runs, columns=[c for c in RUN_COLS if c in have], partitioning=None).to_pylist():
+            text = _run_text(r)
+            if text:
+                yield text, "run", str(r.get("run") or ""), (r.get("model"), r.get("chip"), *_stems(r.get("model_key")))
+
+
+RUN_COLS = ("run", "model", "model_key", "chip", "n_gpu", "engine", "engine_version", "status", "bottleneck", "metrics",
+            "headline_metric", "headline_value", "headline_unit")
+RUN_METRIC = re.compile(r"boot|compile|warm|load|start|ready")  # a run's lifecycle seconds; throughput is measurements'
+
+
+def _stems(model_key) -> list[str]:
+    parts = str(model_key or "").lower().split("-")
+    return ["-".join(parts[:i]) for i in range(2, len(parts))]
+
+
+def _run_text(r: dict) -> str:
+    """One claim per run summary: model, chip, engine, status, bottleneck, lifecycle seconds and headline. The model key's
+    "-" prefixes ("zeta-9b" of "zeta-9b-instruct-fp8") and parts ("fp8") go at the end (ask shows a claim's
+    first 300 characters): the index keeps "-" inside tokens, so the question's shorter name matches only these."""
+    try:
+        m = json.loads(r.get("metrics") or "{}")
+    except ValueError:
+        m = {}
+    life = [(k, v) for k, v in sorted(m.items()) if isinstance(v, dict) and isinstance(v.get("value"), (int, float))
+            and RUN_METRIC.search(k.rsplit(".", 1)[-1])] if isinstance(m, dict) else []
+    head = r.get("headline_value")
+    if not life and head is None:
+        return ""
+    gpu = f"{r['n_gpu']}x" if r.get("n_gpu") else ""
+    text = [str(r.get("model") or ""), str(r.get("chip") or ""), gpu,
+            *(str(r[c]) for c in ("engine", "engine_version") if r.get(c)),
+            f"status {r['status']}" if r.get("status") else "", f"bottleneck {r['bottleneck']}" if r.get("bottleneck") else ""]
+    text += [f"{k} ({' '.join(re.split(r'[._]', k))}) = {v['value']} {v.get('unit') or ''};" for k, v in life]
+    if head is not None:
+        text.append(f"{r.get('headline_metric') or 'headline'} = {head} {r.get('headline_unit') or ''}")
+    text += ["|", *_stems(r.get("model_key")), *str(r.get("model_key") or "").lower().split("-")]
+    return " ".join(" ".join(text).split())
 
 
 def claims_db(root: Path) -> Path | None:
-    """<root>/.claims.sqlite for the mirror as it is now; None without pyarrow or SQLite FTS5."""
+    """<root>/.claims.sqlite for the mirror as it is now (levers, measurements, run summaries); None without pyarrow or
+    SQLite FTS5."""
     try:
         import pyarrow.parquet  # noqa: F401  (optional dependency)
     except ImportError:
         return None
     root = Path(root)
     state = root / ".shas.json"
-    shas = json.loads(state.read_text()) if state.exists() else {}  # only the two tables read: the manifest churns
-    key = "v2:" + hashlib.sha256(json.dumps(sorted((k, v) for k, v in shas.items() if k.startswith(
-        ("levers/", "measurements/")))).encode()).hexdigest()
+    shas = json.loads(state.read_text()) if state.exists() else {}  # only the tables read: the manifest churns
+    key = "v3:" + hashlib.sha256(json.dumps(sorted((k, v) for k, v in shas.items() if k.startswith(
+        ("levers/", "measurements/", "run_summaries/runs.parquet")))).encode()).hexdigest()
     db = root / ".claims.sqlite"
     if db.exists():
         try:
