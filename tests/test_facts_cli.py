@@ -142,3 +142,22 @@ def test_bad_sql_is_one_line_and_rc_2(store, capfd):
     assert main(["--store", root, "facts", "select nope from m"]) == 2
     err = capfd.readouterr().err.strip()
     assert len(err.splitlines()) == 1 and "nope" in err and "tables: m;" in err
+
+
+def test_ask_numbers_narrows_to_a_named_model(store):
+    from tracedb import ask
+    root, st = store
+    row = {"metric": "ttft_ms", "chip_id": "h100", "model_family": "qwen", "engine": "e", "n_gpu": 1, "isl": 1024,
+           "osl": 128, "concurrency": 1, "ts": "2026-01-01"}
+    st.put([("facts/measurements/part.parquet", _parquet(
+        [row | {"model": "Qwen/Qwen3-8B", "value": v} for v in (10.0, 30.0)] +
+        [row | {"model": "Qwen/Qwen3-32B", "value": 99.0}, row | {"model": None, "value": 5.0},
+         row | {"model": "Qwen3-8B (eagle3 k=3)", "model_family": "qwen-moe", "value": 40.0}]), {})])
+    n = ask.facts_numbers(st, "ttft of qwen3-8b on h100")
+    assert n["filters"] == {"chip_id": ["h100"], "metric": ["ttft_ms"], "model_key": ["qwen3-8b", "qwen3-8b (eagle3 k=3)"]}
+    assert [(r["model_key"], r["n"], r["median"]) for r in (dict(zip(n["columns"], x)) for x in n["rows"])] == \
+        [("qwen3-8b", 2, 20.0), ("qwen3-8b (eagle3 k=3)", 1, 40.0)]
+    assert ask.facts_numbers(st, "ttft of qwen3 on h100")["filters"] == {"chip_id": ["h100"], "metric": ["ttft_ms"]}
+    assert "model_key" not in ask.facts_numbers(st, "ttft of qwen-moe")["filters"]     # a family word is no model
+    n = ask.facts_numbers(st, "ttft of qwen3-32b")                                    # a model alone is enough
+    assert [dict(zip(n["columns"], x))["model_key"] for x in n["rows"]] == ["qwen3-32b"]
