@@ -102,6 +102,7 @@ def test_end_to_end(store, tmp_path):
     assert st["traces/laneB/run/kern_tuned.csv"] == ("skipped", "GEMM tuning table, not a profile")
     assert st["traces/laneD/bench/per_req_summary.json"] == ("skipped", "not a JSONL request log")
     assert st["traces/laneD/bench/markers_requests.jsonl"][0] == "skipped"
+    assert src["traces/laneD/bench/markers_requests.jsonl"]["rows_dropped"] == 1
     for p in ("traces/laneA/gz/rank0.trace.json.gz", "traces/laneB/llama-3.1-70b-sglang/cuda_gpu_kern_sum.csv",
               "traces/laneB/run/kern_per_step.csv", "traces/laneC/deepseek-v3-b200/out/nsys-1.sqlite",
               "traces/laneD/bench/requests.jsonl"):
@@ -355,3 +356,35 @@ def test_run_records_dropped_torch_rows(store, tmp_path):
     assert (src["traces/laneE/long/trace.json"]["status"], src["traces/laneE/long/trace.json"]["rows_dropped"]) == \
         ("ok", 1)
     assert src["traces/laneA/qwen3-8b-h100-vllm/copy/trace.json"]["rows_dropped"] == 0
+
+
+def test_file_with_every_gpu_record_dropped_is_skipped_with_the_count(store, tmp_path):
+    ev = [{"ph": "X", "cat": "kernel", "name": "stuck", "ts": 0, "dur": 9e9},
+          {"ph": "X", "cat": "gpu_memcpy", "name": "Memcpy DtoH", "ts": 0, "dur": -5.0},
+          {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "ts": 0, "dur": 5.0}]
+    db_path = str(tmp_path / "all.sqlite")
+    fake_nsys_sqlite(db_path)
+    db = sqlite3.connect(db_path)
+    db.executescript("UPDATE CUPTI_ACTIVITY_KIND_KERNEL SET end = start - 1; DELETE FROM CUPTI_ACTIVITY_KIND_MEMCPY;"
+                     "DELETE FROM CUPTI_ACTIVITY_KIND_RUNTIME;")
+    db.commit()
+    db.close()
+    store.put([("traces/laneE/all/trace.json", json.dumps({"traceEvents": ev}).encode(), None),
+               ("traces/laneE/all/nsys-2.sqlite", (tmp_path / "all.sqlite").read_bytes(), None)])
+    out = str(tmp_path / "out")
+    prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=lambda m: None)
+    src = {row["path"]: row for row in pq.read_table(os.path.join(out, "sources.parquet")).to_pylist()}
+    assert [(src[p]["status"], src[p]["reason"], src[p]["rows_dropped"]) for p in
+            ("traces/laneE/all/trace.json", "traces/laneE/all/nsys-2.sqlite")] == [
+        ("skipped", "all 2 GPU records outside 0-60 s", 2), ("skipped", "all 4 GPU records outside 0-60 s", 4)]
+
+
+@pytest.mark.filterwarnings("error")
+def test_parse_requests_closes_its_file(tmp_path):
+    import gc
+    for name, data in (("requests.jsonl", REQS.encode()), ("requests.jsonl.gz", gzip.compress(REQS.encode()))):
+        p = tmp_path / name
+        p.write_bytes(data)
+        got = []
+        assert prof.parse_requests(str(p), prof.path_facts("traces/l/r/requests.jsonl"), got.extend) == (3, 3)
+        gc.collect()
