@@ -84,3 +84,43 @@ def test_sync_with_a_stale_head_read_does_not_rebuild_or_drop_newer_rows(tmp_pat
     assert p.read("a/1.txt") == b"v1" and p.count() == 2
     head = set(json.loads(LocalBackend(bucket).get("HEAD"))["segments"])
     assert {r[0] for r in p.db.execute("SELECT id FROM segs")} == head
+
+
+def test_compaction_renames_the_catalog_segments_instead_of_rebuilding(tmp_path):
+    """The merged segment is built from this catalog, so after the HEAD flip the catalog only swaps its segment ids.
+    A process sharing the catalog then finds it current: nothing is applied and nothing is rebuilt."""
+    bucket, cache = str(tmp_path / "bucket"), str(tmp_path / "cache")
+    p = Store(LocalBackend(bucket), cache_dir=cache, name="t")
+    for i in range(5):
+        p.put([(f"a/{i}.txt", f"v{i}".encode(), None)], compact=False)
+    p.delete(["a/0.txt"], compact=False)
+    q = Store(LocalBackend(bucket), cache_dir=cache, name="t")
+    rebuilds = []
+    real = Store._missing
+
+    def spy(self, ids):
+        plan = real(self, ids)
+        rebuilds.append(bool(plan and plan[0]))
+        return plan
+    Store._missing = spy
+    try:
+        out = p.compact()
+        assert q.sync()["new"] == 0
+    finally:
+        Store._missing = real
+    assert not any(rebuilds) and out["segment"]
+    assert [r[0] for r in q.db.execute("SELECT id FROM segs")] == [out["segment"]]
+    assert q.count() == 4 and q.read("a/4.txt") == b"v4"
+    fresh = Store(LocalBackend(bucket), cache_dir=str(tmp_path / "fresh"), name="t")
+    fresh.sync()
+    assert sorted(r["path"] for r in fresh.ls("a/")) == sorted(r["path"] for r in q.ls("a/"))
+
+
+def test_compaction_does_not_adopt_a_catalog_that_moved_on(tmp_path):
+    bucket, cache = str(tmp_path / "bucket"), str(tmp_path / "cache")
+    p = Store(LocalBackend(bucket), cache_dir=cache, name="t")
+    for i in range(3):
+        p.put([(f"a/{i}.txt", f"v{i}".encode(), None)], compact=False)
+    snap = [r[0] for r in p.db.execute("SELECT id FROM segs ORDER BY ord")]
+    assert not p._adopt_merge("x" * 64, snap[:1], [])  # catalog holds segments outside snap + tail
+    assert [r[0] for r in p.db.execute("SELECT id FROM segs ORDER BY ord")] == snap
