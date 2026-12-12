@@ -302,8 +302,12 @@ def test_reader_that_synced_a_delete_on_old_code_drops_stale_rows_once(tmp_path)
 def test_put_without_compact_never_merges_past_the_threshold(tmp_path, monkeypatch):
     monkeypatch.setattr(sys.modules[Store.__module__], "SEG_COMPACT_AT", 3)
     st = Store(LocalBackend(tmp_path / "b"), cache_dir=str(tmp_path / "c"), name="t")
-    for i in range(5):
-        st.put([(f"x/{i}", f"v{i}".encode(), None)], compact=False)
+    def puts():
+        for i in range(5):
+            st.put([(f"x/{i}", f"v{i}".encode(), None)], compact=False)
+    t = threading.Thread(target=puts, daemon=True)
+    t.start(); t.join(timeout=60)
+    assert not t.is_alive(), "put(compact=False) blocked (waited on a merge)"
     assert len(json.loads(st.b.get("HEAD"))["segments"]) == 5      # no merge: one segment per put
     st.put([("x/5", b"v5", None)])                                  # default still compacts
     assert len(json.loads(st.b.get("HEAD"))["segments"]) == 1
