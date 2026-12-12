@@ -1,4 +1,4 @@
-import json, os, random, threading, time
+import json, os, random, sys, threading, time
 import pytest
 from tracedb import Store, LocalBackend, BudgetExceeded, NotFound
 from tracedb.backend import CASConflict
@@ -297,3 +297,14 @@ def test_reader_that_synced_a_delete_on_old_code_drops_stale_rows_once(tmp_path)
     c.sync()
     assert c.locate("x/1") is None and [e["path"] for e in c.ls("x/")] == ["x/2"]
     assert c._missing(json.loads(b.get("HEAD"))["segments"]) is None   # swept once: later syncs are no-ops
+
+
+def test_put_without_compact_never_merges_past_the_threshold(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys.modules[Store.__module__], "SEG_COMPACT_AT", 3)
+    st = Store(LocalBackend(tmp_path / "b"), cache_dir=str(tmp_path / "c"), name="t")
+    for i in range(5):
+        st.put([(f"x/{i}", f"v{i}".encode(), None)], compact=False)
+    assert len(json.loads(st.b.get("HEAD"))["segments"]) == 5      # no merge: one segment per put
+    st.put([("x/5", b"v5", None)])                                  # default still compacts
+    assert len(json.loads(st.b.get("HEAD"))["segments"]) == 1
+    assert [st.read(f"x/{i}") for i in range(6)] == [f"v{i}".encode() for i in range(6)]
