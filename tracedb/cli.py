@@ -84,6 +84,8 @@ def main(argv=None):
     p.add_argument("--index", default="index/fts.sqlite", help="legacy single-file index key (used only if no v3 index exists)")
     p.add_argument("--index-store", help="store holding the v3 index (default: the data store)")
     p.add_argument("--no-snippets", action="store_true", help="skip re-reading hit bytes for snippets")
+    p.add_argument("--cold", action="store_true", default=None,
+                   help="also search the index's cold prefixes (archives; default off, or env TRACEDB_SEARCH_COLD=1)")
     p = sp.add_parser("ask", help="answer a question in one call: ontology + full text in parallel, best page inline")
     p.add_argument("text", nargs="+"); p.add_argument("--limit", type=int, default=8)
     p.add_argument("--no-page", action="store_true", help="do not print the best page inline")
@@ -99,6 +101,11 @@ def main(argv=None):
     p.add_argument("--dest-store", help="write the index here instead of into the data store")
     p.add_argument("--jobs", type=int, default=4); p.add_argument("--work")
     p.add_argument("--min-deltas", type=int, default=2, help="merge: do nothing below this many delta generations")
+    p.add_argument("--small", type=int, default=0,
+                   help="merge: while the deltas after the first hold <= this many files, fold only those (tiered)")
+    p.add_argument("--cold", action="append", default=None,
+                   help="build: path prefix to keep out of default search (repeatable; default: the current manifest's)")
+    p.add_argument("--hot-gens", type=int, default=0, help="build: generations for the non-cold files (default --jobs)")
     a = ap.parse_args(argv)
     if a.cmd == "ask" and os.environ.get("TRACEDB_ASK_HOST") and not a.index_store:
         # before open_store: the local catalog's write lock (held while a slow-link sync runs) must not delay a remote ask
@@ -205,7 +212,10 @@ def main(argv=None):
                 from .ask import plain_query
                 from .index import MAX_LIMIT
                 hits = ix.search(plain_query(" ".join(a.text)), a.prefix, a.limit, a.paths, snippets=not a.no_snippets,
-                                 per_file=a.per_file)
+                                 per_file=a.per_file, cold=a.cold)
+                skipped = ix.cold_skipped(a.prefix, a.cold if a.cold is not None else os.environ.get("TRACEDB_SEARCH_COLD") == "1")
+                if skipped and len(hits) < (a.limit if a.limit > 0 else 1):
+                    print(f"tracedb search: cold prefixes not searched: {' '.join(skipped)} (add --cold)", file=sys.stderr)
                 eff = MAX_LIMIT if a.limit <= 0 else min(a.limit, MAX_LIMIT)
                 if eff == MAX_LIMIT and len(hits) >= MAX_LIMIT:  # never a silent cut: say the list may be partial
                     print(f"tracedb search: capped at {MAX_LIMIT} hits (asked {a.limit}); more may exist, "
@@ -224,13 +234,13 @@ def main(argv=None):
             dest = open_store(a.dest_store) if a.dest_store else st
             pf = tuple(a.prefix or [""])
             if a.action == "build":
-                out(build_index(st, dest, pf, a.jobs, a.work))
+                out(build_index(st, dest, pf, a.jobs, a.work, a.cold, a.hot_gens))
             elif a.action == "update":
                 out(update_index(st, dest, pf, a.jobs, a.work))
             elif a.action == "prefetch":
                 out(prefetch(st, dest))
             elif a.action == "merge":
-                out(merge_deltas(st, dest, min(a.jobs, 2), a.work, a.min_deltas))
+                out(merge_deltas(st, dest, min(a.jobs, 2), a.work, a.min_deltas, a.small))
             else:
                 dest.sync(); ix = IndexSet.open(dest, st); out(ix.describe() if ix else {"error": "no v3 index"})
         elif a.cmd == "export-catalog":

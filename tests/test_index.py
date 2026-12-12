@@ -231,3 +231,62 @@ def test_search_says_when_the_limit_was_capped(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(tracedb.index, "MAX_LIMIT", 50)
     assert main(["--store", store, "--json", "search", "user", "--limit", "0"]) == 0
     assert capsys.readouterr().err == ""                            # fewer hits than the ceiling: no line
+
+
+def test_cold_prefix_left_out_of_default_search(tmp_path):
+    st, work = mk(tmp_path)
+    st.put([("traces/archive-x/old.jsonl", json.dumps({"content": "archived vllm oom on the g7e box"}).encode() + b"\n", {})])
+    r = build_index(st, st, jobs=2, work=work, cold=["traces/archive-x/"], hot_gens=1)
+    assert r["cold_gens"] == 1 and r["gens"] == 2
+    st.sync(); ix = IndexSet.open(st)
+    assert ix.man["cold"] == ["traces/archive-x/"]
+    paths = {h["path"] for h in ix.search("vllm oom", limit=10)}
+    assert paths == {"traces/codex/a.jsonl"}
+    assert "traces/archive-x/old.jsonl" in {h["path"] for h in ix.search("vllm oom", limit=10, cold=True)}
+    assert ix.search("archived", prefix="traces/archive-x/")[0]["path"] == "traces/archive-x/old.jsonl"
+    assert ix.cold_skipped("traces/", False) == ["traces/archive-x/"] and ix.cold_skipped("repos/", False) == []
+    # a later update of a cold file lands in a delta: still hidden by default, and the cold list survives the update
+    st.put([("traces/archive-x/old.jsonl", json.dumps({"content": "archived again, okapi"}).encode() + b"\n", {})])
+    update_index(st, st, jobs=1, work=work); st.sync(); ix = IndexSet.open(st)
+    assert ix.man["cold"] == ["traces/archive-x/"]
+    assert ix.search("okapi") == [] and ix.search("okapi", cold=True)[0]["path"] == "traces/archive-x/old.jsonl"
+    assert [h["path"] for h in ix.search("g7e", cold=True)] == ["traces/codex/a.jsonl"]  # old copy tombstoned
+    # a rebuild without --cold keeps the manifest's list
+    assert build_index(st, st, jobs=1, work=work)["cold_gens"] == 1
+
+
+def test_tiered_merge_folds_only_the_tail(tmp_path):
+    st, work = mk(tmp_path)
+    build_index(st, st, jobs=1, work=work)
+    for i, w in enumerate(["zebra", "okapi", "quagga", "tapir"]):
+        st.put([(f"traces/codex/n{i}.jsonl", json.dumps({"content": f"note about {w}"}).encode() + b"\n", {})])
+        update_index(st, st, jobs=4, work=work)
+    st.sync(); assert len(IndexSet.open(st).man["gens"]) == 5           # small updates: one generation each
+    first = IndexSet.open(st).man["gens"][1]["key"]
+    r = merge_deltas(st, st, jobs=2, work=work, min_deltas=3, small=1000)
+    assert r["mode"] == "merged-tail" and r["folded"] == 3
+    st.sync(); ix = IndexSet.open(st)
+    assert [g["kind"] for g in ix.man["gens"]] == ["base", "delta", "delta"] and ix.man["gens"][1]["key"] == first
+    for i, w in enumerate(["zebra", "okapi", "quagga", "tapir"]):
+        assert ix.search(w)[0]["path"] == f"traces/codex/n{i}.jsonl"
+    assert merge_deltas(st, st, jobs=2, work=work, min_deltas=3, small=1000)["mode"] == "noop"
+    # a tail over `small` files folds every delta
+    st.put([("traces/codex/n0.jsonl", json.dumps({"content": "note about rhino"}).encode() + b"\n", {})])
+    update_index(st, st, jobs=1, work=work)
+    assert merge_deltas(st, st, jobs=2, work=work, min_deltas=3, small=1)["mode"] == "merged"
+    st.sync(); ix = IndexSet.open(st)
+    assert len(ix.man["gens"]) == 2 and ix.search("rhino")[0]["path"] == "traces/codex/n0.jsonl"
+    assert ix.search("zebra") == []                                      # superseded copy stays hidden
+    assert update_index(st, st, jobs=1, work=work)["mode"] == "noop"
+
+
+def test_big_logs_index_head_and_tail_only(tmp_path, monkeypatch):
+    import tracedb.index as I
+    monkeypatch.setattr(I, "BIG_LOG", 1000)
+    st = open_store(str(tmp_path / "s"), cache_dir=str(tmp_path / "c"))
+    mid = b"".join(b"line %d filler text\n" % i for i in range(5000))
+    body = b"startmarker boot\n" + mid + b"middlemarker here\n" + mid + b"endmarker done\n"
+    st.put([("traces/r/vllm.log", body, {}), ("traces/r/notes.md", body, {})])
+    build_index(st, st, jobs=1, work=str(tmp_path / "w")); st.sync(); ix = IndexSet.open(st)
+    assert ix.search("startmarker", limit=5) and ix.search("endmarker", limit=5)
+    assert [h["path"] for h in ix.search("middlemarker", limit=5)] == ["traces/r/notes.md"]   # .log: head+tail only
