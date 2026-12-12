@@ -161,3 +161,24 @@ def test_ask_numbers_narrows_to_a_named_model(store):
     assert "model_key" not in ask.facts_numbers(st, "ttft of qwen-moe")["filters"]     # a family word is no model
     n = ask.facts_numbers(st, "ttft of qwen3-32b")                                    # a model alone is enough
     assert [dict(zip(n["columns"], x))["model_key"] for x in n["rows"]] == ["qwen3-32b"]
+
+
+def test_ask_model_key_edges(store):
+    """Each model-key rule pinned: family words, the '-' / ' ' / '@' variant separators, no bare prefix, org paths."""
+    import importlib
+    ask = importlib.import_module(main.__module__.rpartition(".")[0] + ".ask")
+    _, st = store
+    row = {"metric": "ttft_ms", "chip_id": "h100", "engine": "e", "n_gpu": 1, "isl": 1024, "osl": 128,
+           "concurrency": 1, "ts": "2026-01-01", "value": 1.0}
+    models = [("openai/gpt-oss-120b", "gpt-oss"), ("Qwen/Qwen3-8B", "qwen"), ("Qwen3-8B-Instruct", "qwen"),
+              ("qwen3-8b@fp8", "qwen"), ("Qwen3-8Bx", "qwen"), ("/models/Qwen3-8B", "qwen")]
+    st.put([("facts/measurements/part.parquet",
+             _parquet([row | {"model": m, "model_family": f} for m, f in models]), {})])
+    n = ask.facts_numbers(st, "ttft of gpt-oss on h100")
+    assert n["filters"] == {"chip_id": ["h100"], "model_family": ["gpt-oss"], "metric": ["ttft_ms"]}
+    n = ask.facts_numbers(st, "ttft of gpt-oss-120b on h100")
+    assert n["filters"]["model_key"] == ["gpt-oss-120b"]
+    n = ask.facts_numbers(st, "ttft of qwen3-8b on h100")
+    assert n["filters"]["model_key"] == ["qwen3-8b", "qwen3-8b-instruct", "qwen3-8b@fp8"]   # never qwen3-8bx
+    got = {dict(zip(n["columns"], x))["model_key"]: dict(zip(n["columns"], x))["n"] for x in n["rows"]}
+    assert got == {"qwen3-8b": 2, "qwen3-8b-instruct": 1, "qwen3-8b@fp8": 1}               # org and /models/ dropped
