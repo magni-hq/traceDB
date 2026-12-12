@@ -48,7 +48,12 @@ def _facts(st, a) -> int:
         o = F.schema(root)
         print(json.dumps(o, indent=1, default=str))
         return 0
-    cols, rows = F.query(root, a.sql, a.limit)
+    try:
+        cols, rows = F.query(root, a.sql, a.limit)
+    except Exception as e:                                    # duckdb.Error and friends: one line, not a traceback
+        msg = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+        print(f"facts: {msg} (tables: {', '.join(F.tables(root)) or 'none'}; columns: --schema)", file=sys.stderr)
+        return 2
     if a.json:
         print(json.dumps([dict(zip(cols, r)) for r in rows], default=str))
     else:
