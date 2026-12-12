@@ -110,10 +110,13 @@ def test_ask_returns_on_time_without_a_slow_numbers_leg(store, monkeypatch):
     assert "unavailable: timeout" in ask.render(r)
 
 
-def test_ask_numbers_reuses_a_fresh_mirror_and_never_waits_on_the_lock(store, monkeypatch):
+def test_ask_numbers_reuses_a_fresh_mirror_and_never_waits_on_the_lock(store):
     import fcntl
+    import importlib
+    import os
     import threading
-    from tracedb import ask, facts
+    pkg = main.__module__.rpartition(".")[0]
+    ask, facts = (importlib.import_module(f"{pkg}.{m}") for m in ("ask", "facts"))
     st = _measurements(store)
     q = "what is the ttft of qwen on h100"
     med = lambda n: dict(zip(n["columns"], n["rows"][0]))["median"]
@@ -122,9 +125,10 @@ def test_ask_numbers_reuses_a_fresh_mirror_and_never_waits_on_the_lock(store, mo
              "osl": 128, "concurrency": 1, "value": 99.0, "ts": "2026-01-03"}]
     st.put([("facts/measurements/part.parquet", _parquet(rows), {})])
     assert med(ask.facts_numbers(st, q)) == 20.0                             # inside the ttl: the mirror, no listing
-    monkeypatch.setenv("TRACEDB_ASK_FACTS_TTL", "0")
+    root = facts._root("facts/")
+    os.utime(root / ".shas.json", (0, 0))                                    # the mirror is now past ask's ttl
     out = {}
-    with open(facts._root("facts/") / ".lock", "w") as lk:
+    with open(root / ".lock", "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)                                       # another reader holds the mirror
         t = threading.Thread(target=lambda: out.setdefault("n", ask.facts_numbers(st, q)), daemon=True)
         t.start(); t.join(5)
