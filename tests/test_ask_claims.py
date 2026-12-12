@@ -115,3 +115,138 @@ def test_ask_has_claims_even_when_numbers_is_slow(store, monkeypatch):
     assert r["numbers"] == {"error": "timeout"}
     assert r["claims"]["rows"][0]["src"] == "levers/zeta.json"
     assert "## claims" in ask.render(r)
+
+
+# --- each test below pins one rule a mutant broke: build safety, ranking order, dedupe key, the ask join ---
+
+@pytest.fixture
+def mk(tmp_path, monkeypatch):
+    """A store with these lever cards and measurement rows, and its synced facts root."""
+    from tracedb import facts
+    from tracedb.store import open_store
+    monkeypatch.setattr(facts, "CACHE", tmp_path / "cache")
+    monkeypatch.delenv("TRACEDB_ASK_HOST", raising=False)
+    monkeypatch.delenv("TRACEDB_ASK_FACTS", raising=False)
+    st = open_store(str(tmp_path / "store2"))
+
+    def make(meas, levers=()):
+        items = [("facts/measurements/part.parquet", _parquet(meas), {})]
+        if levers:
+            items.append(("facts/levers/part.parquet", _parquet(list(levers)), {}))
+        st.put(items)
+        return st, _root(st)
+    return make
+
+
+def _db_rows(db):
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(db)) as c:
+        return c.execute("SELECT v FROM meta WHERE k = 'key'").fetchone()[0], c.execute(
+            "SELECT count(*) FROM claims").fetchone()[0], {t for (t,) in c.execute("SELECT term FROM ent")}
+
+
+def test_a_failed_build_keeps_the_old_db_and_leaves_no_tmp(store, monkeypatch):
+    from tracedb import facts
+    root = _root(store)
+    db = facts.claims_db(root)
+    before = _db_rows(db)
+    store.put([("facts/measurements/part.parquet", _parquet([_m(model="acme/Kappa-1B", src_line=9)]), {})])
+    root = _root(store)
+
+    def broken(root):
+        yield "kappa-1b row", "measure", "led/A.jsonl:9", ("acme/Kappa-1B",)
+        raise RuntimeError("parquet read failed")
+    monkeypatch.setattr(facts, "_claim_rows", broken)
+    with pytest.raises(RuntimeError):
+        facts.claims_db(root)
+    assert _db_rows(db) == before and before[1] == 5                              # old key, old rows
+    assert not list(root.glob(".claims.*.tmp"))
+
+
+def test_only_stale_tmp_builds_are_removed(store):
+    import os
+    import time
+    from tracedb import facts
+    root = _root(store)
+    fresh, stale = root / ".claims.999.1.tmp", root / ".claims.998.1.tmp"
+    fresh.write_bytes(b"x"); stale.write_bytes(b"x")
+    os.utime(stale, (time.time() - 700, time.time() - 700))
+    assert facts.claims_db(root) is not None
+    assert fresh.exists() and not stale.exists()                                  # another build in flight survives
+
+
+def test_rows_naming_every_entity_come_first(mk):
+    from tracedb import facts
+    long_both = _m(src_line=1, levers=[f"lever-{i}" for i in range(200)], chip_id="q900")  # bm25 alone ranks it last
+    short = [_m(src_line=10 + i, chip_id="r50", levers=[], value=float(i)) for i in range(6)]
+    other = [_m(model="acme/Kappa-1B", model_family="kappa", chip_id="q900", src_line=20 + i, levers=[], value=float(i))
+             for i in range(30)]                                                  # q900 too common to rank
+    _, root = mk([long_both] + short + other)
+    r = facts.claims(root, "zeta-9b q900", limit=1)
+    assert r["required"] == ["zeta-9b", "q900"]
+    assert [x["src"] for x in r["rows"]] == ["led/A.jsonl:1"]
+
+
+def test_release_candidate_versions_are_not_entities(mk):
+    from tracedb import facts
+    _, root = mk([_m(model="acme/Zeta-9B v1.4.0rc6")])
+    ents = _db_rows(facts.claims_db(root))[2]
+    assert "zeta-9b" in ents and "v1.4.0rc6" not in ents and "1.4.0rc6" not in ents
+    assert facts.claims(root, "v1.4.0rc6 throughput") is None
+    assert facts.claims(root, "1.4.0rc6 throughput") is None
+
+
+def test_only_true_duplicates_collapse(mk):
+    from tracedb import facts
+    _, root = mk([_m(value=1.0), _m(value=2.0), _m(value=1.0, src_path="led/B.jsonl"), _m(value=1.0)])
+    srcs = sorted((x["src"], x["text"].split("= ")[1]) for x in facts.claims(root, "zeta-9b")["rows"])
+    assert srcs == [("led/A.jsonl:1", "1.0 tok/s"), ("led/A.jsonl:1", "2.0 tok/s"), ("led/B.jsonl:1", "1.0 tok/s")]
+
+
+def test_limit_and_other_words_rank_within_the_entity(mk):
+    from tracedb import facts
+    rows = [_m(src_line=i, value=float(i), levers=[]) for i in range(12)]
+    rows.append(_m(src_line=99, value=5.5, levers=["prefill"]))  # metric words belong to the numbers leg
+    _, root = mk(rows)
+    r = facts.claims(root, "zeta-9b prefill", limit=8)
+    assert len(r["rows"]) == 8
+    assert r["rows"][0]["src"] == "led/A.jsonl:99"
+
+
+def test_vs_and_bare_numbers_do_not_rank(mk):
+    from tracedb import facts
+    plain = _m(src_line=1, levers=[])
+    noisy = _m(src_line=2, levers=[], value=3.0, metric_raw="ttft vs 900 base " + " ".join(f"w{i}" for i in range(20)))
+    _, root = mk([plain, noisy, _m(model="acme/Omega-3B", model_family="omega", chip_id="r50", src_line=3, levers=[])])
+    want = facts.claims(root, "zeta-9b omega-3b", limit=1)["rows"]
+    assert len(want) == 1 and want[0]["src"] != "led/A.jsonl:2"                  # the long row ranks last on entities
+    assert facts.claims(root, "Zeta-9B vs Omega-3B 900", limit=1)["rows"] == want
+    assert facts.claims(root, "Zeta-9B versus Omega-3B", limit=1)["rows"] == want
+
+
+def test_ask_waits_for_claims_up_to_the_timeout(store, monkeypatch):
+    import threading
+    import time
+    from tracedb import ask
+    rows = {"required": ["zeta-9b"], "match": '"zeta-9b"', "rows": [{"kind": "measure", "text": "t", "src": "s"}]}
+    waiting = threading.Event()  # set when ask reaches its facts wait, so the leg's 0.5 s counts from there
+    split = ask.split_parts  # runs on ask's own thread right before the wait
+    monkeypatch.setattr(ask, "split_parts", lambda q: (split(q), waiting.set())[0])
+    monkeypatch.setattr(ask, "facts_numbers", lambda st, q: None)
+    monkeypatch.setattr(ask, "facts_claims", lambda st, q: (waiting.wait(10), time.sleep(0.5), rows)[2])
+    monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "3")
+    assert ask.ask(store, "zeta-9b q900")["claims"] == rows
+    waiting.clear()
+    monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "0.1")
+    assert "claims" not in ask.ask(store, "zeta-9b q900")
+
+
+def test_cli_warm_builds_the_claims_db_here(store, tmp_path, monkeypatch, capfd):
+    import subprocess
+    from tracedb.cli import main
+    monkeypatch.setenv("TRACEDB_ASK_HOST", "elsewhere")
+    monkeypatch.setattr(subprocess, "call", lambda *a, **k: pytest.fail("--warm must not route to the ask host"))
+    assert main(["--store", str(tmp_path / "store"), "facts", "--warm"]) == 0
+    out = json.loads(capfd.readouterr().out)
+    assert out["claims_db"].endswith(".claims.sqlite") and Path(out["claims_db"]).exists()
