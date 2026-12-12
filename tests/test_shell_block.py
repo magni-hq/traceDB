@@ -9,19 +9,18 @@ SCRIPT = ROOT / "tools" / "shell_block.sh"
 GUARD = "case $- in\n    *i*) ;;\n      *) return;;\nesac\n"
 
 
-def _home(tmp_path, bash_profile=False):
+def _home(tmp_path, login=".profile"):
     h = tmp_path / "h"
     (h / ".config" / "tracedb").mkdir(parents=True)
     (h / ".config" / "tracedb" / "env").write_text("SYN_DIR=$HOME/from-env\nSYN_ONLY=1\n")
     (h / ".config" / "tracedb" / "env.local").write_text("SYN_LOCAL=2\n")
     (h / ".bashrc").write_text(GUARD + "SYN_RC_TAIL=1\n")
-    login = h / (".bash_profile" if bash_profile else ".profile")
-    login.write_text('[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\nexport SYN_DIR=$HOME/from-profile\n')
+    (h / login).write_text('[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"\nexport SYN_DIR=$HOME/from-profile\n')
     return h
 
 
-def _apply(h):
-    return subprocess.run(["bash", str(SCRIPT)], env={"HOME": str(h), "PATH": "/usr/bin:/bin", "OS": "Linux"},
+def _apply(h, os_name="Linux"):
+    return subprocess.run(["bash", str(SCRIPT)], env={"HOME": str(h), "PATH": "/usr/bin:/bin", "OS": os_name},
                           capture_output=True, text=True, check=True).stdout
 
 
@@ -44,12 +43,22 @@ def test_interactive_shell_still_loads_env(tmp_path):
     assert _shell(h, ["-ic"], 'echo "$SYN_DIR|$SYN_LOCAL"') == f"{h}/from-env|2"
 
 
-def test_bash_profile_takes_the_block_when_present(tmp_path):
-    h = _home(tmp_path, bash_profile=True)
-    _apply(h)
-    assert "# >>> tracedb bootstrap >>>" in (h / ".bash_profile").read_text()
-    assert not (h / ".profile").exists()
-    assert _shell(h, ["-lc"], 'echo "$SYN_DIR"') == f"{h}/from-env"
+def test_first_login_file_bash_reads_takes_the_block(tmp_path):
+    for i, login in enumerate((".bash_profile", ".bash_login")):
+        h = _home(tmp_path / str(i), login=login)
+        _apply(h)
+        assert "# >>> tracedb bootstrap >>>" in (h / login).read_text()
+        assert not (h / ".profile").exists()
+        assert _shell(h, ["-lc"], 'echo "$SYN_DIR"') == f"{h}/from-env"
+
+
+def test_macos_writes_bashrc_and_zshrc_only(tmp_path):
+    h = _home(tmp_path)
+    profile = (h / ".profile").read_text()
+    out = _apply(h, "Darwin")
+    assert out.split("\n")[:-1] == [f"updated {h}/.bashrc", f"updated {h}/.zshrc"]
+    assert (h / ".profile").read_text() == profile
+    assert (h / ".zshrc").read_text().count("# >>> tracedb bootstrap >>>") == 1
 
 
 def test_idempotent_and_one_path_entry(tmp_path):

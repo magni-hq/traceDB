@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shell_block.sh: write the managed tracedb block (PATH + ~/.config/tracedb/env) into the shell start-up files.
 # Interactive rc files (~/.bashrc; ~/.zshrc on macOS or when present) and the login profile bash reads
-# (~/.bash_profile if it exists, else ~/.profile, not on macOS): a non-interactive login shell (`bash -lc`, as
+# (the first of ~/.bash_profile, ~/.bash_login, ~/.profile that exists, else ~/.profile; not on macOS): a non-interactive login shell (`bash -lc`, as
 # headless agents and systemd launchers use) stops at the interactive guard in ~/.bashrc and would never load the env.
 # Appended at the end when absent, so it wins over earlier exports; replaced in place when present. Idempotent.
 #   bash tools/shell_block.sh            (bootstrap.sh step 8; uses $HOME)
@@ -14,7 +14,10 @@ case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$P
 RCS=("$HOME/.bashrc")
 { [ "$OS" = Darwin ] || [ -f "$HOME/.zshrc" ]; } && RCS+=("$HOME/.zshrc")
 if [ "$OS" != Darwin ]; then
-  if [ -f "$HOME/.bash_profile" ]; then RCS+=("$HOME/.bash_profile"); else RCS+=("$HOME/.profile"); fi
+  # bash -l reads only the first of these that exists
+  if [ -f "$HOME/.bash_profile" ]; then RCS+=("$HOME/.bash_profile")
+  elif [ -f "$HOME/.bash_login" ]; then RCS+=("$HOME/.bash_login")
+  else RCS+=("$HOME/.profile"); fi
 fi
 for rc in "${RCS[@]}"; do
   touch "$rc"
