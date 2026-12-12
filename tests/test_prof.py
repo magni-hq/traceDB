@@ -269,7 +269,7 @@ def test_truncated_torch_trace_with_kernels_keeps_them_with_a_note(tmp_path, mon
     p.write_text("{}")
     rows, info = prof.parse_torch(str(p), prof.path_facts("traces/l/r/trace.json"))
     assert [(r["kernel"], r["calls"], r["total_us"], r["max_us"]) for r in rows] == [("fused_moe_kernel", 2, 10.0, 7.0)]
-    assert info == {"note": "truncated after 2 events"}
+    assert info == {"note": "truncated after 2 events", "dropped": 0}
 
 
 def test_truncated_torch_trace_without_kernels_is_skipped(tmp_path):
@@ -306,3 +306,52 @@ def test_request_extra_over_the_cap_keeps_only_key_names():
 @pytest.mark.parametrize("code,ok", [(200, True), (204, True), (429, False), (500, False), (199, False)])
 def test_request_http_code_sets_ok(code, ok):
     assert prof.norm_request({"ttft_ms": 1.0, "http_status": code})["ok"] is ok
+
+
+def test_torch_gpu_records_over_60_s_are_dropped_and_counted(tmp_path):
+    ev = [{"ph": "X", "cat": c, "name": n, "ts": 0, "dur": d} for c, n, d in [
+        ("kernel", "gemm_kernel", 60e6),  # exactly 60 s: kept
+        ("kernel", "gemm_kernel", 60e6 + 1),
+        ("kernel", "gemm_kernel", -1.0),
+        ("gpu_memcpy", "Memcpy DtoH", 61e6),
+        ("gpu_memset", "Memset", 61e6),
+        ("gpu_memcpy", "Memcpy DtoH", 2.0),
+        ("cuda_runtime", "cudaStreamSynchronize", 70e6),  # host-side call: not capped
+    ]]
+    p = tmp_path / "trace.json"
+    p.write_text(json.dumps({"traceEvents": ev}))
+    rows, info = prof.parse_torch(str(p), prof.path_facts("traces/l/r/x"))
+    got = {(r["cat"], r["kernel"]): (r["calls"], r["total_us"]) for r in rows}
+    assert got == {("kernel", "gemm_kernel"): (1, 60e6), ("memcpy", "Memcpy DtoH"): (1, 2.0),
+                   ("cuda_runtime", "cudaStreamSynchronize"): (1, 70e6)}
+    assert info["dropped"] == 4
+
+
+def test_nsys_memcpy_and_memset_over_60_s_are_dropped_and_counted(tmp_path):
+    path = str(tmp_path / "n.sqlite")
+    fake_nsys_sqlite(path)
+    db = sqlite3.connect(path)
+    db.executescript("""
+        CREATE TABLE CUPTI_ACTIVITY_KIND_MEMSET (start INT, end INT);
+        INSERT INTO CUPTI_ACTIVITY_KIND_MEMSET VALUES (0, 500), (0, 60000000001), (10, 5);
+        INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (0, 60000000000, 64, 1), (0, 61000000000, 64, 1);
+    """)
+    db.commit()
+    db.close()
+    rows, info = prof.parse_nsys_sqlite(path, prof.path_facts("traces/l/r/x"))
+    got = {(r["cat"], r["kernel"]): (r["calls"], r["total_us"]) for r in rows}
+    assert got[("memcpy", "Memcpy Host-to-Device")] == (2, 1.0 + 60e6)  # 1 us + exactly 60 s
+    assert got[("memset", "Memset")] == (1, 0.5)
+    assert info["dropped"] == 1 + 1 + 2  # the 90 000 s kernel, a 61 s memcpy, a 60 s + 1 ns and a negative memset
+
+
+def test_run_records_dropped_torch_rows(store, tmp_path):
+    long = dict(TORCH, traceEvents=TORCH["traceEvents"] + [
+        {"ph": "X", "cat": "kernel", "name": "stuck_kernel", "ts": 0, "dur": 9e9}])
+    store.put([("traces/laneE/long/trace.json", json.dumps(long).encode(), None)])
+    out = str(tmp_path / "out")
+    prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=lambda m: None)
+    src = {row["path"]: row for row in pq.read_table(os.path.join(out, "sources.parquet")).to_pylist()}
+    assert (src["traces/laneE/long/trace.json"]["status"], src["traces/laneE/long/trace.json"]["rows_dropped"]) == \
+        ("ok", 1)
+    assert src["traces/laneA/qwen3-8b-h100-vllm/copy/trace.json"]["rows_dropped"] == 0
