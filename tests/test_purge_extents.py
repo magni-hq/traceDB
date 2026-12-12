@@ -109,3 +109,40 @@ def test_concurrent_put_is_not_reverted(tmp_path, monkeypatch):
     assert fired and rep["repointed"] == 1 and rep["bad_reads"] == 0
     assert st.read("a") == b"a changed meanwhile" and st.read("c") == d["c"]
     assert mkstore(tmp_path, "fresh").read("a") == b"a changed meanwhile"
+
+
+def test_put_between_catalog_read_and_cas_is_kept(tmp_path, monkeypatch):
+    """Another writer commits after the catalog was read but before the CAS: its segment must stay in HEAD."""
+    st, d, old = setup(tmp_path)
+    other = mkstore(tmp_path, "w")
+    real, fired = st.b.put_if_absent, []
+
+    def put(key, data):
+        if key.startswith("segments/") and not fired:
+            fired.append(1)
+            other.put([("a", b"a changed meanwhile", None)], compact=False)
+        return real(key, data)
+
+    monkeypatch.setattr(st.b, "put_if_absent", put)
+    rep = P.purge(st, P.load_extents([[old["pack"], old["off"], old["clen"]]]), run=True)
+    assert fired and rep["bad_reads"] == 0
+    fresh = mkstore(tmp_path, "fresh")
+    assert fresh.read("a") == b"a changed meanwhile" and fresh.read("c") == d["c"]
+
+
+def test_bad_readback_is_counted_and_blocks_delete(tmp_path, monkeypatch):
+    st, d, old = setup(tmp_path)
+    real = st.read
+    monkeypatch.setattr(st, "read", lambda p, *a, **k: b"damaged" if p == "c" else real(p, *a, **k))
+    with pytest.raises(SystemExit, match="not deleting: 1 bad read"):
+        P.purge(st, P.load_extents([[old["pack"], old["off"], old["clen"]]]), run=True, delete=True)
+    assert st.b.size(f"packs/{old['pack']}.pack") is not None
+    monkeypatch.setattr(st, "read", real)
+    assert P.verify(st, ["a", "c"]) == 0
+
+
+def test_delete_old_keeps_a_pack_a_live_row_names(tmp_path):
+    st, d, old = setup(tmp_path)
+    rep = P.delete_old(st, [old["pack"]])
+    assert rep == {"deleted": 0, "kept_still_named": 1}
+    assert st.b.size(f"packs/{old['pack']}.pack") is not None and st.read("a") == d["a"]
