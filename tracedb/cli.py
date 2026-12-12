@@ -42,6 +42,12 @@ def _facts_remote(host: str, a) -> int:
 def _facts(st, a) -> int:
     from . import facts as F
     st.sync()
+    if a.warm:  # build the claims index ask reads (a timer runs this so ask never pays the cold build)
+        t = time.time()
+        root = F.Path(F.sync(st, a.prefix, ttl=0)["root"])
+        db = F.claims_db(root)
+        print(json.dumps({"claims_db": str(db) if db else None, "seconds": round(time.time() - t, 2)}))
+        return 0 if db else 2
     info = F.sync(st, a.prefix)
     root = F.Path(info["root"])
     if a.schema or not a.sql:
@@ -127,6 +133,8 @@ def main(argv=None):
     p.add_argument("sql", nargs="?"); p.add_argument("--schema", action="store_true")
     p.add_argument("--prefix", default="facts/"); p.add_argument("--limit", type=int, default=1000)
     p.add_argument("--local", action="store_true", help="never route to $TRACEDB_ASK_HOST")
+    p.add_argument("--warm", action="store_true", help="sync facts/ now and build the claims index `ask` reads; exit 2 "
+                   "if it cannot be built (no pyarrow / FTS5)")
     p = sp.add_parser("ctx", help="everything about one team or topic in one call (site provider: $TRACEDB_CTX_CMD / tracedb-ctx)")
     p.add_argument("name", nargs="+"); p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p = sp.add_parser("health", help="sync box heartbeat age (s3://<bucket>/health/heartbeat.json); exit 2 if stale")
@@ -148,7 +156,7 @@ def main(argv=None):
         rc = _ask_remote(os.environ["TRACEDB_ASK_HOST"], a)
         if rc != 255:  # 255 = ssh itself failed: answer locally instead
             return rc
-    if a.cmd == "facts" and os.environ.get("TRACEDB_ASK_HOST") and not a.local:
+    if a.cmd == "facts" and os.environ.get("TRACEDB_ASK_HOST") and not (a.local or a.warm):  # --warm warms this box
         rc = _facts_remote(os.environ["TRACEDB_ASK_HOST"], a)
         if rc != 255:
             return rc

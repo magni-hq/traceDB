@@ -393,6 +393,20 @@ def facts_numbers(store, question: str) -> dict | None:
         return {"error": f"{type(e).__name__}: {e}"[:300]}
 
 
+def facts_claims(store, question: str) -> dict | None:
+    """The "claims" section: lever cards and measurement rows naming the question's model / chip (tracedb.facts.claims),
+    for answers worded unlike any page. Off without pyarrow, without facts/, or with TRACEDB_ASK_FACTS=0."""
+    from . import facts as F
+    if os.environ.get("TRACEDB_ASK_FACTS", "1") == "0":
+        return None
+    try:
+        root = F.sync(store, os.environ.get("TRACEDB_FACTS_PREFIX", "facts/"),
+                      ttl=float(os.environ.get("TRACEDB_ASK_FACTS_TTL", 300)), wait=False)["root"]
+        return F.claims(F.Path(root), question, stop=STOP)
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"[:300]}
+
+
 def ask(store, question: str, limit: int = 8, page: bool = True, index_store=None) -> dict:
     from .index import IndexSet
     t0 = time.time()
@@ -408,7 +422,10 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         f_also = ex.submit(also, question)
         num_box: list = []  # own daemon thread: a pool's exit (and atexit) would join a slow numbers leg
         num_t = threading.Thread(target=lambda: num_box.append(facts_numbers(store, question)), daemon=True)
+        cl_box: list = []  # its own thread: a slow numbers leg must not starve it
+        cl_t = threading.Thread(target=lambda: cl_box.append(facts_claims(store, question)), daemon=True)
         num_t.start()
+        cl_t.start()
         onto = _load_onto()
         try:
             ix = f_ix.result()
@@ -421,8 +438,11 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
             lists.append(r); queries.append(q)
         extra = f_also.result()
         t = time.time()
-        num_t.join(float(os.environ.get("TRACEDB_ASK_FACTS_TIMEOUT", 3)))
+        wait = float(os.environ.get("TRACEDB_ASK_FACTS_TIMEOUT", 3))
+        num_t.join(wait)
+        cl_t.join(max(0.0, wait - (time.time() - t)))
         num = num_box[0] if num_box else {"error": "timeout"}
+        claims = cl_box[0] if cl_box else None  # past the wait (a cold build): none this time
         timing["numbers_wait"] = round(time.time() - t, 2)
     ranked, seen = [], set()
     for i in range(limit):  # interleave the parts' rankings: each ask gets its best answers near the top
@@ -437,6 +457,8 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         out["also"] = extra
     if num:
         out["numbers"] = num
+    if claims:
+        out["claims"] = claims
     if ix is not None and ix.skipped:
         timing["index_skipped_gens"] = len(ix.skipped)
     if {w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS:
@@ -497,6 +519,13 @@ def render(r: dict) -> str:
         else:
             L += ["\t".join(n["columns"])] + ["\t".join("" if v is None else str(v) for v in row) for row in n["rows"]]
             L.append(f"sql: {n['sql']}")
+    c = r.get("claims")
+    if c:
+        L += ["", f"## claims (facts/ lever cards + measurements naming {', '.join(c.get('required', [])) or '?'})"]
+        if "error" in c:
+            L.append(f"unavailable: {c['error']}")
+        else:
+            L += [f"- [{x['kind']}] {x['text'][:300]}  ({x['src']})" for x in c["rows"]]
     a = r.get("also")
     if a:
         L += ["", f"## also ({a['cmd']})", a.get("text") or f"unavailable: {a['error']}"]

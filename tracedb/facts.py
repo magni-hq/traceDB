@@ -4,10 +4,14 @@ Layout read (any producer may write it): <prefix><table>/**/*.parquet, one view 
 optional <prefix>_manifest.json (shown by --schema). The cache holds only files whose sha changed since the last call,
 so a warm query reads the catalog and no object bytes. Needs the optional `duckdb` package."""
 import fcntl
+import hashlib
 import json
 import os
 import re
+import sqlite3
+import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 CACHE = Path(os.environ.get("TRACEDB_FACTS_CACHE", "~/.cache/tracedb/facts")).expanduser()
@@ -138,3 +142,128 @@ def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
     cols = [d[0] for d in cur.description]
     rows = cur.fetchall()
     return {"filters": {c: v for c, v in pick.items() if v}, "sql": sql, "columns": cols, "rows": rows} if rows else None
+
+
+# `tracedb ask` claims leg: FTS5 over lever cards and measurement rows, for questions worded unlike any page. Built from
+# the mirror with pyarrow (optional) into <root>/.claims.sqlite, rebuilt when the mirror's .shas.json changes. Terms that
+# name a model / chip / family in the data are required (AND); the other words rank (OR, bm25).
+CLAIM_COLS = ("model", "model_family", "chip_id", "n_gpu", "engine", "engine_version", "precision", "levers", "metric",
+              "metric_raw", "value", "unit", "delta_pct", "src_path", "src_line", "blind")
+_VER = re.compile(r"v?\d+(\.\d+)+[a-z0-9]*")  # "v0.34.0", "1.4.0rc6": versions, not names
+_TRAIL = re.compile(r"[._-]+(?=\s|$)")  # "h100." and "x-" index as "h100" and "x", as the question's words do
+
+
+def _tok(s: str) -> list[str]:
+    return [t.strip("._-") for t in re.findall(r"[a-z0-9._-]+", s.lower()) if t.strip("._-")]
+
+
+def _claim_rows(root: Path):
+    import pyarrow.parquet as pq
+    for p in sorted((root / "levers").rglob("*.parquet")) if (root / "levers").is_dir() else []:
+        for r in pq.read_table(p, partitioning=None).to_pylist():
+            text = " ".join(str(r[c]) for c in ("id", "name", "gain_observed", "applies_when") if r.get(c))
+            yield text, "lever:" + str(r.get("status") or "?"), str(r.get("src_path") or ""), ()
+    seen = set()
+    for p in sorted((root / "measurements").rglob("*.parquet")) if (root / "measurements").is_dir() else []:
+        have = set(pq.read_schema(p).names)
+        for r in pq.read_table(p, columns=[c for c in CLAIM_COLS if c in have], partitioning=None).to_pylist():
+            if r.get("blind") or r.get("value") is None:
+                continue
+            levers = " ".join(r.get("levers") or [])
+            key = (r.get("model"), r.get("chip_id"), levers, r.get("metric_raw") or r.get("metric"), r.get("value"),
+                   r.get("src_path"))
+            if key in seen:
+                continue
+            seen.add(key)
+            head = " ".join(str(r[c]) for c in ("model", "model_family", "chip_id") if r.get(c))
+            gpu = f"{r['n_gpu']}x" if r.get("n_gpu") else ""
+            run = " ".join(str(r[c]) for c in ("engine", "engine_version", "precision") if r.get(c))
+            d = f" ({r['delta_pct']:+.1f}%)" if isinstance(r.get("delta_pct"), (int, float)) else ""
+            text = (f"{head} {gpu} {run} {levers} {r.get('metric_raw') or r.get('metric') or ''} = "
+                    f"{r['value']} {r.get('unit') or ''}{d}")
+            src = f"{r.get('src_path') or ''}:{r['src_line']}" if r.get("src_line") is not None else str(r.get("src_path") or "")
+            yield " ".join(text.split()), "measure", src, (r.get("model"), r.get("model_family"), r.get("chip_id"))
+
+
+def claims_db(root: Path) -> Path | None:
+    """<root>/.claims.sqlite for the mirror as it is now; None without pyarrow or SQLite FTS5."""
+    try:
+        import pyarrow.parquet  # noqa: F401  (optional dependency)
+    except ImportError:
+        return None
+    root = Path(root)
+    state = root / ".shas.json"
+    shas = json.loads(state.read_text()) if state.exists() else {}  # only the two tables read: the manifest churns
+    key = "v2:" + hashlib.sha256(json.dumps(sorted((k, v) for k, v in shas.items() if k.startswith(
+        ("levers/", "measurements/")))).encode()).hexdigest()
+    db = root / ".claims.sqlite"
+    if db.exists():
+        try:
+            with closing(sqlite3.connect(db)) as c:
+                if c.execute("SELECT v FROM meta WHERE k = 'key'").fetchone() == (key,):
+                    return db
+        except sqlite3.Error:
+            pass
+    for old in root.glob(".claims.*.tmp"):  # a build killed with its process (ask's leg is a daemon thread);
+        try:                                  # a younger one is another process's build in flight
+            if time.time() - old.stat().st_mtime > 600:
+                old.unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+    tmp = root / f".claims.{os.getpid()}.{threading.get_ident()}.tmp"
+    tmp.unlink(missing_ok=True)
+    try:
+        with closing(sqlite3.connect(tmp)) as c:
+            c.execute("CREATE VIRTUAL TABLE claims USING fts5(text, kind UNINDEXED, src UNINDEXED, "
+                      "tokenize=\"unicode61 tokenchars '._-'\")")
+            c.execute("CREATE TABLE ent (term TEXT PRIMARY KEY) WITHOUT ROWID")
+            c.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
+            ents = set()
+            batch = []
+            for text, kind, src, names in _claim_rows(root):
+                batch.append((_TRAIL.sub("", text), kind, src))
+                for n in names:  # a name's tokens that carry a digit, or a whole one-word name ("h100", "qwen")
+                    toks = _tok(str(n or ""))
+                    ents.update(t for t in toks if re.search(r"[a-z]", t) and not _VER.fullmatch(t) and (len(toks) == 1 and len(t) >= 3
+                                                                       or len(t) >= 4 and re.search(r"\d", t)))
+                if len(batch) >= 5000:
+                    c.executemany("INSERT INTO claims VALUES (?, ?, ?)", batch); batch = []
+            c.executemany("INSERT INTO claims VALUES (?, ?, ?)", batch)
+            c.executemany("INSERT INTO ent VALUES (?)", [(t,) for t in ents])
+            c.execute("INSERT INTO meta VALUES ('key', ?)", (key,))
+            c.commit()
+        os.replace(tmp, db)
+    except sqlite3.OperationalError:  # this SQLite has no FTS5
+        return None
+    finally:  # a failed build leaves the old db in place and no tmp behind
+        tmp.unlink(missing_ok=True)
+    return db
+
+
+def claims(root: Path, question: str, stop=frozenset(), limit: int = 8) -> dict | None:
+    """Lever cards and measurement claims for a question naming a model / chip / family the facts hold; else None."""
+    db = claims_db(root)
+    if db is None:
+        return None
+    terms = list(dict.fromkeys(t for t in _tok(question) if t not in stop and t not in NUM_WORDS
+                               and t not in ("vs", "versus") and re.search(r"[a-z]", t)))  # "3 vs 2" ranks nothing
+    if not terms:
+        return None
+    with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as c:
+        ents = [t for t in terms if c.execute("SELECT 1 FROM ent WHERE term = ?", (t,)).fetchone()]
+        if not ents:
+            return None
+        q = lambda ts, op: f" {op} ".join('"' + t.replace('"', '""') + '"' for t in ts)
+        rest = [t for t in terms if t not in ents]
+        both = lambda e, op: q(e, op) if not rest else f"({q(e, op)}) AND ({q(rest, 'OR')})"
+        # every entity, then any entity; never a row naming none of them (that is the full-text index's job)
+        match = list(dict.fromkeys([both(ents, "AND"), q(ents, "AND"), both(ents, "OR"), q(ents, "OR")]))
+        rows, seen = [], set()
+        for m in match:
+            for text, kind, src in c.execute("SELECT text, kind, src FROM claims WHERE claims MATCH ? "
+                                             "ORDER BY bm25(claims) LIMIT ?", (m, limit)):
+                if (text, src) not in seen and len(rows) < limit:
+                    seen.add((text, src)); rows.append({"kind": kind, "text": text, "src": src})
+            if len(rows) >= limit:
+                break
+    return {"required": ents, "match": match[0], "rows": rows} if rows else None
