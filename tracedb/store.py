@@ -212,7 +212,14 @@ class Store:
             blobs = self._fetch_segments(plan[1])
             self.db.begin_write()
             try:
-                rebuild, new = self._missing(ids) or (False, [])
+                plan = self._missing(ids)
+                if plan and plan[0]:
+                    # ids were read before the lock: a process sharing this catalog may have applied a newer segment
+                    # meanwhile, which looks like a compaction. Re-read HEAD so only a real one rebuilds; a stale
+                    # rebuild cost minutes under the lock and dropped that segment's rows until the next sync.
+                    ids = self._segment_ids()
+                    plan = self._missing(ids)
+                rebuild, new = plan or (False, [])
                 known = None
                 if rebuild:
                     # HEAD is only appended to or compacted, and a compaction keeps every path but deleted ones, so the
@@ -495,8 +502,30 @@ class Store:
                     tail = cur[len(snap):] if cur[:len(snap)] == snap else None
             if tail is not None:
                 break
+        self._adopt_merge(sid, snap, tail)
         self.sync()
         return {"entries": len(rows), "segment": sid, "spliced": len(tail)}
+
+    def _adopt_merge(self, sid: str, snap: list, tail: list) -> bool:
+        """The merged segment holds the rows this catalog held for snap, so a catalog still on snap (plus any of the
+        spliced tail) only renames its segments. Without this the compactor's own sync rebuilt the shared catalog
+        (~1.7M rows, minutes under the write lock) and every writer on the host waited. False = catalog moved on."""
+        with self._lock:
+            self.db.begin_write()
+            try:
+                have = {r[0] for r in self.db.execute("SELECT id FROM segs")}
+                if not set(snap) <= have <= set(snap) | set(tail):
+                    self.db.rollback()
+                    return False
+                ids = [sid] + tail
+                self.db.executemany("DELETE FROM segs WHERE id=?", [(i,) for i in snap])
+                self.db.executemany("INSERT OR REPLACE INTO segs VALUES(?,?)",
+                                    [(i, n) for n, i in enumerate(ids) if n == 0 or i in have])
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                raise
+        return True
 
     # ------------------------------------------------------------------ read
     def locate(self, path: str) -> Optional[dict]:
