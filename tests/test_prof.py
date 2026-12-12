@@ -1,0 +1,223 @@
+import gzip
+import json
+import os
+import sqlite3
+
+import duckdb
+import pyarrow.parquet as pq
+import pytest
+
+from tracedb import prof
+from tracedb.backend import LocalBackend
+from tracedb.store import Store
+
+TORCH = {
+    "traceEvents": [
+        {"ph": "X", "cat": "kernel", "name": "ampere_bf16_s16816gemm_128x128", "ts": 0, "dur": 30.0},
+        {"ph": "X", "cat": "kernel", "name": "ampere_bf16_s16816gemm_128x128", "ts": 40, "dur": 10.0},
+        {"ph": "X", "cat": "kernel", "name": "flash_fwd_kernel", "ts": 60, "dur": 40.0},
+        {"ph": "X", "cat": "gpu_memcpy", "name": "Memcpy HtoD (Pageable -> Device)", "ts": 70, "dur": 20.0},
+        {"ph": "X", "cat": "cuda_runtime", "name": "cudaLaunchKernel", "ts": 0, "dur": 5.0},
+        {"ph": "X", "cat": "cpu_op", "name": "aten::mm", "ts": 0, "dur": 99.0},
+        {"ph": "i", "cat": "kernel", "name": "marker", "ts": 1},
+    ],
+    "deviceProperties": [{"id": 0, "name": "NVIDIA H100 80GB HBM3"}],
+}
+
+KERN_SUM = ('"Time (%)","Total Time (ns)","Instances","Avg (ns)","Med (ns)","Min (ns)","Max (ns)","StdDev (ns)","Name"\n'
+            '60.0,6000,3,2000,2000,1000,3000,10,"ncclDevKernel_AllReduce_Sum_bf16_RING_LL"\n'
+            '40.0,4000,2,2000,2000,1500,2500,10,"rms_norm_kernel"\n')
+PER_STEP = ("class,us_per_step,calls_per_step,us_per_call,pct_busy,kernel\n"
+            "gemm,120.5,4,30.1,50,nvjet_tst_128x64\n"
+            "attention,80,2,40,30,paged_attention_v2\n")
+TUNING = "gfx,cu_num,M,N,K,kernelId,splitK,us,kernelName\ngfx942,304,1,2,3,4,0,5.5,k\n"
+REQS = "\n".join(json.dumps(o) for o in [
+    {"i": 0, "isl": 100, "osl": 11, "t_send": 1765400000.0, "ttft_s": 0.05, "e2e_s": 0.55, "ok": True},
+    {"phase": "warmup", "t": 1765400000.0},
+    {"start": 10.0, "ttft": 0.2, "lat": 1.2, "isl": 50, "osl": 6, "err": "boom"},
+    {"request_id": "r", "started_at": 1765400001.5, "http_status": 200, "status": "completed",
+     "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}, "elapsed_seconds": 2.0},
+    "not json {",
+]) + "\nnot json {\n"
+
+
+def fake_nsys_sqlite(path):
+    db = sqlite3.connect(path)
+    db.executescript("""
+        CREATE TABLE StringIds (id INTEGER PRIMARY KEY, value TEXT);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL (start INT, end INT, deviceId INT, demangledName INT,
+                                                 shortName INT, mangledName INT);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_MEMCPY (start INT, end INT, bytes INT, copyKind INT);
+        CREATE TABLE ENUM_CUDA_MEMCPY_OPER (id INT, name TEXT, label TEXT);
+        CREATE TABLE CUPTI_ACTIVITY_KIND_RUNTIME (start INT, end INT, nameId INT);
+        CREATE TABLE TARGET_INFO_GPU (id INT, name TEXT);
+        INSERT INTO StringIds VALUES (1, 'void fused_moe_kernel<bf16>(int)'), (2, 'fused_moe_kernel'),
+                                     (3, 'cudaLaunchKernel'), (4, 'void silu_and_mul_kernel(float)');
+        INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES (0, 3000, 0, 1, 2, 2), (5000, 6000, 0, 1, 2, 2),
+                                                      (7000, 8000, 0, 4, 4, 4), (9000, 90000000009000, 0, 4, 4, 4);
+        INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (0, 1000, 64, 1);
+        INSERT INTO ENUM_CUDA_MEMCPY_OPER VALUES (1, 'CUDA_MEMCPY_KIND_HTOD', 'Host-to-Device');
+        INSERT INTO CUPTI_ACTIVITY_KIND_RUNTIME VALUES (0, 500, 3);
+        INSERT INTO TARGET_INFO_GPU VALUES (0, 'NVIDIA B200');
+    """)
+    db.commit()
+    db.close()
+    with open(path, "rb") as f:
+        return f.read()
+
+
+@pytest.fixture
+def store(tmp_path):
+    st = Store(LocalBackend(str(tmp_path / "backend")), cache_dir=str(tmp_path / "cache"), name="t")
+    nsys_bytes = fake_nsys_sqlite(str(tmp_path / "n.sqlite"))
+    torch_bytes = json.dumps(TORCH).encode()
+    st.put([
+        ("traces/laneA/qwen3-8b-h100-vllm/trace.json", torch_bytes, None),
+        ("traces/laneA/qwen3-8b-h100-vllm/copy/trace.json", torch_bytes, None),  # same content: duplicate
+        ("traces/laneA/gz/rank0.trace.json.gz", gzip.compress(json.dumps(TORCH["traceEvents"]).encode()), None),
+        ("traces/laneB/llama-3.1-70b-sglang/cuda_gpu_kern_sum.csv", KERN_SUM.encode(), None),
+        ("traces/laneB/run/kern_per_step.csv", PER_STEP.encode(), None),
+        ("traces/laneB/run/kern_tuned.csv", TUNING.encode(), None),
+        ("traces/laneC/deepseek-v3-b200/out/nsys-1.sqlite", nsys_bytes, None),
+        ("traces/laneD/bench/requests.jsonl", REQS.encode(), None),
+        ("traces/laneD/bench/per_req_summary.json", b'{"mean": 1}', None),
+        ("traces/laneD/bench/markers_requests.jsonl", b'{"phase": "start"}\n', None),
+        ("traces/cold/x/trace.json", torch_bytes + b" ", None),
+        ("other/trace.json", torch_bytes + b"  ", None),
+    ])
+    return st
+
+
+def test_end_to_end(store, tmp_path):
+    out = str(tmp_path / "out")
+    r = prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=lambda m: None)
+    src = {row["path"]: row for row in pq.read_table(os.path.join(out, "sources.parquet")).to_pylist()}
+    assert not any(p.startswith("traces/cold/") or p.startswith("other/") for p in src)
+    st = {p: (row["status"], row["reason"]) for p, row in src.items()}
+    # the first path in sort order is canonical; the other copy is skipped
+    assert st["traces/laneA/qwen3-8b-h100-vllm/copy/trace.json"] == ("ok", None)
+    assert st["traces/laneA/qwen3-8b-h100-vllm/trace.json"] == (
+        "skipped", "duplicate of traces/laneA/qwen3-8b-h100-vllm/copy/trace.json")
+    assert st["traces/laneB/run/kern_tuned.csv"] == ("skipped", "GEMM tuning table, not a profile")
+    assert st["traces/laneD/bench/per_req_summary.json"] == ("skipped", "not a JSONL request log")
+    assert st["traces/laneD/bench/markers_requests.jsonl"][0] == "skipped"
+    for p in ("traces/laneA/gz/rank0.trace.json.gz", "traces/laneB/llama-3.1-70b-sglang/cuda_gpu_kern_sum.csv",
+              "traces/laneB/run/kern_per_step.csv", "traces/laneC/deepseek-v3-b200/out/nsys-1.sqlite",
+              "traces/laneD/bench/requests.jsonl"):
+        assert st[p][0] == "ok", (p, st[p])
+    assert r["sources"] == len(src) == 10
+
+    k = duckdb.connect()
+    kp = os.path.join(out, "kernels.parquet")
+    rows = k.execute(f"SELECT src, kernel, kernel_class, cat, calls, total_us, share, chip, model, engine, lane, basis "
+                     f"FROM '{kp}' ORDER BY src, kernel").fetchall()
+    torch = [x for x in rows if x[0] == "traces/laneA/qwen3-8b-h100-vllm/copy/trace.json"]
+    assert {x[1]: (x[2], x[4], x[5]) for x in torch} == {
+        "ampere_bf16_s16816gemm_128x128": ("gemm", 2, 40.0),
+        "flash_fwd_kernel": ("attention", 1, 40.0),
+        "Memcpy HtoD (Pageable -> Device)": ("memcpy", 1, 20.0),
+        "cudaLaunchKernel": ("cuda_runtime", 1, 5.0),
+    }
+    t = torch[0]
+    assert (t[7], t[8], t[9], t[10]) == ("h100", "qwen3-8b", "vllm", "laneA")
+    assert sum(x[6] for x in torch if x[6] is not None) == pytest.approx(1.0)
+    assert [x[6] for x in torch if x[3] == "cuda_runtime"] == [None]
+
+    nsys = {x[1]: x for x in rows if x[0].endswith("nsys-1.sqlite")}
+    assert nsys["void fused_moe_kernel<bf16>(int)"][2:6] == ("moe", "kernel", 2, 4.0)
+    assert nsys["void silu_and_mul_kernel(float)"][2] == "elementwise"
+    assert nsys["Memcpy Host-to-Device"][2:6] == ("memcpy", "memcpy", 1, 1.0)
+    assert nsys["cudaLaunchKernel"][2] == "cuda_runtime"
+    assert nsys["cudaLaunchKernel"][7:9] == ("b200", "deepseek-v3")
+
+    csvs = {x[1]: x for x in rows if x[0].endswith(".csv")}
+    assert csvs["ncclDevKernel_AllReduce_Sum_bf16_RING_LL"][2:7] == ("comm", "kernel", 3, 6.0, 0.6)
+    assert csvs["rms_norm_kernel"][2] == "norm"
+    assert csvs["nvjet_tst_128x64"][2:6] == ("gemm", "kernel", 4, 120.5)
+    assert csvs["nvjet_tst_128x64"][11] == "per_step"
+    assert csvs["paged_attention_v2"][2] == "attention"
+
+    rp = os.path.join(out, "requests.parquet")
+    req = k.execute(f"SELECT req_idx, ttft_ms, e2e_ms, tpot_ms, tpot_src, input_tokens, output_tokens, ok, status, "
+                    f"t_start, extra FROM '{rp}' ORDER BY req_idx").fetchall()
+    assert len(req) == 3
+    a, b, c = req
+    assert a[1:8] == (pytest.approx(50.0), pytest.approx(550.0), pytest.approx(50.0), "derived", 100, 11, True)
+    assert json.loads(a[10]) == {"i": 0}
+    assert b[1:8] == (pytest.approx(200.0), pytest.approx(1200.0), pytest.approx(200.0), "derived", 50, 6, False)
+    assert b[9] == 10.0
+    assert (c[2], c[5], c[6], c[7], c[8], c[9]) == (2000.0, 7, 3, True, "completed", 1765400001.5)
+    assert json.loads(c[10]) == {"request_id": "r", "usage": {"total_tokens": 10}}
+    assert src["traces/laneD/bench/requests.jsonl"]["rows_dropped"] == 3
+    assert src["traces/laneC/deepseek-v3-b200/out/nsys-1.sqlite"]["rows_dropped"] == 1  # 90 000 s kernel record
+
+
+def test_resume_skips_journaled(store, tmp_path):
+    out = str(tmp_path / "out")
+    prof.run(store, out, jobs=1, exclude=["traces/cold/"], limit=2, log=lambda m: None)
+    first = len(pq.read_table(os.path.join(out, "sources.parquet")))
+    msgs = []
+    r = prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=msgs.append)
+    assert first < r["sources"] == 10
+    assert "already in the journal" in msgs[0]
+    again = []
+    prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=again.append)
+    assert again[0].startswith("prof: 0 to process")
+
+
+def test_nsys_rep_without_binary_is_skipped(tmp_path):
+    st = Store(LocalBackend(str(tmp_path / "b")), cache_dir=str(tmp_path / "c"), name="t")
+    st.put([("traces/l/r/profile.nsys-rep", b"x" * 64, None)])
+    out = str(tmp_path / "o")
+    prof.run(st, out, jobs=1, nsys=None, log=lambda m: None)
+    row = pq.read_table(os.path.join(out, "sources.parquet")).to_pylist()[0]
+    assert (row["kind"], row["status"], row["reason"]) == ("nsys", "skipped", "nsys binary not available")
+
+
+def test_truncated_torch_trace_is_skipped(tmp_path):
+    st = Store(LocalBackend(str(tmp_path / "b")), cache_dir=str(tmp_path / "c"), name="t")
+    st.put([("traces/l/r/trace.json", b'{"traceEvents": [{"ph": "X", "cat": "cpu_op"', None)])
+    out = str(tmp_path / "o")
+    prof.run(st, out, jobs=1, log=lambda m: None)
+    row = pq.read_table(os.path.join(out, "sources.parquet")).to_pylist()[0]
+    assert row["status"] == "skipped" and row["reason"].startswith("unparseable JSON")
+
+
+@pytest.mark.parametrize("name,cat,cls", [
+    ("ncclKernel_AllGather_RING_LL_Sum_int8_t", "kernel", "comm"),
+    ("cross_device_reduce_1stage<bf16, 8>", "kernel", "comm"),
+    ("fused_moe_kernel", "kernel", "moe"),
+    ("flashinfer::BatchDecodeWithPagedKVCacheKernel", "kernel", "attention"),
+    ("sm90_xmma_gemm_bf16bf16_bf16f32", "kernel", "gemm"),
+    ("Cijk_Alik_Bljk_BBS_BH", "kernel", "gemm"),
+    ("triton_poi_fused_add_0", "kernel", "elementwise"),
+    ("fused_add_rms_norm_kernel", "kernel", "norm"),
+    ("kernel_cutlass_kernel_flashinfernormkernelsfused_add_rmsnorm", "kernel", "norm"),
+    ("void deep_gemm::fp8_gemm_kernel<4096, deep_gemm::NormalScheduler<128>>", "kernel", "gemm"),
+    ("topKPerRow", "kernel", "sampling"),
+    ("something_else", "kernel", "other"),
+    ("Memset", "memset", "memcpy"),
+    ("cudaStreamSynchronize", "cuda_runtime", "cuda_runtime"),
+])
+def test_kernel_class(name, cat, cls):
+    assert prof.kernel_class(name, cat) == cls
+
+
+@pytest.mark.parametrize("path,chip,model,engine", [
+    ("traces/x/gpt-oss-120b-b200-trtllm/trace.json", "b200", "gpt-oss-120b", "trtllm"),
+    ("traces/x/Qwen3-30B-A3B-Instruct-2507_5090/kern.csv", "rtx5090", "qwen3-30b-a3b-instruct-2507", None),
+    ("traces/x/mi300x_sglang_llama-3.1-8b/requests.jsonl", "mi300x", "llama-3.1-8b", "sglang"),
+    ("traces/x/rtx pro 6000/run/requests.jsonl", "rtxpro6000", None, None),
+    ("traces/x/plain/requests.jsonl", None, None, None),
+])
+def test_path_facts(path, chip, model, engine):
+    f = prof.path_facts(path)
+    assert (f["chip"], f["model"], f["engine"]) == (chip, model, engine)
+
+
+def test_kind_of():
+    assert prof.kind_of("a/b.nsys-rep") == "nsys"
+    assert prof.kind_of("a/out/nsys-1.sqlite") == "nsys"
+    assert prof.kind_of("a/cuda_gpu_kern_sum.csv") == "csv"
+    assert prof.kind_of("a/per_req/x.jsonl") == "requests"
+    assert prof.kind_of("a/rank0.trace.json.gz") == "torch"
