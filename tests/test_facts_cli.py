@@ -145,7 +145,8 @@ def test_bad_sql_is_one_line_and_rc_2(store, capfd):
 
 
 def test_ask_numbers_narrows_to_a_named_model(store):
-    from tracedb import ask
+    import importlib
+    ask = importlib.import_module(main.__module__.rpartition(".")[0] + ".ask")
     root, st = store
     row = {"metric": "ttft_ms", "chip_id": "h100", "model_family": "qwen", "engine": "e", "n_gpu": 1, "isl": 1024,
            "osl": 128, "concurrency": 1, "ts": "2026-01-01"}
