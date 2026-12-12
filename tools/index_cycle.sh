@@ -14,8 +14,9 @@ log() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
 fail=0
 log "index update"
 $T sync && nice -n 10 $T index update --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
-# every search opens every generation: fold the deltas once they pile up
-nice -n 10 $T index merge --min-deltas 48 || { log "index merge rc=$?"; fail=1; }
+# every search opens every generation: keep base + 2 deltas. Each cycle folds the small tail of deltas (a few
+# thousand files, seconds); once that tail passes MERGE_SMALL files every delta folds into one (bigger, rarer).
+nice -n 10 $T index merge --min-deltas 3 --small "${MERGE_SMALL:-20000}" || { log "index merge rc=$?"; fail=1; }
 LASTO=$W/last-ontology; NOW=$(date +%s)
 if [ ! -f "$LASTO" ] || [ $((NOW - $(cat "$LASTO"))) -gt "${ONTOLOGY_EVERY_S:-3600}" ]; then
   log "ontology rebuild"
