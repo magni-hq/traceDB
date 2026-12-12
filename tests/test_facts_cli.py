@@ -135,3 +135,10 @@ def test_ask_numbers_reuses_a_fresh_mirror_and_never_waits_on_the_lock(store):
         assert not t.is_alive()                                              # ask never waits on the lock
     assert med(out["n"]) == 20.0
     assert med(ask.facts_numbers(st, q)) == 99.0                             # lock free, past the ttl: picked up
+
+
+def test_bad_sql_is_one_line_and_rc_2(store, capfd):
+    root, _ = store
+    assert main(["--store", root, "facts", "select nope from m"]) == 2
+    err = capfd.readouterr().err.strip()
+    assert len(err.splitlines()) == 1 and "nope" in err and "tables: m;" in err
