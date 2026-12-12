@@ -139,17 +139,22 @@ def kind_of(path: str) -> str:
 # --------------------------------------------------------------------------------------------- kernel classes
 _CLASSES = [
     ("comm", re.compile(r"nccl|all_?reduce|all_?gather|reduce_?scatter|all_?to_?all|cross_device|custom_ar|deepep|"
-                        r"rccl|nvshmem|mscclpp|ar_fusion|allreduce", re.I)),
+                        r"rccl|nvshmem|mscclpp|ar_fusion|allreduce|symmetric_memory", re.I)),
     ("memcpy", re.compile(r"^memcpy|^memset|memcpy[a-z]*to[a-z]*|\bmemset\b", re.I)),
     ("moe", re.compile(r"moe|fused_experts|expert|topk_softmax|grouped_?gemm|group_gemm|routing", re.I)),
     ("norm", re.compile(r"norm(?!al)|rms", re.I)),
+    # linear attention / state-space mixers (gated delta net, KDA, mamba, short conv): after norm (a gated GDN rms
+    # norm is a norm), before attention/gemm/elementwise so "flash_kda_fwd" or "precopy_mamba_align" stay here
+    ("linear_attn", re.compile(r"gated_delta|delta_rule|gdn_|causal_conv1d|mamba|selective_scan|recurrent_kda|kda_|"
+                               r"chunk_scan|state_passing", re.I)),
     ("attention", re.compile(r"attn|attention|flash|fmha|\bmha|mla|paged|flashinfer|batchprefill|batchdecode|xqa|"
-                             r"reshape_and_cache|concat_and_cache|kv_?cache", re.I)),
+                             r"reshape_and_cache|concat_and_cache|kv_?cache|gqa_d\d", re.I)),
     ("gemm", re.compile(r"gemm|gemv|matmul|cutlass|cublas|nvjet|xmma|wgmma|bmm|cijk_|hipblaslt|scaled_mm|marlin|"
-                        r"machete|deep_gemm|triton_tem_fused_mm|mfma|sm\d+_xmma|ampere_|hopper_", re.I)),
+                        r"machete|deep_gemm|triton_tem_fused_mm|mfma|sm\d+_xmma|ampere_|hopper_|wvsplitk", re.I)),
     ("sampling", re.compile(r"sampl|topk|top_k|top_p|argmax|multinomial|gumbel|penalt|logit", re.I)),
     ("elementwise", re.compile(r"elementwise|vectorized|act_and_mul|silu|gelu|swiglu|activation|copy|fill|cast|"
-                               r"convert|reduce_kernel|index|rotary|rope|triton_poi|triton_red|softmax|quant", re.I)),
+                               r"convert|reduce_kernel|index|rotary|rope|triton_poi|triton_red|softmax|quant|"
+                               r"sigmoid|cvt_", re.I)),
 ]
 
 
