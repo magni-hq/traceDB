@@ -48,7 +48,8 @@ except ImportError:  # pragma: no cover - depends on the environment
     ijson = None
 
 NAME_MAX = 300
-MAX_KERNEL_NS = 60 * 10**9  # a longer kernel record is a capture artifact (in flight at stop, clock jump)
+MAX_KERNEL_NS = 60 * 10**9  # a longer GPU record (kernel, memcpy, memset) is a capture artifact (in flight at stop,
+# clock jump); dropped and counted in sources.rows_dropped. Host-side runtime calls are not capped.
 LONG_STR = 200
 EXTRA_MAX = 4000
 
@@ -280,7 +281,7 @@ def _torch_devices(local: str) -> list[str]:
 
 def parse_torch(local: str, facts: dict) -> tuple[list[dict], dict]:
     agg = KernelAgg()
-    n = 0
+    n = dropped = 0
     try:
         for ev in _torch_events(local):
             n += 1
@@ -289,6 +290,9 @@ def parse_torch(local: str, facts: dict) -> tuple[list[dict], dict]:
             cat = _cat(str(ev.get("cat", "")))
             dur = ev.get("dur")
             if cat is None or not isinstance(dur, (int, float)):
+                continue
+            if cat != "cuda_runtime" and not 0 <= dur * 1e3 <= MAX_KERNEL_NS:
+                dropped += 1
                 continue
             agg.add(cat, str(ev.get("name", "")), float(dur))
     except Skip:
@@ -303,7 +307,7 @@ def parse_torch(local: str, facts: dict) -> tuple[list[dict], dict]:
     chip = next((c for c in map(chip_of, devs) if c), None)
     if chip:
         facts = dict(facts, chip=chip)
-    return agg.rows(facts, "torch"), {"note": facts.get("note")}
+    return agg.rows(facts, "torch"), {"note": facts.get("note"), "dropped": dropped}
 
 
 # --------------------------------------------------------------------------------------------- nsys
@@ -333,11 +337,13 @@ def parse_nsys_sqlite(local: str, facts: dict) -> tuple[list[dict], dict]:
         if name_col is None or "StringIds" not in tables:
             raise Skip("kernel table without a name column")
         agg = KernelAgg()
+        ok = "k.end-k.start BETWEEN 0 AND %d" % MAX_KERNEL_NS
         q = ("SELECT substr(s.value,1,%d), count(*), sum(k.end-k.start), max(k.end-k.start) "
-             "FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id=k.%s "
-             "WHERE k.end-k.start BETWEEN 0 AND %d GROUP BY 1" % (NAME_MAX, name_col, MAX_KERNEL_NS))
-        dropped = db.execute("SELECT count(*) FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE NOT (end-start BETWEEN 0 AND ?)",
-                             (MAX_KERNEL_NS,)).fetchone()[0]
+             "FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id=k.%s WHERE %s GROUP BY 1"
+             % (NAME_MAX, name_col, ok))
+        capped = [t for t in ("CUPTI_ACTIVITY_KIND_KERNEL", "CUPTI_ACTIVITY_KIND_MEMCPY", "CUPTI_ACTIVITY_KIND_MEMSET")
+                  if t in tables]
+        dropped = sum(db.execute("SELECT count(*) FROM %s k WHERE NOT (%s)" % (t, ok)).fetchone()[0] for t in capped)
         for name, calls, tot, mx in db.execute(q):
             agg.add("kernel", name, (tot or 0) / 1e3, calls, (mx or 0) / 1e3)
         if "CUPTI_ACTIVITY_KIND_MEMCPY" in tables:
@@ -348,11 +354,11 @@ def parse_nsys_sqlite(local: str, facts: dict) -> tuple[list[dict], dict]:
                     "LEFT JOIN ENUM_CUDA_MEMCPY_OPER e ON e.id=k.copyKind"
             for name, calls, tot, mx in db.execute(
                     "SELECT %s, count(*), sum(k.end-k.start), max(k.end-k.start) FROM CUPTI_ACTIVITY_KIND_MEMCPY k "
-                    "%s GROUP BY 1" % (label, join)):
+                    "%s WHERE %s GROUP BY 1" % (label, join, ok)):
                 agg.add("memcpy", name, (tot or 0) / 1e3, calls, (mx or 0) / 1e3)
         if "CUPTI_ACTIVITY_KIND_MEMSET" in tables:
             for calls, tot, mx in db.execute("SELECT count(*), sum(end-start), max(end-start) "
-                                             "FROM CUPTI_ACTIVITY_KIND_MEMSET"):
+                                             "FROM CUPTI_ACTIVITY_KIND_MEMSET k WHERE %s" % ok):
                 if calls:
                     agg.add("memset", "Memset", (tot or 0) / 1e3, calls, (mx or 0) / 1e3)
         if "CUPTI_ACTIVITY_KIND_RUNTIME" in tables and "nameId" in _cols(db, "CUPTI_ACTIVITY_KIND_RUNTIME"):
@@ -653,6 +659,7 @@ def process_one(item: tuple) -> dict:
             if kind == "torch":
                 rows, info = parse_torch(local, facts)
                 res["reason"] = info.get("note")
+                res["rows_dropped"] = info["dropped"]
             elif kind == "csv":
                 rows, _ = parse_csv(local, facts)
             elif base.endswith(".nsys-rep"):
