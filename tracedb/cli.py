@@ -1,6 +1,12 @@
 """tracedb CLI. Store from --store or $TRACEDB_STORE (dir or s3://bucket/prefix)."""
 import argparse, json, os, sys, time
-from .store import open_store, BudgetExceeded, NotFound
+
+
+def __getattr__(name):  # `from tracedb.cli import open_store` (tools/ingest.py in older checkouts) without the eager import
+    if name in ("open_store", "BudgetExceeded", "NotFound"):
+        from . import store
+        return getattr(store, name)
+    raise AttributeError(name)
 
 
 def sniff(full: str, meta: dict) -> dict:
@@ -124,6 +130,8 @@ def main(argv=None):
     p.add_argument("--no-snippets", action="store_true", help="skip re-reading hit bytes for snippets")
     p.add_argument("--cold", action="store_true", default=None,
                    help="also search the index's cold prefixes (archives; default off, or env TRACEDB_SEARCH_COLD=1)")
+    p = sp.add_parser("ask-serve", help="keep a warm process answering `tracedb ask` over a unix socket")
+    p.add_argument("--sock", help="socket path (default $TRACEDB_ASK_SOCK or ~/.cache/tracedb/ask.sock)")
     p = sp.add_parser("ask", help="answer a question in one call: ontology + full text in parallel, best page inline")
     p.add_argument("text", nargs="+"); p.add_argument("--limit", type=int, default=8)
     p.add_argument("--no-page", action="store_true", help="do not print the best page inline")
@@ -167,6 +175,16 @@ def main(argv=None):
         a.cmd, a.text, a.limit, a.no_page, a.index_store = "ask", a.name, 8, False, None
     if not a.store:
         print("set --store or TRACEDB_STORE", file=sys.stderr); return 1
+    if a.cmd == "ask" and not a.index_store:  # a warm `tracedb ask-serve` answers in a fraction of a cold start
+        from .serve import ask_via_server
+        txt = ask_via_server(a.store, " ".join(a.text), a.limit, not a.no_page, bool(a.json))
+        if txt is not None:
+            print(txt, flush=True)
+            return 0
+    if a.cmd == "ask-serve":
+        from .serve import serve
+        return serve(a.store, a.sock)
+    from .store import open_store, BudgetExceeded, NotFound  # after the fast paths: boto3 + the store cost ~0.5 s
     if a.cmd == "health":
         from .health import check
         rc, o = check(a.store, a.max_age_h); print(json.dumps(o, indent=1)); return rc

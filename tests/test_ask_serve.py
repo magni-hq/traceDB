@@ -1,0 +1,361 @@
+import json, os, shutil, socket, sys, tempfile, threading, time, types
+
+import pytest
+
+from tracedb import ask as A, serve as S
+
+
+@pytest.fixture
+def sockdir():
+    d = tempfile.mkdtemp(prefix="tas", dir="/tmp")  # AF_UNIX paths are limited to ~107 bytes: tmp_path can be longer
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+@pytest.fixture
+def server(sockdir, monkeypatch):
+    """A running AskServer for store "mem://s" whose ask returns a canned answer naming the question."""
+    path = os.path.join(sockdir, "ask.sock")
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", path)
+    calls = []
+
+    def fake_ask(st, question, limit=8, page=True, index_store=None):
+        calls.append((st, question, limit, page))
+        if question == "boom":
+            raise RuntimeError("bad")
+        return {"question": question, "query": question, "hits": [], "timing": {"total": 0.01}}
+
+    monkeypatch.setattr(A, "ask", fake_ask)
+    with open(os.devnull, "w") as log:
+        srv = S.AskServer(path, "mem://s", "STORE", log=log)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        srv.calls, srv.thread = calls, t
+        yield srv
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_answers_over_the_socket_rendered_and_json(server):
+    assert S.ask_via_server("mem://s", "where is alpha", 5, False, False) == A.render(
+        {"question": "where is alpha", "query": "where is alpha", "hits": [], "timing": {"total": 0.01}})
+    out = S.ask_via_server("mem://s", "where is beta", 3, True, True)
+    assert json.loads(out)["question"] == "where is beta"
+    assert server.calls == [("STORE", "where is alpha", 5, False), ("STORE", "where is beta", 3, True)]
+
+
+def test_socket_is_private(server):
+    assert oct(os.stat(server.path).st_mode & 0o777) == "0o600"
+
+
+def test_another_store_or_settings_fall_back(server, monkeypatch):
+    assert S.ask_via_server("mem://other", "q", 8, True, False) is None
+    monkeypatch.setenv("TRACEDB_ASK_FACTS", "0")  # a client setting the server does not share
+    assert S.ask_via_server("mem://s", "q", 8, True, False) is None
+    monkeypatch.setenv("TRACEDB_ASK_SOCK_TIMEOUT", "30")  # client-only knobs never refuse
+    monkeypatch.delenv("TRACEDB_ASK_FACTS")
+    assert S.ask_via_server("mem://s", "q", 8, True, False) is not None
+    assert [c[1] for c in server.calls] == ["q"]
+
+
+def test_a_failing_ask_falls_back(server):
+    assert S.ask_via_server("mem://s", "boom", 8, True, False) is None
+    assert S.ask_via_server("mem://s", "fine", 8, True, False) is not None  # the server lives on
+
+
+def test_no_server_or_switched_off(sockdir, monkeypatch):
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", os.path.join(sockdir, "none.sock"))
+    assert S.ask_via_server("mem://s", "q", 8, True, False) is None
+    stale = os.path.join(sockdir, "stale.sock")  # a socket file nobody listens on
+    s = socket.socket(socket.AF_UNIX); s.bind(stale); s.close()
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", stale)
+    assert S.ask_via_server("mem://s", "q", 8, True, False) is None
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", "0")
+    assert S.sock_path() is None and S.ask_via_server("mem://s", "q", 8, True, False) is None
+
+
+def test_default_socket_under_the_cache(monkeypatch, tmp_path):
+    monkeypatch.delenv("TRACEDB_ASK_SOCK")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    assert S.sock_path() == str(tmp_path / "tracedb" / "ask.sock")
+
+
+def test_exits_after_its_code_changed(server, monkeypatch):
+    monkeypatch.setattr(S, "code_sig", lambda: (("changed", 1, 1),))
+    assert S.ask_via_server("mem://s", "last", 8, True, False) is not None  # answers, then shuts down
+    server.thread.join(5)
+    assert not server.thread.is_alive()
+
+
+def test_close_leaves_a_successors_socket(sockdir, monkeypatch):
+    path = os.path.join(sockdir, "ask.sock")
+    old = S.AskServer(path, "mem://s", "STORE")
+    new = S.AskServer(path, "mem://s", "STORE")  # takes the path over atomically
+    old.server_close()
+    assert os.path.exists(path)
+    new.server_close()
+    assert not os.path.exists(path)
+
+
+def test_cli_prints_the_servers_answer_without_opening_the_store(server, capsys, monkeypatch):
+    from tracedb import cli
+    import tracedb.store as store_mod
+    monkeypatch.setattr(store_mod, "open_store", lambda *a, **k: pytest.fail("opened the store"))
+    assert cli.main(["--store", "mem://s", "ask", "--json", "gamma", "delta"]) == 0
+    assert json.loads(capsys.readouterr().out)["question"] == "gamma delta"
+
+
+def test_cli_asks_in_process_without_a_server(sockdir, monkeypatch, capsys):
+    from tracedb import cli
+    import tracedb.store as store_mod
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", os.path.join(sockdir, "none.sock"))
+    monkeypatch.setattr(store_mod, "open_store", lambda url: "LOCAL")
+    seen = []
+    monkeypatch.setattr(A, "ask", lambda st, q, limit, page, ist: seen.append((st, q)) or
+                        {"question": q, "query": q, "hits": [], "timing": {"total": 0}})
+    assert cli.main(["--store", "mem://s", "ask", "--json", "epsilon"]) == 0
+    assert seen == [("LOCAL", "epsilon")]
+    assert json.loads(capsys.readouterr().out)["question"] == "epsilon"
+
+
+def test_cli_keeps_open_store_importable():
+    from tracedb.cli import open_store, NotFound  # noqa: F401  (older tools import it from here)
+    import tracedb.store as store_mod
+    assert open_store is store_mod.open_store
+
+
+def _onto_dir(tmp_path):
+    d = tmp_path / "onto"
+    d.mkdir()
+    (d / "ontology.jsonl").write_text('{"id": "a"}\n')
+    (d / "meta.json").write_text("{}")
+    return d
+
+
+def test_ontology_loads_once_until_its_files_change(tmp_path, monkeypatch):
+    d = _onto_dir(tmp_path)
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(d))
+    loads = []
+    fake = types.ModuleType("ontolagni.query")
+    fake.Onto = lambda path: loads.append(path) or object()
+    monkeypatch.setitem(sys.modules, "ontolagni", types.ModuleType("ontolagni"))
+    monkeypatch.setitem(sys.modules, "ontolagni.query", fake)
+    monkeypatch.setattr(A, "_ONTO", {})
+    first = A._load_onto()
+    assert A._load_onto() is first and len(loads) == 1
+    (d / "ontology.jsonl").write_text('{"id": "a"}\n{"id": "b"}\n')  # ontology-sync rewrote it
+    second = A._load_onto()
+    assert second is not first and len(loads) == 2
+    assert A._load_onto() is second and len(loads) == 2
+    os.utime(d / "meta.json", ns=(1, 1))  # an mtime-only change counts too
+    assert A._load_onto() is not second and len(loads) == 3
+
+
+def test_no_ontology_dir_is_not_cached(tmp_path, monkeypatch):
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(tmp_path / "missing"))
+    monkeypatch.setenv("ONTOLOGY_DIR", str(tmp_path / "missing"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(A, "_ONTO", {})
+    assert A._load_onto() is None and A._ONTO == {}
+
+
+def test_ontology_settings_refuse_and_client_only_knobs_do_not(server, monkeypatch):
+    for k in ("ONTOLAGNI_X", "ONTOLOGY_X"):  # the ontology the answer reads
+        monkeypatch.setenv(k, "1")
+        assert S.ask_via_server("mem://s", "q", 8, True, False) is None
+        monkeypatch.delenv(k)
+    assert server.calls == []
+
+
+def test_ask_host_and_socket_never_refuse(sockdir, monkeypatch):
+    path = os.path.join(sockdir, "ask.sock")
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", os.path.join(sockdir, "elsewhere.sock"))
+    monkeypatch.setenv("TRACEDB_ASK_HOST", "host-a")
+    env = S.settings()  # what the server saw
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", path)
+    monkeypatch.setenv("TRACEDB_ASK_HOST", "host-b")
+    monkeypatch.setattr(A, "ask", lambda st, q, limit=8, page=True: {"question": q, "query": q, "hits": [],
+                                                                       "timing": {"total": 0}})
+    with open(os.devnull, "w") as log:
+        srv = S.AskServer(path, "mem://s", "STORE", log=log, env=env)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            assert S.ask_via_server("mem://s", "q", 8, True, True) is not None
+        finally:
+            srv.shutdown(); srv.server_close()
+
+
+def test_code_sig_sees_an_mtime_only_edit():
+    f = os.path.join(os.path.dirname(S.__file__), "ask.py")
+    st = os.stat(f)
+    before = S.code_sig()
+    try:
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 1))
+        assert os.stat(f).st_size == st.st_size and S.code_sig() != before
+    finally:
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert S.code_sig() == before
+
+
+def _raw_server(path, reply):
+    """A socket that answers one request with `reply` bytes."""
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(path); s.listen(1)
+
+    def run():
+        c, _ = s.accept()
+        with c:
+            c.recv(1 << 16)
+            c.sendall(reply)
+        s.close()
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
+@pytest.mark.parametrize("reply", [b"garbage\n", b'{"out": 5}', b'["x"]'])
+def test_a_bad_reply_falls_back(sockdir, monkeypatch, reply):
+    path = os.path.join(sockdir, "raw.sock")
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", path)
+    t = _raw_server(path, reply)
+    assert S.ask_via_server("mem://s", "q", 8, True, False) is None
+    t.join(5)
+
+
+def test_cli_prints_an_empty_answer_without_opening_the_store(sockdir, monkeypatch, capsys):
+    from tracedb import cli
+    import tracedb.store as store_mod
+    path = os.path.join(sockdir, "raw.sock")
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", path)
+    monkeypatch.setattr(store_mod, "open_store", lambda *a, **k: pytest.fail("opened the store"))
+    t = _raw_server(path, b'{"out": ""}')
+    assert cli.main(["--store", "mem://s", "ask", "q"]) == 0
+    assert capsys.readouterr().out == "\n"
+    t.join(5)
+
+
+def test_one_ask_at_a_time(server, monkeypatch):
+    live, overlap = [0], []
+
+    def slow(st, q, limit=8, page=True):
+        live[0] += 1
+        overlap.append(live[0] > 1)
+        time.sleep(0.3)
+        live[0] -= 1
+        return {"question": q, "query": q, "hits": [], "timing": {"total": 0}}
+    monkeypatch.setattr(A, "ask", slow)
+    outs = []
+    ts = [threading.Thread(target=lambda: outs.append(S.ask_via_server("mem://s", "q", 8, True, True)))
+          for _ in range(2)]
+    [t.start() for t in ts]
+    [t.join(10) for t in ts]
+    assert len(outs) == 2 and None not in outs and overlap == [False, False]
+
+
+def test_cli_passes_limit_and_page_to_the_server(server):
+    from tracedb import cli
+    assert cli.main(["--store", "mem://s", "ask", "--limit", "3", "--no-page", "zeta"]) == 0
+    assert server.calls == [("STORE", "zeta", 3, False)]
+
+
+def test_cli_index_store_never_uses_the_server(server, monkeypatch, capsys):
+    from tracedb import cli
+    import tracedb.store as store_mod
+    monkeypatch.setattr(store_mod, "open_store", lambda url: "OPEN:" + url)
+    seen = []
+    monkeypatch.setattr(A, "ask", lambda st, q, limit=8, page=True, ist=None: seen.append((st, ist)) or
+                        {"question": q, "query": q, "hits": [], "timing": {"total": 0}})  # the server could answer
+    assert cli.main(["--store", "mem://s", "ask", "--index-store", "mem://i", "--json", "eta"]) == 0
+    assert seen == [("OPEN:mem://s", "OPEN:mem://i")] and server.calls == []
+    capsys.readouterr()
+
+
+def test_cli_keeps_budget_exceeded_importable():
+    from tracedb.cli import BudgetExceeded
+    import tracedb.store as store_mod
+    assert BudgetExceeded is store_mod.BudgetExceeded
+
+
+def test_serve_switched_off_returns_1(monkeypatch, capsys):
+    import tracedb.store as store_mod
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", "0")
+    monkeypatch.setattr(store_mod, "open_store", lambda *a, **k: pytest.fail("opened the store"))
+    assert S.serve("mem://s") == 1
+    assert "TRACEDB_ASK_SOCK=0" in capsys.readouterr().err
+
+
+def test_cli_ask_serve_listens_warm_and_serves_a_fresh_client(sockdir, monkeypatch):
+    """`ask-serve --sock P` listens on P, loads the ontology first, and a client without the server's own defaults
+    (TRACEDB_SYNC_TTL) is served."""
+    from tracedb import cli
+    import tracedb.store as store_mod
+    path = os.path.join(sockdir, "cli.sock")
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", os.path.join(sockdir, "env.sock"))
+    monkeypatch.setenv("TRACEDB_SYNC_TTL", "x"); monkeypatch.delenv("TRACEDB_SYNC_TTL")  # restored after the test
+    monkeypatch.setenv("TRACEDB_ASK_SERVE_ONTO_S", "3600")
+    monkeypatch.setattr(store_mod, "open_store", lambda url: "ST")
+    loads, servers = [], []
+    monkeypatch.setattr(A, "_load_onto", lambda: loads.append(1))
+    monkeypatch.setattr(A, "ask", lambda st, q, limit=8, page=True: {"question": q, "query": q, "hits": [],
+                                                                       "timing": {"total": 0}})
+
+    class Rec(S.AskServer):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            servers.append(self)
+    monkeypatch.setattr(S, "AskServer", Rec)
+    rc = []
+    t = threading.Thread(target=lambda: rc.append(cli.main(["--store", "mem://s", "ask-serve", "--sock", path])),
+                         daemon=True)
+    t.start()
+    for _ in range(200):
+        if servers and os.path.exists(path):
+            break
+        time.sleep(0.05)
+    try:
+        assert servers and os.path.exists(path) and loads == [1]
+        os.environ.pop("TRACEDB_SYNC_TTL", None)  # serve() set it in this process; a client process has not
+        monkeypatch.setenv("TRACEDB_ASK_SOCK", path)
+        assert S.ask_via_server("mem://s", "theta", 8, True, True) is not None
+    finally:
+        if servers:
+            servers[0].shutdown()
+        t.join(10)
+    assert rc == [0]
+
+
+def test_ontology_without_meta_loads_uncached(tmp_path, monkeypatch):
+    d = tmp_path / "onto"
+    d.mkdir()
+    (d / "ontology.jsonl").write_text('{"id": "a"}\n')
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(d))
+    loads = []
+    fake = types.ModuleType("ontolagni.query")
+    fake.Onto = lambda path: loads.append(path) or object()
+    monkeypatch.setitem(sys.modules, "ontolagni", types.ModuleType("ontolagni"))
+    monkeypatch.setitem(sys.modules, "ontolagni.query", fake)
+    monkeypatch.setattr(A, "_ONTO", {})
+    assert A._load_onto() is not None and len(loads) == 1
+    assert A._ONTO == {}  # nothing to tell a later version by: not kept
+
+
+def test_relative_ontology_dirs_are_told_apart(tmp_path, monkeypatch):
+    for side in ("a", "b"):
+        d = tmp_path / side / "onto"
+        d.mkdir(parents=True)
+        for f in ("ontology.jsonl", "meta.json"):
+            (d / f).write_text("{}\n")
+            os.utime(d / f, ns=(5, 5))
+    monkeypatch.setenv("ONTOLAGNI_DIR", "onto")
+    loads = []
+    fake = types.ModuleType("ontolagni.query")
+    fake.Onto = lambda path: loads.append(os.path.abspath(path)) or object()
+    monkeypatch.setitem(sys.modules, "ontolagni", types.ModuleType("ontolagni"))
+    monkeypatch.setitem(sys.modules, "ontolagni.query", fake)
+    monkeypatch.setattr(A, "_ONTO", {})
+    monkeypatch.chdir(tmp_path / "a")
+    A._load_onto()
+    monkeypatch.chdir(tmp_path / "b")
+    A._load_onto()
+    assert loads == [str(tmp_path / "a" / "onto"), str(tmp_path / "b" / "onto")]
