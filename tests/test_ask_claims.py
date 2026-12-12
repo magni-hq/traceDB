@@ -250,3 +250,46 @@ def test_cli_warm_builds_the_claims_db_here(store, tmp_path, monkeypatch, capfd)
     assert main(["--store", str(tmp_path / "store"), "facts", "--warm"]) == 0
     out = json.loads(capfd.readouterr().out)
     assert out["claims_db"].endswith(".claims.sqlite") and Path(out["claims_db"]).exists()
+
+
+def test_a_tmp_removed_by_another_build_after_glob_is_skipped(store, monkeypatch):
+    from tracedb import facts
+    root = _root(store)
+    gone = root / ".claims.997.1.tmp"
+    real = facts.Path.glob
+    monkeypatch.setattr(facts.Path, "glob", lambda self, pat: iter([gone]) if pat == ".claims.*.tmp" else real(self, pat))
+    assert facts.claims_db(root) is not None        # another process removed it after glob: build still runs
+
+
+def test_a_leftover_tmp_with_our_own_name_is_replaced(store):
+    import os
+    import sqlite3
+    import threading
+    from tracedb import facts
+    root = _root(store)
+    own = root / f".claims.{os.getpid()}.{threading.get_ident()}.tmp"
+    c = sqlite3.connect(own); c.execute("CREATE TABLE claims (x)"); c.commit(); c.close()
+    assert facts.claims_db(root) is not None        # a fresh leftover with our pid/tid must not disable claims
+
+
+def test_no_fts5_means_no_claims_db_and_no_tmp(store, monkeypatch):
+    import sqlite3
+    from tracedb import facts
+    root = _root(store)
+    real = sqlite3.connect
+    class C:
+        def __init__(s, *a, **k): s.c = real(*a, **k)
+        def execute(s, sql, *a):
+            if "fts5" in sql: raise sqlite3.OperationalError("no such module: fts5")
+            return s.c.execute(sql, *a)
+        def __getattr__(s, n): return getattr(s.c, n)
+    monkeypatch.setattr(facts.sqlite3, "connect", C)
+    assert facts.claims_db(root) is None
+    assert not list(root.glob(".claims.*.tmp"))
+
+
+def test_cli_warm_exits_2_when_no_db_can_be_built(store, tmp_path, monkeypatch):
+    from tracedb import facts
+    from tracedb.cli import main
+    monkeypatch.setattr(facts, "claims_db", lambda root: None)
+    assert main(["--store", str(tmp_path / "store"), "facts", "--warm"]) == 2
