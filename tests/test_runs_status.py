@@ -99,3 +99,38 @@ def test_summarizer_error_gives_a_minimal_row(monkeypatch):
     assert len(rows) == 2
     assert (bad["lane"], bad["status"], bad["bottleneck"], bad["files"]) == ("lane", "partial", "none_found", 2)
     assert bad["bottleneck_evidence"] == "summarizer error: ValueError: odd run"
+
+
+def compile_boot(comp, boot=None):
+    log = f"INFO torch.compile takes {comp} s in total"
+    if boot is not None:
+        log += f"\nINFO init engine (profile, create kv cache, warmup model) took {boot} seconds"
+    return served(log)["bottleneck"]
+
+
+def test_compile_of_exactly_sixty_seconds_is_the_bottleneck():
+    assert compile_boot(60.0, 120.0) == "compile"
+    assert compile_boot(59.9, 110.0) == "none_found"
+
+
+def test_compile_must_be_half_of_boot():
+    assert compile_boot(61.0, 122.0) == "compile"
+    assert compile_boot(61.0, 122.2) == "none_found"
+
+
+def test_compile_without_a_boot_time_needs_two_minutes():
+    assert compile_boot(120.0) == "compile"
+    assert compile_boot(119.9) == "none_found"
+
+
+FATAL_AFTER_STOP = "INFO Shutting down\nERROR RuntimeError: CUDA error: an illegal memory access was encountered"
+
+
+def test_error_after_shutdown_of_a_served_run_is_not_its_bottleneck():
+    r = served(FATAL_AFTER_STOP)
+    assert (r["status"], r["bottleneck"]) == ("ok", "none_found")
+
+
+def test_error_after_shutdown_of_an_unserved_run_is_a_crash():
+    r = row({"server.log": "Application startup complete.\n" + FATAL_AFTER_STOP})
+    assert r["bottleneck"] == "crash"
