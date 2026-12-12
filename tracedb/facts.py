@@ -108,6 +108,7 @@ METRIC_WORDS = {"ttft": "ttft_ms", "tpot": "tpot_ms", "itl": "tpot_ms", "through
                 "toks": "out_tok_s", "tps": "out_tok_s", "speed": "out_tok_s", "fast": "out_tok_s",
                 "fastest": "out_tok_s", "latency": "ttft_ms", "cost": "usd_per_mtok_out", "usd": "usd_per_mtok_out"}
 GROUP = ("metric", "chip_id", "model_family", "engine", "n_gpu", "isl", "osl", "concurrency")
+MODEL_KEY = "lower(regexp_replace(model, '^.*/', ''))"  # run_summaries.model_key: lowercase, org dropped
 
 
 def words(q: str) -> list[str]:
@@ -127,17 +128,23 @@ def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
             for c in ("chip_id", "model_family")}  # "a100" names a100-40gb and a100-80gb
     pick["metric"] = sorted(({v for v in vocab["metric"] if v.lower() in w} |  # metrics match exactly
                              {METRIC_WORDS[t] for t in w if t in METRIC_WORDS}) & vocab["metric"])
-    if not (pick["chip_id"] or pick["model_family"]):
+    cols = {r[0] for r in con.execute("DESCRIBE measurements").fetchall()}
+    if "model" in cols:  # a named model ("qwen3-8b") narrows past its family; same key as facts/run_summaries
+        keys = {r[0] for r in con.execute(f"SELECT DISTINCT {MODEL_KEY} FROM measurements WHERE model IS NOT NULL").fetchall()}
+        fam = {v.lower() for v in pick["model_family"]}  # a family word stays a family filter
+        pick["model_key"] = sorted({k for k in keys for t in w if "-" in t and t not in fam
+                                    and (t == k or k.startswith((t + "-", t + " ", t + "@")))})
+    if not (pick["chip_id"] or pick["model_family"] or pick.get("model_key")):
         return None  # a number word alone ("how fast is the index") is not a facts question
     if not pick["metric"]:
         pick["metric"] = [m for m in ("out_tok_s", "ttft_ms") if m in vocab["metric"]]
     where = " AND ".join(["value IS NOT NULL"] + [
-        f"{c} IN ({', '.join(chr(39) + v.replace(chr(39), chr(39) * 2) + chr(39) for v in vals)})"
+        f"{MODEL_KEY if c == 'model_key' else c} IN ({', '.join(chr(39) + v.replace(chr(39), chr(39) * 2) + chr(39) for v in vals)})"
         for c, vals in pick.items() if vals])
-    g = ", ".join(GROUP)
+    g = ", ".join(GROUP + ((f"{MODEL_KEY} AS model_key",) if pick.get("model_key") else ()))
     sql = (f"SELECT {g}, count(*) AS n, round(median(value), 2) AS median, round(min(value), 2) AS min, "
            f"round(max(value), 2) AS max, max(ts) AS last FROM measurements WHERE {where} "
-           f"GROUP BY {g} ORDER BY n DESC, last DESC LIMIT {int(limit)}")
+           f"GROUP BY ALL ORDER BY n DESC, last DESC LIMIT {int(limit)}")
     cur = con.execute(sql)
     cols = [d[0] for d in cur.description]
     rows = cur.fetchall()
