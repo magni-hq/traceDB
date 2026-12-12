@@ -4,6 +4,7 @@ import os
 import sqlite3
 
 import duckdb
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -165,6 +166,22 @@ def test_resume_skips_journaled(store, tmp_path):
     assert again[0].startswith("prof: 0 to process")
 
 
+def test_rerun_relabels_parts_from_an_older_classifier(store, tmp_path):
+    out = str(tmp_path / "out")
+    prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=lambda m: None)
+    pd = os.path.join(out, "_parts", "kernels")
+    for f in os.listdir(pd):
+        t = pq.read_table(os.path.join(pd, f))
+        t = t.set_column(t.schema.get_field_index("kernel_class"), "kernel_class", pa.array(["stale"] * t.num_rows))
+        pq.write_table(t, os.path.join(pd, f))
+    msgs = []
+    prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=msgs.append)
+    assert msgs[0].startswith("prof: 0 to process")
+    rows = pq.read_table(os.path.join(out, "kernels.parquet")).to_pylist()
+    assert rows and all(r["kernel_class"] == prof.kernel_class(r["kernel"], r["cat"]) for r in rows)
+    assert {r["kernel_class"] for r in rows} >= {"gemm", "attention"}
+
+
 def test_nsys_rep_without_binary_is_skipped(tmp_path):
     st = Store(LocalBackend(str(tmp_path / "b")), cache_dir=str(tmp_path / "c"), name="t")
     st.put([("traces/l/r/profile.nsys-rep", b"x" * 64, None)])
@@ -210,6 +227,9 @@ def test_truncated_torch_trace_is_skipped(tmp_path):
     ("void gqa_d192_v128_kernel<opus_gqa_d192_traits<32, 64, 8, true> >", "kernel", "attention"),
     ("void wvSplitK_hf_sml_<__hip_bfloat16, 64, 2, 16, 8, 2, 4>", "kernel", "gemm"),
     ("c10d::symmetric_memory::barrier_kernel(unsigned int**, int)", "kernel", "comm"),
+    ("selective_scan_fwd_kernel<Selective_Scan_fwd_kernel_traits<32, 4>>", "kernel", "linear_attn"),
+    ("_chunk_scan_fwd_kernel", "kernel", "linear_attn"),
+    ("_state_passing_fwd_kernel", "kernel", "linear_attn"),
     ("something_else", "kernel", "other"),
     ("Memset", "memset", "memcpy"),
     ("cudaStreamSynchronize", "cuda_runtime", "cuda_runtime"),

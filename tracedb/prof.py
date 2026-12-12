@@ -702,7 +702,13 @@ def _read_journal(path: str) -> list[dict]:
     return out
 
 
-def _concat(parts_dir: str, out: str, schema: pa.Schema) -> int:
+def _reclass(t: pa.Table) -> pa.Table:
+    """kernel_class recomputed from (kernel, cat): parts written by an older classifier get the current classes."""
+    cls = [kernel_class(k, c) for k, c in zip(t["kernel"].to_pylist(), t["cat"].to_pylist())]
+    return t.set_column(t.schema.get_field_index("kernel_class"), "kernel_class", pa.array(cls, pa.string()))
+
+
+def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None) -> int:
     files = sorted(os.path.join(parts_dir, f) for f in os.listdir(parts_dir) if f.endswith(".parquet")) \
         if os.path.isdir(parts_dir) else []
     n = 0
@@ -711,7 +717,7 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema) -> int:
         buf, rows = [], 0
         for f in files:
             t = pq.read_table(f, schema=schema)
-            buf.append(t)
+            buf.append(fix(t) if fix else t)
             rows += t.num_rows
             if rows >= 500000:
                 w.write_table(pa.concat_tables(buf))
@@ -777,7 +783,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
                     log("prof: %d/%d (%.0f s)" % (k, len(todo), time.time() - t0))
     shutil.rmtree(tmp, ignore_errors=True)
 
-    nk = _concat(os.path.join(parts, "kernels"), os.path.join(out, "kernels.parquet"), KERNEL_SCHEMA)
+    nk = _concat(os.path.join(parts, "kernels"), os.path.join(out, "kernels.parquet"), KERNEL_SCHEMA, _reclass)
     nr = _concat(os.path.join(parts, "requests"), os.path.join(out, "requests.parquet"), REQUEST_SCHEMA)
     src = sorted(done.values(), key=lambda r: r["path"])
     pq.write_table(pa.Table.from_pylist([{f.name: r.get(f.name) for f in SOURCE_SCHEMA} for r in src],
