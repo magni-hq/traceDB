@@ -521,7 +521,7 @@ def render(r: dict) -> str:
             L.append(f"sql: {n['sql']}")
     c = r.get("claims")
     if c:
-        L += ["", f"## claims (facts/ lever cards + measurements naming {', '.join(c.get('required', [])) or '?'})"]
+        L += ["", f"## claims (facts/ lever cards, measurements, run summaries naming {', '.join(c.get('required', [])) or '?'})"]
         if "error" in c:
             L.append(f"unavailable: {c['error']}")
         else:

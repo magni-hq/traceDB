@@ -293,3 +293,51 @@ def test_cli_warm_exits_2_when_no_db_can_be_built(store, tmp_path, monkeypatch):
     from tracedb.cli import main
     monkeypatch.setattr(facts, "claims_db", lambda root: None)
     assert main(["--store", str(tmp_path / "store"), "facts", "--warm"]) == 2
+
+
+# --- run summaries (facts/run_summaries/runs.parquet): a run's lifecycle seconds answer "how long does X take to boot" ---
+
+def _run(**kw):
+    row = {"run": "traces/lab/runs/r1", "model": "acme/Zeta-9B-Instruct-FP8-dyn", "model_key": "zeta-9b-instruct-fp8-dyn",
+           "chip": "q900", "n_gpu": 2, "engine": "eng", "engine_version": "1.2.0", "status": "ok",
+           "bottleneck": "none_found", "metrics": json.dumps({"log.compile_s": {"unit": "s", "value": 19.0},
+                                                              "W1.median_ttft_ms": {"unit": "ms", "value": 50.0}}),
+           "headline_metric": "log.gen_throughput_max", "headline_value": 4915.2, "headline_unit": "tok/s"}
+    row.update(kw)
+    return row
+
+
+def test_run_summaries_answer_lifecycle_questions(mk):
+    from tracedb import facts
+    st, root = mk([_m(model="acme/Omega-3B", model_family="omega", chip_id="r50", src_line=1)])
+    st.put([("facts/run_summaries/runs.parquet", _parquet([
+        _run(),
+        _run(run="traces/lab/runs/r2", metrics=json.dumps({"x.boot_s": {"unit": "s", "value": 300.0}}),
+             headline_metric=None, headline_value=None, headline_unit=None, bottleneck="boot_fail", status="fail"),
+        _run(run="traces/lab/runs/r3", metrics="{}", headline_value=None),        # nothing to claim: no row
+        _run(run="traces/lab/runs/r4", metrics="not json", headline_value=1.5)]), {})])
+    root = _root(st)
+    r = facts.claims(root, "zeta-9b fp8 q900 cold compile seconds")
+    assert r["required"] == ["zeta-9b", "q900"]                    # a key stem is an entity; "fp8" ranks via the key parts
+    assert [x["src"] for x in r["rows"]][0] == "traces/lab/runs/r1"               # the row naming "compile" ranks first
+    assert {x["kind"] for x in r["rows"]} == {"run"}
+    assert {x["src"] for x in r["rows"]} == {"traces/lab/runs/r1", "traces/lab/runs/r2", "traces/lab/runs/r4"}
+    text = {x["src"]: x["text"] for x in r["rows"]}
+    assert text["traces/lab/runs/r1"] == (
+        "acme/Zeta-9B-Instruct-FP8-dyn q900 2x eng 1.2.0 status ok bottleneck none_found "
+        "log.compile_s (log compile s) = 19.0 s; log.gen_throughput_max = 4915.2 tok/s "
+        "| zeta-9b zeta-9b-instruct zeta-9b-instruct-fp8 zeta 9b instruct fp8 dyn")  # ttft is not lifecycle: left out
+    assert "x.boot_s (x boot s) = 300.0 s;" in text["traces/lab/runs/r2"] and "bottleneck boot_fail" in text["traces/lab/runs/r2"]
+    assert "log.gen_throughput_max = 1.5 tok/s |" in text["traces/lab/runs/r4"]   # bad metrics JSON: headline only
+    assert facts.claims(root, "omega-3b r50")["rows"][0]["kind"] == "measure"     # measurements stay in the index
+
+
+def test_a_new_runs_table_rebuilds_the_index(mk):
+    from tracedb import facts
+    st, root = mk([_m(src_line=1)])
+    db = facts.claims_db(root)
+    mtime = db.stat().st_mtime_ns
+    st.put([("facts/run_summaries/_manifest.json", b"{}", {})])
+    assert facts.claims_db(_root(st)).stat().st_mtime_ns == mtime                # the manifest alone: reused
+    st.put([("facts/run_summaries/runs.parquet", _parquet([_run()]), {})])
+    assert facts.claims(_root(st), "zeta-9b compile")["rows"][0]["src"] == "traces/lab/runs/r1"
