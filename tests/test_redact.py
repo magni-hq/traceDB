@@ -649,6 +649,14 @@ def test_a_digit_joined_repo_name_is_put_and_found_under_its_alias(st, terms):
     assert st.locate("repos/zorblax2-tools/.git-bundle/manifest.json") is None
 
 
+@pytest.fixture(autouse=True)
+def _no_site_put_mask(tmp_path, monkeypatch):
+    """The host's own put-mask marker and env must not leak into these tests."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("TRACEDB_PUT_MASK", raising=False)
+    monkeypatch.delenv("TRACEDB_REQUIRE_PUT_MASK", raising=False)
+
+
 def _publish_ops():
     import importlib.util
     import pathlib
@@ -695,3 +703,74 @@ def test_publish_raw_term_in_local_page_is_not_a_conflict(st, terms, tmp_path, m
     state = (tmp_path / "state" / "ops.shas.json").read_text()
     assert "orblax" not in state.lower() and e["sha"] in state
     assert not page.with_name("README.md.remote").exists()
+
+
+MASK_FILE = ("import re\ndef mask_bytes(b):\n    return re.subn(rb'(?i)quuxcorp', b'<C0>', b)\n"
+             "def refuse(items):\n    return {p: 'flagged' for p, b in items if b'zentrovex' in b.lower()}\n")
+
+
+def test_store_form_applies_the_site_put_mask(st, tmp_path, monkeypatch):
+    po = _publish_ops()
+    f = tmp_path / "mask.py"
+    f.write_text(MASK_FILE)
+    monkeypatch.setenv("TRACEDB_PUT_MASK", str(f))
+    out = po.store_form(st, [("ops/quuxcorp-box/README.md", b"# x\nQuuxCorp runs here\n", {})])
+    assert out == [("ops/<C0>-box/README.md", b"# x\n<C0> runs here\n", {})]
+    assert po.store_form(st, out) == out   # masking the stored form again changes nothing: no false CONFLICT
+
+
+def test_store_form_set_but_unloadable_mask_puts_nothing(st, tmp_path, monkeypatch):
+    po = _publish_ops()
+    monkeypatch.setenv("TRACEDB_PUT_MASK", str(tmp_path / "missing.py"))
+    with pytest.raises(SystemExit, match="not loadable"):
+        po.store_form(st, [("ops/a/README.md", b"x", {})])
+    monkeypatch.delenv("TRACEDB_PUT_MASK")
+    assert po.store_form(st, [("ops/a/README.md", b"x", {})]) == [("ops/a/README.md", b"x", {})]
+
+
+def test_gate_refuses_a_flagged_page_and_puts_the_rest(st, tmp_path, monkeypatch, capsys):
+    po = _publish_ops()
+    f = tmp_path / "mask.py"
+    f.write_text(MASK_FILE)
+    monkeypatch.setenv("TRACEDB_PUT_MASK", str(f))
+    items = po.store_form(st, [("ops/a/README.md", b"QuuxCorp ok\n", {}), ("ops/b/README.md", b"Zentrovex left raw\n", {})])
+    kept, refused = po.gate(items)
+    assert kept == [("ops/a/README.md", b"<C0> ok\n", {})] and refused == ["ops/b/README.md"]
+    assert "ops/b/README.md: REFUSED by the put gate (flagged); not put" in capsys.readouterr().out
+    monkeypatch.delenv("TRACEDB_PUT_MASK")
+    assert po.gate(items) == (items, [])
+
+
+def test_mask_without_refuse_fails_closed(st, tmp_path, monkeypatch):
+    po = _publish_ops()
+    f = tmp_path / "mask.py"
+    f.write_text("def mask_bytes(b):\n    return b, 0\n")
+    monkeypatch.setenv("TRACEDB_PUT_MASK", str(f))
+    with pytest.raises(SystemExit, match="not loadable"):
+        po.store_form(st, [("ops/a/README.md", b"x", {})])
+
+
+def test_required_mask_unset_exits_before_any_put(st, tmp_path, monkeypatch):
+    po = _publish_ops()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("TRACEDB_PUT_MASK", raising=False)
+    monkeypatch.setenv("TRACEDB_REQUIRE_PUT_MASK", "1")
+    with pytest.raises(SystemExit, match="requires a put mask"):
+        po.store_form(st, [("ops/a/README.md", b"x", {})])
+
+
+def test_site_marker_requires_and_names_the_mask(st, tmp_path, monkeypatch):
+    po = _publish_ops()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("TRACEDB_PUT_MASK", raising=False)
+    monkeypatch.delenv("TRACEDB_REQUIRE_PUT_MASK", raising=False)
+    (tmp_path / ".config" / "tracedb").mkdir(parents=True)
+    marker = tmp_path / ".config" / "tracedb" / "put-mask"
+    marker.write_text("")
+    with pytest.raises(SystemExit, match="requires a put mask"):
+        po.store_form(st, [("ops/a/README.md", b"x", {})])
+    f = tmp_path / "mask.py"
+    f.write_text(MASK_FILE)
+    marker.write_text(str(f) + "\n")
+    out = po.store_form(st, [("ops/quuxcorp/README.md", b"about QuuxCorp", {})])
+    assert [(p, b) for p, b, _ in out] == [("ops/<C0>/README.md", b"about <C0>")]

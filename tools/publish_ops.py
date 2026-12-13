@@ -49,9 +49,52 @@ def store_form(st, items):
     CamelCase forms) in path and body. guard() compares these shas with the store's, so a page whose local copy holds
     the raw form is not a change made elsewhere (it was a CONFLICT on every later local edit)."""
     red = st.redactor()
-    if not red:
-        return items
-    return [(red.text(p)[0], red.data(b)[0], m) for p, b, m in items]
+    if red:
+        items = [(red.text(p)[0], red.data(b)[0], m) for p, b, m in items]
+    mod = put_mask()
+    if mod:
+        mask = lambda b: mod.mask_bytes(b)[0]
+        items = [(mask(p.encode()).decode(), mask(b), m) for p, b, m in items]
+    return items
+
+
+def put_mask():
+    """The site's put gate, if TRACEDB_PUT_MASK names one: a Python file with mask_bytes(b) -> (bytes, hits), the same
+    mask every other gated put applies, and refuse(items) -> {path: why} for masked pages its leak scan still flags.
+    A page published here then holds the same form as the gated puts, so guard() sees no false change.
+    Set but not loadable, or missing either function -> exit before any put (fail closed).
+    The site marker ~/.config/tracedb/put-mask (a file holding the mask's path; bootstrap never rewrites it) or
+    TRACEDB_REQUIRE_PUT_MASK=1 makes the mask required: no mask then exits before any put, so an env file
+    rewritten without TRACEDB_PUT_MASK cannot fail open."""
+    site = os.path.expanduser("~/.config/tracedb/put-mask")
+    f = os.environ.get("TRACEDB_PUT_MASK")
+    if not f and os.path.isfile(site):
+        f = open(site).read().strip()
+    if not f:
+        if os.environ.get("TRACEDB_REQUIRE_PUT_MASK") == "1" or os.path.exists(site):
+            sys.exit("the site requires a put mask (TRACEDB_REQUIRE_PUT_MASK or the site marker) but none is set; nothing put")
+        return None
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("tracedb_put_mask", f)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if not (callable(mod.mask_bytes) and callable(mod.refuse)):
+            raise AttributeError
+    except (OSError, AttributeError, ImportError, SyntaxError) as e:
+        sys.exit(f"TRACEDB_PUT_MASK set but not loadable ({type(e).__name__}); nothing put")
+    return mod
+
+
+def gate(items):
+    """Drop every page the site gate refuses (never put it raw); return (items, refused paths)."""
+    mod = put_mask()
+    if not mod or not items:
+        return items, []
+    bad = mod.refuse([(p, b) for p, b, _ in items])
+    for p in sorted(bad):
+        print(f"{p}: REFUSED by the put gate ({bad[p]}); not put")
+    return [i for i in items if i[0] not in bad], sorted(bad)
 
 
 def one_line(s, n):
@@ -128,6 +171,7 @@ def publish_root(root: str, dry_run: bool):
     st.sync()
     items = store_form(st, items)
     items, last, state_file, conflicts = guard(st, root, items, pages)
+    items, refused = gate(items)
     res = st.put(items) if items else {"added": 0}
     print("traceDB put:", json.dumps(res))
     for path, body, _ in items:
@@ -150,8 +194,8 @@ def publish_root(root: str, dry_run: bool):
     for dst in DSTS:
         res = publish(dst, overlay=(root, nodes), render_docs=True)
         print(f"overlay {root} -> {dst}: {len(nodes)} nodes, ontology now {res['nodes']} ({res['attempts']} attempts)")
-    if conflicts:
-        sys.exit(f"{len(conflicts)} conflict(s): {conflicts}")
+    if conflicts or refused:
+        sys.exit(f"{len(conflicts)} conflict(s): {conflicts}; {len(refused)} refused by the put gate")
 
 
 def main():
