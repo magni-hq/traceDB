@@ -27,7 +27,7 @@ def _apply(h, os_name="Linux"):
 def _shell(h, flags, cmd):
     env = {"HOME": str(h), "PATH": "/usr/bin:/bin", "TERM": "dumb"}
     return subprocess.run(["bash", *flags, cmd], env=env, capture_output=True, text=True, check=True,
-                          stdin=subprocess.DEVNULL).stdout.strip().splitlines()[-1]
+                          stdin=subprocess.DEVNULL, start_new_session=True).stdout.strip().splitlines()[-1]
 
 
 def test_login_shell_loads_env_after_profile_exports(tmp_path):
@@ -50,6 +50,21 @@ def test_first_login_file_bash_reads_takes_the_block(tmp_path):
         assert "# >>> tracedb bootstrap >>>" in (h / login).read_text()
         assert not (h / ".profile").exists()
         assert _shell(h, ["-lc"], 'echo "$SYN_DIR"') == f"{h}/from-env"
+
+
+def test_bash_profile_wins_over_bash_login(tmp_path):
+    h = _home(tmp_path, login=".bash_profile")
+    (h / ".bash_login").write_text("SYN_BL=1\n")
+    _apply(h)
+    assert "# >>> tracedb bootstrap >>>" in (h / ".bash_profile").read_text()
+    assert (h / ".bash_login").read_text() == "SYN_BL=1\n"
+    assert _shell(h, ["-lc"], 'echo "$SYN_DIR|${SYN_BL:-none}"') == f"{h}/from-env|none"
+
+
+def test_env_reaches_child_processes(tmp_path):
+    h = _home(tmp_path)
+    _apply(h)
+    assert _shell(h, ["-lc"], 'bash -c \'echo "$SYN_ONLY|$SYN_LOCAL"\'') == "1|2"
 
 
 def test_macos_writes_bashrc_and_zshrc_only(tmp_path):
