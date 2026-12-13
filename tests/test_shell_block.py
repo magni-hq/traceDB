@@ -67,6 +67,12 @@ def test_env_reaches_child_processes(tmp_path):
     assert _shell(h, ["-lc"], 'bash -c \'echo "$SYN_ONLY|$SYN_LOCAL"\'') == "1|2"
 
 
+def test_vars_set_after_the_block_stay_unexported(tmp_path):
+    h = _home(tmp_path)
+    _apply(h)
+    assert _shell(h, ["-lc"], 'SYN_LATER=1; bash -c \'echo "${SYN_LATER:-none}"\'') == "none"
+
+
 def test_macos_writes_bashrc_and_zshrc_only(tmp_path):
     h = _home(tmp_path)
     profile = (h / ".profile").read_text()
