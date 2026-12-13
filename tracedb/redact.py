@@ -95,11 +95,14 @@ SEP = r"[^A-Za-z0-9]{0,3}"
 
 SHORT_MAX = 3  # a term this short or shorter is not matched next to a digit (in ids and encoded runs it is noise)
 _DS, _DE = r"|(?<=[0-9])(?=[A-Za-z])", r"|(?<=[A-Za-z])(?=[0-9])"
+# raw JSON keeps escapes as text: in "\n<name>" the char before the name is the "n" of "\n", a letter, so a term
+# right after a JSON escape (\n \t \r \b \f or \uXXXX) also has a left boundary
+_JE = r"|(?<=\\[nrtbf])|(?<=\\u[0-9A-Fa-f]{4})"
 
 
 def term_regex(terms: list[str], digits: bool = False) -> re.Pattern:
     alt = "|".join(_term_alt(t) for t in sorted(terms, key=len, reverse=True))
-    return re.compile(r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z])" + (_DS if digits else "") + r")((?i:" + alt
+    return re.compile(r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z])" + _JE + (_DS if digits else "") + r")((?i:" + alt
                       + r"))(?:(?![A-Za-z0-9])|(?<=[a-z])(?=[A-Z])" + (_DE if digits else "") + r")")
 
 
