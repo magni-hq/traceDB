@@ -22,3 +22,13 @@ done
 TDB=$(command -v tracedb || echo "$HOME/tracedb-work/venv/bin/tracedb")
 # A machine whose asks run on TRACEDB_ASK_HOST does not keep its own index copy (a slow link never catches up).
 [ -n "${TRACEDB_ASK_HOST:-}" ] || nice "$TDB" index prefetch
+# Keep the code this machine runs current: SYNC_CODE_DIRS (set in env.local) lists its checkouts. Nothing updated a
+# laptop's checkouts: they sat a week behind (found 2026-12-14), missing the prewarm above, so one find after each
+# sync re-parsed for ~30 s. Fast-forward on main only; a local edit rides --autostash; a diverged checkout is skipped.
+for r in ${SYNC_CODE_DIRS:-}; do
+  [ "$(git -C "$r" symbolic-ref --short -q HEAD 2>/dev/null)" = main ] || continue
+  nice git -C "$r" pull -q --ff-only --autostash origin main >/dev/null 2>&1 || true
+done
+# SYNC_SELF_SRC: the checkout's copy of this script, installed for the next run (mv: the running copy keeps its inode).
+S=${SYNC_SELF_SRC:-}
+[ -n "$S" ] && [ -f "$S" ] && ! cmp -s "$S" "$0" && cp "$S" "$0.new" && chmod +x "$0.new" && mv -f "$0.new" "$0" || true
