@@ -38,7 +38,11 @@ done
 T=~/tracedb-work/laptop/claude-projects
 if [ -d "$T" ]; then
   stamp="$STATE/transcripts.stamp"; next="$STATE/transcripts.next"; touch "$next"
-  if [ ! -f "$stamp" ] || [ -n "$(find "$T" -type f -newer "$stamp" -print -quit)" ]; then
+  # A transcript ingest holds the team ingest lock for minutes, and an active chat changes every run, so it runs at
+  # most once per TRANSCRIPT_MIN_AGE seconds (default 1800); ops pages and memory keep their 10-min cadence.
+  age=$(( $(date +%s) - $(stat -c %Y "$stamp" 2>/dev/null || echo 0) ))
+  if [ "$age" -lt "${TRANSCRIPT_MIN_AGE:-1800}" ]; then echo "transcripts: deferred (${age}s since last)"
+  elif [ ! -f "$stamp" ] || [ -n "$(find "$T" -type f -newer "$stamp" -print -quit)" ]; then
     if flock -w 3500 $HOME/pb-intel/.ingest.lock timeout -k 30 1800 $PY "$TL/ingest.py" "$T=traces/claude-code/wsl-jerry/" | tail -2; then
       mv "$next" "$stamp"; echo "transcripts: ingested $(date -u +%FT%TZ)"
     else
