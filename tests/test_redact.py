@@ -505,6 +505,8 @@ def test_any_s3_store_refuses_with_nothing_configured(tmp_path, monkeypatch):
     _bare(monkeypatch)
     for k in ("TRACEDB_STORE", "VAULT_STORE"):
         monkeypatch.delenv(k, raising=False)
+    for k in [k for k in __import__("os").environ if k.endswith("_PROFILE")]:  # a shell profile name is absent from the fake HOME
+        monkeypatch.delenv(k)
     monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
     for spec in ("s3://bkt/store", "s3://bkt/sibling", "s3://other-bucket", "s3://bkt//store/"):
         s = open_store(spec, cache_dir=str(tmp_path / "c"))
@@ -632,6 +634,20 @@ def test_a_long_term_next_to_a_digit_is_redacted(terms):
         assert alias("zorblax") in r.text(s)[0], s
     assert r.text("Zorblaxian and xzorblax")[1] == 0
 
+
+
+def test_a_term_right_after_a_json_escape_is_redacted(terms):
+    terms.write_text("qzx\nZorblax\n")
+    r = redact.load()
+    # raw JSON text: the char before the term is the letter of the escape
+    assert r.text('{"o":"x\\nzorblax-mass-ro"}') == ('{"o":"x\\n' + alias("zorblax") + '-mass-ro"}', 1)
+    assert r.text('{"o":"x\\tZorblax y"}') == ('{"o":"x\\t' + alias("zorblax") + ' y"}', 1)
+    assert r.text('{"o":"x\\\\zorblax y"}')[1] == 1
+    assert r.text("dir: zorblax-mass-ro")[1] == 1
+    for e in ("r", "b", "f", "u00e9"):
+        assert r.text('"a\\' + e + 'Zorblax"')[1] == 1, e
+        assert r.text('"a\\' + e + 'qzx b"')[1] == 1, e   # short terms too
+    assert r.text("an xzorblax and qzxy")[1] == 0        # no new match inside a word
 
 def test_a_short_term_is_not_matched_next_to_a_digit(terms):
     terms.write_text("qzx\nZorblax\n")
@@ -774,3 +790,9 @@ def test_site_marker_requires_and_names_the_mask(st, tmp_path, monkeypatch):
     marker.write_text(str(f) + "\n")
     out = po.store_form(st, [("ops/quuxcorp/README.md", b"about QuuxCorp", {})])
     assert [(p, b) for p, b, _ in out] == [("ops/<C0>/README.md", b"about <C0>")]
+    # the mask path is the whole marker file, trimmed at both ends; a second line makes it unloadable
+    marker.write_text(" \t" + str(f) + " \n")
+    assert callable(po.put_mask().mask_bytes)
+    marker.write_text(str(f) + "\nother.py\n")
+    with pytest.raises(SystemExit, match="not loadable"):
+        po.put_mask()

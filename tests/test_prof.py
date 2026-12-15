@@ -3,7 +3,6 @@ import json
 import os
 import sqlite3
 
-import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -109,6 +108,7 @@ def test_end_to_end(store, tmp_path):
         assert st[p][0] == "ok", (p, st[p])
     assert r["sources"] == len(src) == 10
 
+    import duckdb
     k = duckdb.connect()
     kp = os.path.join(out, "kernels.parquet")
     rows = k.execute(f"SELECT src, kernel, kernel_class, cat, calls, total_us, share, chip, model, engine, lane, basis "
@@ -154,17 +154,21 @@ def test_end_to_end(store, tmp_path):
     assert src["traces/laneC/deepseek-v3-b200/out/nsys-1.sqlite"]["rows_dropped"] == 1  # 90 000 s kernel record
 
 
-def test_resume_skips_journaled(store, tmp_path):
+def test_resume_skips_journaled_request_cache(store, tmp_path):
     out = str(tmp_path / "out")
     prof.run(store, out, jobs=1, exclude=["traces/cold/"], limit=2, log=lambda m: None)
     first = len(pq.read_table(os.path.join(out, "sources.parquet")))
     msgs = []
     r = prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=msgs.append)
     assert first < r["sources"] == 10
+    assert r["requests"] == pq.read_metadata(tmp_path / "out" / "requests.parquet").num_rows > 1
     assert "already in the journal" in msgs[0]
+    request_file = tmp_path / "out" / "requests.parquet"
+    previous = request_file.stat()
     again = []
     prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=again.append)
     assert again[0].startswith("prof: 0 to process")
+    assert request_file.stat() == previous
 
 
 def test_rerun_relabels_parts_from_an_older_classifier(store, tmp_path):
@@ -290,6 +294,108 @@ def test_kernel_agg_keeps_the_largest_max_across_merged_rows():
     assert (r["calls"], r["total_us"], r["max_us"], r["mean_us"]) == (5, 25.0, 9.0, 5.0)
 
 
+def test_request_alias_units_and_priority():
+    line = dict(lat_s=1.375, mean_itl_ms=17.5, ttft_dispatch_ms=31.75)
+    row = prof.norm_request(line)
+    assert (row["e2e_ms"], row["ttft_ms"], row["tpot_ms"], row["tpot_src"], row["extra"]) == (
+        1375, 31.75, 17.5, "logged", None)
+    assert prof.norm_request(dict(lat_ms=27.5))["e2e_ms"] == 27.5
+    assert prof.norm_request(dict(lat_ms=27.5))["extra"] is None
+    row = prof.norm_request(dict(line, e2e_ms=88, ttft_ms=11, itl_ms=9))
+    assert (row["e2e_ms"], row["ttft_ms"], row["tpot_ms"]) == (88, 11, 9)
+    assert prof.norm_request({"visible_ttft_dispatch_ms": 17, "wall_s": 9}) is None
+
+
+def test_request_alias_precedence():
+    # Each earlier field wins even when the lower-priority key was inserted first.
+    for column, fields in {
+        "ttft_ms": ("ttft_ms", "ttft_s", "ttft_us", "ttft_dispatch_ms", "ttft"),
+        "e2e_ms": ("e2e_ms", "latency_ms", "elapsed_ms", "lat_ms", "e2e_s", "latency_s",
+                   "lat_s", "elapsed_seconds", "elapsed_s", "e2e", "lat", "latency"),
+        "tpot_ms": ("tpot_ms", "itl_ms", "tpot_s", "itl_s", "mean_itl_ms"),
+    }.items():
+        for first, other in zip(fields, fields[1:]):
+            expected = prof.norm_request({first: 25.75})[column]
+            assert prof.norm_request({other: 8, first: 25.75})[column] == expected, (first, other)
+
+
+def test_request_alias_complete_skip_message():
+    import re
+    message = "no request lines with a latency metric (2 lines, 0 not JSON)"
+    assert prof._legacy_request_skip(message) is True
+    for word in re.finditer(r"[A-Za-z]+ ?", message):
+        partial = message[:word.start()] + message[word.end():]
+        assert prof._legacy_request_skip(partial) is False, partial
+    assert prof._legacy_request_skip(None) is False
+
+
+@pytest.mark.parametrize("bad_reason", [
+    "no request lines with a latency metric outside range",
+    "no request lines with a latency metric (1 lines,",
+    "no request lines with a latency metric (1 lines, 0 not JSON) extra",
+    "no request lines with a latency metric (x lines, 0 not JSON)",
+    "no request lines with a latency metric (1 lines, x not JSON)",
+])
+def test_request_alias_replay(store, tmp_path, bad_reason):
+    prefix = "traces/alias/"
+    raw = b'{"lat_s":1.25,"prompt_tokens":3}\n'
+    store.put([(prefix + name + "/requests.jsonl", data, None) for name, data in [
+        ("a", raw), ("b", raw), ("c", b'{"phase":"no latency"}\n'),
+        ("d", b'{"phase":"unrelated"}\n'), ("e", b'{"phase":"changed"}\n'),
+        ("f", b'{"phase":"exception"}\n'), ("g", b'{"phase":"partial reason"}\n'),
+        ("h", b'{"phase":"nested reason"}\n')]])
+    out = tmp_path / "replay"
+    journal = out / "_parts" / "journal.jsonl"
+    journal.parent.mkdir(parents=True)
+    items = prof.candidates(store.db, prefix, [])
+    assert len(items) == 8
+    reason = "no request lines with a latency metric (1 lines, 0 not JSON)"
+    with journal.open("w") as stream:
+        for i, (path, sha, _) in enumerate(items):
+            rec = dict(path=path, sha=sha, status="skipped", reason=reason, kind="requests")
+            if i == 0:
+                rec["reason"] = "no request lines with a latency metric (6119 lines, 10 not JSON)"
+            if i == 1:
+                rec["reason"] = "duplicate of " + items[0][0]
+            if i == 3:
+                rec["reason"] = "empty"
+            if i == 4:
+                rec["sha"] = "previous"
+            if i == 5:
+                rec["status"] = "error"
+            if i == 6:
+                rec["reason"] = bad_reason
+            if i == 7:
+                rec["reason"] = "unrelated: " + reason
+            print(json.dumps(rec), file=stream)
+
+    for _ in range(2):
+        result = prof.run(store, str(out), prefix=prefix, jobs=1)
+        assert (result["requests"], result["sources"]) == (1, 8)
+        entries = prof._read_journal(str(journal))
+        assert len(entries) == 10
+        by_path = {r["path"]: r for r in entries[8:]}
+        assert by_path[items[0][0]]["status"] == "ok"
+        assert by_path[items[2][0]]["request_aliases"] is True
+        table = pq.read_table(out / "requests.parquet")
+        assert table["e2e_ms"].to_pylist() == [1250.]
+        assert table["src"].to_pylist() == [items[0][0]]
+
+
+def test_request_alias_all_scales():
+    for column, scales in {
+        "ttft_ms": {1: ("ttft_ms", "ttft_dispatch_ms"), 1000: ("ttft_s", "ttft"), .001: ("ttft_us",)},
+        "e2e_ms": {1: ("e2e_ms", "latency_ms", "elapsed_ms", "lat_ms"),
+                   1000: ("e2e_s", "latency_s", "lat_s", "elapsed_seconds", "elapsed_s", "e2e", "lat", "latency")},
+        "tpot_ms": {1: ("tpot_ms", "itl_ms", "mean_itl_ms"), 1000: ("tpot_s", "itl_s")},
+    }.items():
+        for scale, fields in scales.items():
+            for field in fields:
+                row = prof.norm_request({field: 25.75})
+                assert row[column] == 25.75 * scale, field
+                assert row["extra"] is None, field
+
+
 def test_request_ms_epoch_start_becomes_seconds():
     r = prof.norm_request({"t_start": 1765500000123.0, "ttft_ms": 50.0})
     assert r["t_start"] == pytest.approx(1765500000.123)
@@ -379,6 +485,87 @@ def test_file_with_every_gpu_record_dropped_is_skipped_with_the_count(store, tmp
         ("skipped", "all 2 GPU records outside 0-60 s", 2), ("skipped", "all 4 GPU records outside 0-60 s", 4)]
 
 
+def test_request_cache(tmp_path, monkeypatch):
+    import hashlib
+    parts = tmp_path / "requests"
+    out = tmp_path / "requests.parquet"
+    stamp = tmp_path / "requests.parquet.stamp"
+    writes = []
+    concat = prof._concat
+    def counted(*args):
+        writes.append(args)
+        return concat(*args)
+    monkeypatch.setattr(prof, "_concat", counted)
+
+    def check(values, rebuild=True):
+        writes.clear()
+        assert prof._requests(str(parts), str(out)) == len(values)
+        assert writes == ([(str(parts), str(out), prof.REQUEST_SCHEMA)] if rebuild else [])
+        assert pq.read_table(out)["src"].to_pylist() == values
+        assert not (tmp_path / "requests.parquet.stamp.tmp").exists()
+
+    def put(name, value):
+        table = pa.Table.from_pylist([{"src": value}], schema=prof.REQUEST_SCHEMA)
+        pq.write_table(table, parts / name)
+
+    check([])
+    check([], False)
+    put("b.parquet", "two")
+    check(["two"])
+    put("a.parquet", "one")
+    check(["one", "two"])
+    (parts / "unfinished.tmp").write_bytes(b"partial")
+    check(["one", "two"], False)
+    def identity(path):
+        st = path.stat()
+        return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    files = [[name, identity(parts / name)] for name in ("a.parquet", "b.parquet")]
+    digest = hashlib.sha256(prof.REQUEST_SCHEMA.serialize())
+    digest.update(json.dumps([files, identity(out)]).encode())
+    assert stamp.read_text() == prof._request_stamp(str(parts), str(out)) == digest.hexdigest()
+    # A replacement with identical size and mtime is still a new file.
+    a = parts / "a.parquet"
+    before = a.stat()
+    put("replacement", "six")
+    os.utime(parts / "replacement", ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(parts / "replacement", a)
+    check(["six", "two"])
+    a.unlink()
+    check(["two"])
+    out.write_bytes(b"damaged")
+    check(["two"])
+    stamp.write_bytes(b"\xff")
+    check(["two"])
+    out.unlink()
+    check(["two"])
+    check(["two"], False)
+    monkeypatch.setattr(prof, "REQUEST_SCHEMA", prof.REQUEST_SCHEMA.append(pa.field("new", pa.string())))
+    check(["two"])
+    assert "new" in pq.read_schema(out).names
+
+
+def test_request_cache_ignores_interrupted_and_lookalike_parts(tmp_path, monkeypatch):
+    parts, out = tmp_path / "requests", tmp_path / "requests.parquet"
+    parts.mkdir()
+    for name in ("a.parquet", "b.parquet"):
+        pq.write_table(pa.Table.from_pylist([{"src": name}] * 2, schema=prof.REQUEST_SCHEMA), parts / name)
+    original = os.listdir
+    reverse = False
+    def listing(path):
+        items = original(path)
+        return sorted(items, reverse=reverse) if str(path) == str(parts) else items
+    monkeypatch.setattr(os, "listdir", listing)
+    assert prof._requests(str(parts), str(out)) == 4
+    def unexpected_concat(*args):
+        pytest.fail("invalidating unchanged request parts")
+    monkeypatch.setattr(prof, "_concat", unexpected_concat)
+    reverse = True
+    assert prof._requests(str(parts), str(out)) == 4
+    for name in ("unfinished.parquet.tmp", "notparquet", "c.PARQUET"):
+        (parts / name).write_bytes(b"partial")
+        assert prof._requests(str(parts), str(out)) == 4
+
+
 @pytest.mark.filterwarnings("error")
 def test_parse_requests_closes_its_file(tmp_path):
     import gc
@@ -388,3 +575,24 @@ def test_parse_requests_closes_its_file(tmp_path):
         got = []
         assert prof.parse_requests(str(p), prof.path_facts("traces/l/r/requests.jsonl"), got.extend) == (3, 3)
         gc.collect()
+
+
+def test_compressed_profile_names(store, tmp_path):
+    prefix = "traces/compressed/"
+    names = ["rank.trace.2.json.gz", "trace_worker.json.gz", "GPU_PROFILE.JSON.GZ"]
+    omitted = ["trace/output.json.gz", "profiler/other.json.gz", "trace_worker.json",
+               "trace_workerXjson.gz", "cold/trace_worker.json.gz"]
+    store.put([(prefix + name, gzip.compress(json.dumps(TORCH).encode() + b" " * i), None)
+               for i, name in enumerate(names + omitted)])
+    out = tmp_path / "profiles"
+    prof.run(store, str(out), prefix=prefix, exclude=[prefix + "cold/"], jobs=1, log=lambda m: None)
+    src = pq.read_table(out / "sources.parquet").to_pylist()
+    assert sorted(row["path"] for row in src) == sorted(prefix + name for name in names)
+    assert all(row["kind"] == "torch" and row["status"] == "ok" and row["rows_out"] > 0 for row in src)
+
+
+def test_compressed_profile_names_keep_existing_candidates(store):
+    prefix = "traces/legacy/"
+    names = ["kernel.csv", "requests.jsonl", "report.nsys-rep", "per_req.json.gz", "prof.json.gz"]
+    store.put([(prefix + name, b"sample", None) for name in names])
+    assert [p for p, _, _ in prof.candidates(store.db, prefix, [])] == sorted(prefix + name for name in names)

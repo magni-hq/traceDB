@@ -170,6 +170,7 @@ def live_summary(store) -> dict:
     R = got.get("registry")
     if R and R.get("rows"):
         rows = [x for x in R["rows"] if x.get("status") == "active"]
+        rows.sort(key=lambda x: (x.get("priority", float("inf")), x["lane"]))
         out["registry"] = {"source": src["registry"], "age": _age((R.get("meta") or {}).get("snapshot", "")),
                            "active": len(rows), "total": len(R["rows"]),
                            "lanes": [f"{x['lane']}: P{x.get('priority')} rsi={x.get('rsi')} {len(x.get('live') or [])}/"
@@ -177,7 +178,10 @@ def live_summary(store) -> dict:
                                      + (f", status {x['status_age_h']} h old{' STALE' if x.get('stale') else ''}"
                                         if x.get("status_age_h") is not None else ", no status line")
                                      + (f": {' '.join(str(x['status_head']).split())[:140]}" if x.get("status_head") else "")
-                                     for x in sorted(rows, key=lambda x: (x.get("priority", 9), x["lane"]))[:REGISTRY_ROWS]]}
+                                     for x in rows[:REGISTRY_ROWS]]}
+        # Bound the verbose status excerpts without dropping lower-priority active lanes.
+        out["registry"]["lanes"].extend(
+            f"{x['lane']}: P{x.get('priority', '?')} rsi={x.get('rsi', '?')}" for x in rows[REGISTRY_ROWS:])
     L = got.get("lanes")
     if L and "registry" not in out:
         out["lanes"] = {"source": src["lanes"], "age": _age(L.get("generated", "")),
@@ -296,13 +300,18 @@ def _nodes(rows) -> list:
     return [r for r in rows if isinstance(r.get("id"), str) and r.get("kind") != "hint"]
 
 
-def _rank(part: str, onto, ix, limit: int, timing: dict) -> tuple[list, str]:
+def _rank(part: str, onto, ix, limit: int, timing: dict, pool=None) -> tuple[list, str]:
     """Ranked candidates for one ask: ontology + full text fused, anchors applied, curated pages first."""
     words = content_words(part)
     q = " ".join(words)
-    t = time.time()
-    found = _nodes(onto.find(q, limit=limit * 2) if onto else [])
-    timing["find"] = round(timing.get("find", 0) + time.time() - t, 2)
+
+    def find():
+        started = time.time()
+        nodes = _nodes(onto.find(q, limit=limit * 2) if onto else [])
+        return nodes, time.time() - started
+
+    # The index only reads ontology term frequencies. Join before fusing either ranking.
+    pending = pool.submit(find) if pool is not None and onto and ix else None
     t = time.time()
     try:
         hits = ix.search(" ".join(text_terms(words, onto)), limit=limit * 3, per_file=1, snippets=True) if ix else []
@@ -310,6 +319,8 @@ def _rank(part: str, onto, ix, limit: int, timing: dict) -> tuple[list, str]:
         hits, timing["search_error"] = [], repr(e)[:200]
     timing["search"] = round(timing.get("search", 0) + time.time() - t, 2)
 
+    found, elapsed = pending.result() if pending is not None else find()
+    timing["find"] = round(timing.get("find", 0) + elapsed, 2)
     cand: dict[str, dict] = {}
 
     def slot(id_):
@@ -427,6 +438,35 @@ def facts_claims(store, question: str) -> dict | None:
         return {"error": f"{type(e).__name__}: {e}"[:300]}
 
 
+def prefer_complete_page(store, ranked, query, *, fallback=False):
+    """Promote a curated page only if its visible excerpt covers every substantial query word."""
+    words = {w.lower() for w in query.split() if len(w) >= 3}
+    pages = [c for c in ranked[:3] if c.get("readme") and c["id"].startswith(("ops/", "memory/"))]
+    if len(words) < 2 or len(pages) < 2 or pages[0] is not ranked[0]:
+        return None
+    requests = [(c["readme"], 0, PAGE_BUDGET) for c in pages]
+    # Each page has a single excerpt. The store clips the returned end
+    # offset to EOF, so short pages have a different key from the request.
+    data = {path: raw.decode("utf8", "replace") for (path, _, _), raw in
+            store.read_many(requests, max_bytes=-1).items()}
+    matches = []
+    for c in pages:
+        text = data[c["readme"]]
+        if all(re.search(r"(?<![a-z0-9_])" + re.escape(w) + r"(?![a-z0-9_])", text.lower()) for w in words):
+            matches.append((c, text))
+    if not matches:
+        if not fallback:
+            return None
+        leader = pages[0]
+        return {"id": leader["id"], "path": leader["readme"], "text": data[leader["readme"]]}
+    c, text = matches[0]
+    if c is not ranked[0]:
+        c, text = max(matches, key=lambda pair: len(words.intersection(pair[0]["id"].split("/")[-1].split("-"))))
+        ranked.remove(c)
+        ranked.insert(0, c)
+    return {"id": c["id"], "path": c["readme"], "text": text}
+
+
 def ask(store, question: str, limit: int = 8, page: bool = True, index_store=None) -> dict:
     from .index import IndexSet
     t0 = time.time()
@@ -452,9 +492,14 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         except Exception as e:
             ix, timing["search_error"] = None, repr(e)[:200]
         parts = split_parts(question)
+        # Historical decisions can mention state words without requesting a live report.
+        decision = len(parts) == 1 and re.fullmatch(
+            r"what did (?:we|you) decide (?:about|on) (.+)", question.strip(), re.I)
+        if decision:
+            parts = [decision.group(1)]
         lists, queries = [], []
         for part in parts:
-            r, q = _rank(part, onto, ix, limit, timing)
+            r, q = _rank(part, onto, ix, limit, timing, ex)
             lists.append(r); queries.append(q)
         extra = f_also.result()
         t = time.time()
@@ -481,14 +526,21 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         out["claims"] = claims
     if ix is not None and ix.skipped:
         timing["index_skipped_gens"] = len(ix.skipped)
-    if {w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS:
+    if not decision and {w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS:
         t = time.time()
         try:  # live state is an extra: a drifted status file must never cost the answer
             out["live"] = live_summary(store)
         except Exception as e:
             out["live"] = {"error": f"{type(e).__name__}: {e}"}
         timing["live"] = round(time.time() - t, 2)
-    if page:
+    if page and len(parts) == 1:
+        try:
+            complete = prefer_complete_page(store, ranked, q, fallback=True)
+        except Exception:  # one inaccessible page must not hide the others
+            complete = None
+        if complete:
+            out["page"] = complete
+    if page and "page" not in out:
         for c in ranked[:3]:  # inline the best hit that has a page: the answer is usually on it
             if c.get("readme"):
                 try:
@@ -520,6 +572,24 @@ def depth_pairs(question, claims):
     return [pair[k] for pair in groups.values() if pair.keys() >= set(request.groups()) for k in request.groups()]
 
 
+def measurement_excerpt(question, hits):
+    """Find a cited code or result excerpt with the requested quantity and context."""
+    quantities = set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?\s*(?:[a-zA-Z]+/s|[kKMGT]i?B|ms|seconds)\b",
+                                question))
+    if not quantities:
+        return None
+    words = set(re.findall(r"\b[a-z]\w{2,}", question.lower()))
+    for hit in hits:
+        if not hit.get("path", "").startswith(("code/", "results/")):
+            continue
+        text = re.sub(r"\[(\w+)\]", r"\1", hit.get("snippet", ""))
+        lower = text.lower()
+        if all(re.search(r"(?<![\w.])" + re.escape(q) + r"\b", text) for q in quantities):
+            if len(words.intersection(re.findall(r"\b[a-z]\w{2,}", lower))) >= 3:
+                return hit["path"], hit["snippet"]
+    return None
+
+
 def render(r: dict) -> str:
     L = [f"# ask: {r['question']}   (query: {r['query']}; {r['timing'].get('total')} s)"]
     if r["timing"].get("index_skipped_gens"):
@@ -549,6 +619,10 @@ def render(r: dict) -> str:
     if pairs:
         L += ["", "## Measured draft depths"]
         L += [f"- {row['text']}  ({row['src']})" for row in pairs]
+    evidence = measurement_excerpt(r["question"], r["hits"])
+    if evidence:
+        path, text = evidence
+        L += ["", f"## matching excerpt ({path})", "", text]
     p = r.get("page")
     if p:
         L += ["", f"## best page: {p['id']}   (tracedb get {p['path']})", "", p["text"].rstrip()]

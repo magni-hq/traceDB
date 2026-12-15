@@ -3,7 +3,7 @@
     python -m tracedb.prof --out DIR [--jobs N] [--prefix traces/] [--exclude P ...] [--store SPEC] [--cache-dir D]
 
 Sources (picked by path pattern, then confirmed by content):
-  torch   *trace.json*                  Chrome/torch profiler JSON (plain or .gz), streamed with ijson when available
+  torch   *trace.json*, *trace*.json.gz, *prof*.json.gz   Chrome/torch profiler JSON (plain or .gz), streamed with ijson when available
   nsys    *.nsys-rep, *nsys*.sqlite     reports are exported to SQLite with `nsys export` (--nsys or $TRACEDB_NSYS)
   csv     *kern*.csv, *cuda_gpu_kern*   nsys kernel summaries, rocprof kernel stats, ncu raw exports, per-step tables
   requests *request*.jsonl, *per_req*   one row per request from serving / benchmark client logs
@@ -466,6 +466,7 @@ def parse_csv(local: str, facts: dict) -> tuple[list[dict], dict]:
 
 # --------------------------------------------------------------------------------------------- requests
 _CONSUMED_SIMPLE = {
+    "lat_s", "lat_ms", "mean_itl_ms", "ttft_dispatch_ms",
     "ttft_ms", "ttft_s", "ttft_us", "ttft", "tpot_ms", "tpot_s", "itl_ms", "itl_s", "e2e_ms", "e2e_s", "e2e",
     "lat", "latency", "latency_s", "latency_ms", "elapsed_seconds", "elapsed_s", "elapsed_ms",
     "input_tokens", "input_len", "isl", "prompt_tokens", "prompt_len", "output_tokens", "output_len", "osl",
@@ -511,7 +512,7 @@ def norm_request(o) -> Optional[dict]:
     first = _get(o, "t_first_token", "first")
 
     ttft = None
-    for k, mul in (("ttft_ms", 1.0), ("ttft_s", 1e3), ("ttft_us", 1e-3)):
+    for k, mul in (("ttft_ms", 1.0), ("ttft_s", 1e3), ("ttft_us", 1e-3), ("ttft_dispatch_ms", 1.0)):
         v = _num(o.get(k))
         if v is not None:
             ttft = v * mul
@@ -522,7 +523,8 @@ def norm_request(o) -> Optional[dict]:
         ttft = (first - t_start) * 1e3
 
     e2e = None
-    for k, mul in (("e2e_ms", 1.0), ("latency_ms", 1.0), ("elapsed_ms", 1.0), ("e2e_s", 1e3), ("latency_s", 1e3),
+    for k, mul in (("e2e_ms", 1.0), ("latency_ms", 1.0), ("elapsed_ms", 1.0), ("lat_ms", 1.0),
+                   ("e2e_s", 1e3), ("latency_s", 1e3), ("lat_s", 1e3),
                    ("elapsed_seconds", 1e3), ("elapsed_s", 1e3), ("e2e", 1e3), ("lat", 1e3), ("latency", 1e3)):
         v = _num(o.get(k))
         if v is not None:
@@ -536,7 +538,7 @@ def norm_request(o) -> Optional[dict]:
                "tokens", "osl")
 
     tpot, tpot_src = None, None
-    for k, mul in (("tpot_ms", 1.0), ("itl_ms", 1.0), ("tpot_s", 1e3), ("itl_s", 1e3)):
+    for k, mul in (("tpot_ms", 1.0), ("itl_ms", 1.0), ("tpot_s", 1e3), ("itl_s", 1e3), ("mean_itl_ms", 1.0)):
         v = _num(o.get(k))
         if v is not None:
             tpot, tpot_src = v * mul, "logged"
@@ -571,6 +573,10 @@ def norm_request(o) -> Optional[dict]:
         ex = json.dumps({"truncated": True, "keys": sorted(extra)[:200]})
     return {"ttft_ms": ttft, "tpot_ms": tpot, "tpot_src": tpot_src, "e2e_ms": e2e, "input_tokens": inp,
             "output_tokens": out, "status": status, "ok": ok, "t_start": t_start, "extra": ex}
+
+
+def _legacy_request_skip(reason):
+    return re.fullmatch(r"no request lines with a latency metric \([0-9]+ lines, [0-9]+ not JSON\)", str(reason)) is not None
 
 
 def parse_requests(local: str, facts: dict, sink) -> tuple[int, int]:
@@ -681,6 +687,8 @@ def process_one(item: tuple) -> dict:
             _write_part(_part(parts, "kernels", sha), rows, KERNEL_SCHEMA)
             res["rows_out"] = len(rows)
     except Skip as e:
+        if kind == "requests":
+            res["request_aliases"] = True
         res.update(status="skipped", reason=str(e)[:300], rows_dropped=e.dropped)
     except subprocess.TimeoutExpired:
         res.update(status="error", reason="nsys export timed out")
@@ -695,12 +703,17 @@ def process_one(item: tuple) -> dict:
 # --------------------------------------------------------------------------------------------- orchestration
 def candidates(db, prefix: str, exclude: Iterable[str]) -> list[tuple[str, str, int]]:
     like = " OR ".join("path LIKE ?" for _ in CANDIDATE_LIKE)
-    q = "SELECT path, sha, size FROM entries WHERE path LIKE ? AND (%s)" % like
+    # Match compressed profiles on the basename only. The directory name
+    # "traces/" would otherwise match every gzip JSON object in the store.
+    q = ("SELECT path, sha, size, (%s) AS known FROM entries WHERE path LIKE ? "
+         "AND (known OR path LIKE '%%.json.gz')") % like
     pat = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     q = q.replace("path LIKE ? AND", "path LIKE ? ESCAPE '\\' AND", 1)
-    rows = db.execute(q, [pat] + CANDIDATE_LIKE).fetchall()
+    rows = db.execute(q, CANDIDATE_LIKE + [pat]).fetchall()
     ex = tuple(exclude)
-    return sorted((p, s, z) for p, s, z in rows if not (ex and p.startswith(ex)))
+    return sorted((p, s, z) for p, s, z, known in rows
+                  if (known or re.search("trace|prof", os.path.basename(p), re.I))
+                  and not p.startswith(ex))
 
 
 def _read_journal(path: str) -> list[dict]:
@@ -744,6 +757,36 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None) -> int:
     return n
 
 
+def _request_stamp(parts_dir: str, out: str) -> str:
+    """Identify the exact input and output files in this local, single-writer cache."""
+    def identity(path):
+        st = os.stat(path)
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    parts = sorted((name, identity(os.path.join(parts_dir, name))) for name in os.listdir(parts_dir)
+                   if name.endswith(".parquet"))
+    digest = hashlib.sha256(REQUEST_SCHEMA.serialize())
+    digest.update(json.dumps([parts, identity(out)]).encode())
+    return digest.hexdigest()
+
+
+def _requests(parts_dir: str, out: str) -> int:
+    """Skip recompression when only kernel traces or skipped inputs changed."""
+    os.makedirs(parts_dir, exist_ok=True)
+    stamp = out + ".stamp"
+    try:
+        with open(stamp, encoding="ascii") as f:
+            if f.read() == _request_stamp(parts_dir, out):
+                return pq.read_metadata(out).num_rows
+    except (OSError, ValueError):
+        pass  # absent, interrupted or unreadable cache
+    count = _concat(parts_dir, out, REQUEST_SCHEMA)
+    with open(stamp + ".tmp", "w", encoding="ascii") as f:
+        f.write(_request_stamp(parts_dir, out))
+    os.replace(stamp + ".tmp", stamp)
+    return count
+
+
 def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterable[str] = (),
         spec: Optional[str] = None, cache_dir: Optional[str] = None, name: Optional[str] = None,
         nsys: Optional[str] = None, limit: Optional[int] = None, log=print) -> dict:
@@ -758,7 +801,13 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     todo = []
     t0 = time.time()
     for path, sha, size in candidates(store.db, prefix, exclude):
-        if path in done:
+        prior = done.get(path)
+        if prior:
+            # Retry legacy no-latency skips once, preserving existing duplicate links.
+            if (prior["sha"] == sha and prior.get("status") == "skipped"
+                    and _legacy_request_skip(prior.get("reason"))
+                    and not prior.get("request_aliases")):
+                todo.append((path, sha, size, "requests"))
             continue
         if sha in seen_sha:
             done[path] = {"path": path, "kind": kind_of(path), "status": "skipped",
@@ -798,7 +847,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     shutil.rmtree(tmp, ignore_errors=True)
 
     nk = _concat(os.path.join(parts, "kernels"), os.path.join(out, "kernels.parquet"), KERNEL_SCHEMA, _reclass)
-    nr = _concat(os.path.join(parts, "requests"), os.path.join(out, "requests.parquet"), REQUEST_SCHEMA)
+    nr = _requests(os.path.join(parts, "requests"), os.path.join(out, "requests.parquet"))
     src = sorted(done.values(), key=lambda r: r["path"])
     pq.write_table(pa.Table.from_pylist([{f.name: r.get(f.name) for f in SOURCE_SCHEMA} for r in src],
                                         schema=SOURCE_SCHEMA), os.path.join(out, "sources.parquet"),

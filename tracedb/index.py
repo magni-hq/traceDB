@@ -269,6 +269,13 @@ def build_shard(args) -> dict:
     """Build one generation file from `rows` (already sorted). Runs in a worker process."""
     spec, cache_root, rows, out = args
     st = open_store(spec, cache_dir=cache_root) if cache_root else open_store(spec)
+    try:
+        return _build_shard(st, rows, out)
+    finally:
+        st.close()
+
+
+def _build_shard(st, rows, out):
     st.sync_if_stale(ttl=3600)
     w = GenWriter(out)
     t0 = time.time()
@@ -363,7 +370,8 @@ def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: lis
     gens = list((manifest or {}).get("gens", [])) if kind == "delta" else []
     first_new = len(gens)
     for r in res:
-        sha = hashlib.sha256(open(r["file"], "rb").read()).hexdigest()[:12]
+        with open(r["file"], "rb") as handle:
+            sha = hashlib.sha256(handle.read()).hexdigest()[:12]
         key = f"{PREFIX_KEY}g-{tag}-{sha}.sqlite"
         fkey = key[:-len(".sqlite")] + ".files"
         sub = ({p: s for p, s in state.items() if r["lo"] <= p <= r["hi"] and is_cold(p, cold) == bool(r.get("cold"))}
@@ -413,8 +421,9 @@ def build_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int
             "chunks": sum(r["chunks"] for r in res), "index_bytes": sum(r["bytes"] for r in res), "secs": round(time.time() - t0, 1)}
 
 
-def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 2, work=None) -> dict:
-    """Incremental: index only entries new/changed since the manifest, tombstone removed/changed ones. Falls back to full."""
+def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 2, work=None, small: int = 0) -> dict:
+    """Index changes since the manifest, or since the first delta when replacing
+    a tiered tail (small > 0). Tombstone removed/changed entries. Fall back to full."""
     dest = dest or src
     src.sync()
     man = _load_manifest(dest)
@@ -424,11 +433,21 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
     cd = digest(rows)
     if cd == man["catalog_digest"]:
         return {"mode": "noop", "entries": len(rows), "gens": len(man["gens"])}
+    if small:
+        # Diff against the bases and first delta. This replaces the tail in
+        # the same publish, including its tombstones, without exposing a
+        # third delta. Counts are relative to the retained generations.
+        jobs = 1
+        kinds = [g["kind"] for g in man["gens"]]
+        if "delta" in kinds:
+            man = dict(man, gens=man["gens"][:kinds.index("delta") + 1])
     state: dict = {}
     for g in man["gens"]:  # oldest first: a gen's tombstones remove older entries, then its own files are added
         for p in g.get("dead", ()):
             state.pop(p, None)
-        state.update(_load_state(dest, g))
+        # A sharded delta repeats the whole batch in every state file.
+        # A retained shard only covers its own inclusive path range.
+        state.update((p, sha) for p, sha in _load_state(dest, g).items() if g["lo"] <= p <= g["hi"])
     cur = {p: s for p, s, *_ in rows}
     gone = {p for p in state if p not in cur}
     changed = {p for p in cur if p in state and state[p] != cur[p]}
@@ -470,7 +489,9 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     if len(deltas) < min_deltas:
         return {"mode": "noop", "deltas": len(deltas)}
     start = nb
-    if small and len(deltas) >= 3 and sum(g["files"] for g in deltas[1:]) <= small:
+    if small and sum(g["files"] for g in deltas[1:]) <= small:
+        if len(deltas) <= 2:
+            return {"mode": "noop", "deltas": len(deltas)}
         start = nb + 1  # tiered: keep the big first delta
     deltas = gens[start:]
     owner: dict = {}  # path -> index of the generation holding its live copy
@@ -485,7 +506,10 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     t0 = time.time()
     work = _stage_dir(work)
     tag = "m%d" % int(time.time())
-    # one generation unless the fold is huge: the point of a merge is fewer generations per query
+    # A sharded first tier would count its second shard against the tail
+    # limit and trigger another full merge after even a tiny update.
+    if small:
+        jobs = 1
     res = _run_build(src.spec, os.path.dirname(src.dir), rows, jobs, work, tag, 4 * SHARD_MIN) if rows else []
     base_man = dict(man, gens=gens[:start])
     state = {q: sh for q, sh, *_ in rows}
@@ -767,7 +791,9 @@ class IndexSet:
             lo, hi, flo, fhi = (r[0] or 1), (r[1] or 0), r[2], r[3]
         out = []
         try:
-            rows = c.execute("SELECT rowid, rank FROM chunks WHERE chunks MATCH ? AND rowid BETWEEN ? AND ? ORDER BY rank LIMIT ?",
+            # Unary + preserves the FTS score but lets SQLite use its bounded LIMIT
+            # sorter instead of asking FTS5 to sort every match before the cutoff.
+            rows = c.execute("SELECT rowid, rank FROM chunks WHERE chunks MATCH ? AND rowid BETWEEN ? AND ? ORDER BY +rank LIMIT ?",
                              (q, lo, hi, n)).fetchall() if hi >= lo else []
             if rows:
                 meta = {}
@@ -778,7 +804,7 @@ class IndexSet:
                 out = [(sc, *meta[rid]) for rid, sc in rows if rid in meta]
             # identical chunks: files holding a copy of an indexed chunk score like the indexed one (restricted to the prefix's files)
             drows = rows if not prefix else c.execute(  # prefix: the indexed copy may live outside it
-                "SELECT rowid, rank FROM chunks WHERE chunks MATCH ? ORDER BY rank LIMIT ?", (q, n * _DUP_POOL_MULT)).fetchall()
+                "SELECT rowid, rank FROM chunks WHERE chunks MATCH ? ORDER BY +rank LIMIT ?", (q, n * _DUP_POOL_MULT)).fetchall()
         except Exception:
             return out
         if drows:

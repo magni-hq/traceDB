@@ -405,3 +405,112 @@ def test_relative_ontology_dirs_are_told_apart(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path / "b")
     A._load_onto()
     assert loads == [str(tmp_path / "a" / "onto"), str(tmp_path / "b" / "onto")]
+
+
+def test_complete_page_matches_whole_terms_and_preserves_other_ranks():
+    from unittest.mock import Mock
+    names = ["ops/guide", "memory/history", "ops/alpha", "ops/four"]
+    hits = [{"id": n, "readme": n + "/README.md"} for n in names]
+    keys = [(h["readme"], 0, 6000) for h in hits]
+    store = Mock()
+    store.read_many.return_value = dict(zip(keys, [b"xALPHA beta.2", b"Alpha beta.2!", b"alpha BETA.2", b"alpha beta.2"]))
+    run = lambda q: A.prefer_complete_page(store, hits, query=q)
+    assert run("alpha beta.2 xx") == {"id": names[2], "path": keys[2][0], "text": "alpha BETA.2"}
+    assert [h["id"] for h in hits] == [names[2], names[0], names[1], names[3]]
+    store.read_many.assert_called_once_with(keys[:3], max_bytes=-1)
+    assert run("alpha beta.2")["id"] == names[2]
+    assert run("Alpha BETA.2")["id"] == names[2]
+    assert run("alpha beta")["id"] == names[2]
+    assert run("alpha beta.20") is None
+    assert run("alp beta.2") is None
+    assert run("alpha betaX2") is None
+    assert run("alpha missing") is None
+    assert run("alpha alpha") is None
+
+
+def test_complete_page_requires_a_curated_winner_and_two_readmes():
+    from unittest.mock import Mock
+    store = Mock()
+    a = {"id": "ops/a", "readme": "a"}
+    b = {"id": "memory/b", "readme": "b"}
+    other = {"id": "results/c", "readme": "c"}
+    for hits in ([], [a], [a, other], [other, a, b], [a, {"id": "memory/b"}]):
+        assert A.prefer_complete_page(store, hits, "abc xyz") is None
+    store.read_many.assert_not_called()
+    store.read_many.return_value = {("a", 0, 6000): b"abc xyz", ("b", 0, 6000): b"abc xyz"}
+    assert A.prefer_complete_page(store, [a, b], "abc xyz")["id"] == "ops/a"
+    store.read_many.return_value[("a", 0, 6000)] = b"abc xyz1"
+    assert A.prefer_complete_page(store, [a, b], "abc xyz")["id"] == "memory/b"
+
+
+def test_complete_page_integration(monkeypatch):
+    from unittest.mock import Mock
+    store = Mock()
+    store.read_many.return_value = {("a", 0, 6000): b"hello", ("b", 0, 6000): b"first second"}
+    store.read.return_value = b"original"
+    for name in ("facts_numbers", "facts_claims", "also", "_load_onto"):
+        monkeypatch.setattr(A, name, lambda *args: None)
+    store.sync_if_stale.side_effect = OSError("no index")
+    def rank(part, *args):
+        return [{"id": "ops/a", "readme": "a"}, {"id": "memory/b", "readme": "b"}], part
+    monkeypatch.setattr(A, "_rank", rank)
+    result = A.ask(store, "first second")
+    assert result["hits"][0]["id"] == result["page"]["id"] == "memory/b"
+    assert result["page"]["text"] == "first second"
+    assert "page" not in A.ask(store, "first second", page=False)
+    assert A.ask(store, "what is first? what is second?")["page"]["text"] == "original"
+    assert store.read_many.call_count == 1
+    store.read_many.side_effect = OSError()
+    assert A.ask(store, "first second")["page"]["text"] == "original"
+    assert store.read_many.call_count == 2
+
+
+def test_complete_page_keeps_complete_leader_even_if_runner_up_has_better_slug():
+    from unittest.mock import Mock
+    store = Mock()
+    store.read_many.return_value = {("a", 0, 6000): b"abc xyz", ("b", 0, 6000): b"xyz abc"}
+    hits = [{"id": "ops/guide", "readme": "a"}, {"id": "ops/abc-xyz", "readme": "b"}]
+    assert A.prefer_complete_page(store, hits, "abc xyz")["id"] == "ops/guide"
+    assert hits[0]["id"] == "ops/guide"
+
+
+def test_complete_page_short_files(tmp_path, monkeypatch):
+    from importlib import import_module
+    module = import_module(A.__package__ + ".store")
+    store = module.open_store(str(tmp_path / "store"), cache_dir=str(tmp_path / "cache"))
+    try:
+        store.put([("a", b"first", {}), ("b", b"first second\xff", {})])
+        store.sync()
+        for name in ("facts_numbers", "facts_claims", "also", "_load_onto"):
+            monkeypatch.setattr(A, name, lambda *args: None)
+        def rank(part, *args):
+            return [{"id": "ops/a", "readme": "a"}, {"id": "memory/b", "readme": "b"}], part
+        monkeypatch.setattr(A, "_rank", rank)
+        def reread(*args, **kwargs):
+            pytest.fail("re-read an excerpt already returned by the batch")
+        monkeypatch.setattr(store, "read", reread)
+        monkeypatch.setattr(store, "sync_if_stale", lambda ttl: (_ for _ in ()).throw(OSError()))
+        result = A.ask(store, "first second")
+        assert result["hits"][0]["id"] == "memory/b"
+        assert result["page"] == {"id": "memory/b", "path": "b", "text": "first second\ufffd"}
+        miss = A.ask(store, "first third")
+        assert miss["hits"][0]["id"] == "ops/a"
+        assert miss["page"] == {"id": "ops/a", "path": "a", "text": "first"}
+    finally:
+        store.close()
+
+
+def test_render_pairs_then_cited_excerpt_before_page():
+    query = "Demo worker MTP 2 versus 1 at 12 tok/s"
+    rows = [dict(kind="measure", text=f"Demo worker MTP k={k} C8 = {rate} tok/s", src=f"sample-{k}")
+            for k, rate in [(1, 10), (2, 12)]]
+    hit = dict(path="results/example", snippet="Demo worker MTP [12] tok/s", id="results/example",
+               via=["text"], cmd="get")
+    output = A.render(dict(question=query, query=query, timing={}, hits=[hit],
+                           claims=dict(required=["demo", "worker"], rows=rows),
+                           page=dict(id="intro", path="intro.md", text="overview")))
+    expected = ("## Measured draft depths\n"
+                "- Demo worker MTP k=2 C8 = 12 tok/s  (sample-2)\n"
+                "- Demo worker MTP k=1 C8 = 10 tok/s  (sample-1)\n\n"
+                "## matching excerpt (results/example)\n\nDemo worker MTP [12] tok/s\n\n## best page")
+    assert expected in output
