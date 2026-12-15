@@ -507,14 +507,14 @@ def measurement_excerpt(question, hits):
                                 question))
     if not quantities:
         return None
-    words = set(re.findall(r"\b[a-z]\w{2,}\b", question.lower()))
+    words = set(re.findall(r"\b[a-z]\w{2,}", question.lower()))
     for hit in hits:
         if not hit.get("path", "").startswith(("code/", "results/")):
             continue
         text = re.sub(r"\[(\w+)\]", r"\1", hit.get("snippet", ""))
         lower = text.lower()
         if all(re.search(r"(?<![\w.])" + re.escape(q) + r"\b", text) for q in quantities):
-            if len(words.intersection(re.findall(r"\b[a-z]\w{2,}\b", lower))) >= 3:
+            if len(words.intersection(re.findall(r"\b[a-z]\w{2,}", lower))) >= 3:
                 return hit["path"], hit["snippet"]
     return None
 
