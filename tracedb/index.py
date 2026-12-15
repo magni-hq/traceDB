@@ -364,6 +364,24 @@ def is_cold(path: str, cold) -> bool:
     return any(path.startswith(c) for c in cold)
 
 
+def _seed_cache(dest, key, path, digest, original):
+    """Keep the closed build on the publishing host until the next prefetch prunes it."""
+    if os.environ.get("INDEX_CYCLE_CACHE") != "1":
+        return False
+    try:
+        entry = dest.locate(key)
+        # Never expose the local build if the stored bytes differ.
+        current = os.lstat(path)
+        if (entry and entry["sha"] == digest and os.path.samestat(original, current)
+                and current.st_ctime_ns == original.st_ctime_ns):
+            os.replace(path, os.path.join(dest.dir, "idx-" + digest[:16] + ".sqlite"))
+            return True
+    except OSError:
+        # Cross-device builds still use the normal prefetch path.
+        pass
+    return False
+
+
 def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: list, manifest, scope, cat_digest, cold=None):
     """cold: path prefixes left out of default search (manifest "cold"); a result with r["cold"] is a cold generation."""
     cold = list((manifest or {}).get("cold", []) if cold is None else cold)
@@ -371,8 +389,9 @@ def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: lis
     first_new = len(gens)
     for r in res:
         with open(r["file"], "rb") as handle:
-            sha = hashlib.sha256(handle.read()).hexdigest()[:12]
-        key = f"{PREFIX_KEY}g-{tag}-{sha}.sqlite"
+            original = os.fstat(handle.fileno())
+            sha = hashlib.sha256(handle.read()).hexdigest()
+        key = f"{PREFIX_KEY}g-{tag}-{sha[:12]}.sqlite"
         fkey = key[:-len(".sqlite")] + ".files"
         sub = ({p: s for p, s in state.items() if r["lo"] <= p <= r["hi"] and is_cold(p, cold) == bool(r.get("cold"))}
                if kind == "base" else state)
@@ -382,7 +401,8 @@ def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: lis
                      "chunks": r["chunks"], "bytes": r["bytes"], "dead": []})
         if r.get("cold"):
             gens[-1]["cold"] = True
-        os.remove(r["file"])
+        if not _seed_cache(dest, key, r["file"], sha, original):
+            os.remove(r["file"])
     if dead:  # on the FIRST new generation: a tombstone hides copies in older generations only, never this
         # publish's own other shards (on the last one it hid changed files re-indexed into an earlier shard)
         gens[first_new]["dead"] = sorted(set(gens[first_new].get("dead", [])) | set(dead))
