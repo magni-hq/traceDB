@@ -289,7 +289,7 @@ def test_depth_pairs():
     assert not A.depth_pairs(q, dict(data, rows=[b]))
     assert not A.depth_pairs(q, dict(data, rows=[a, dict(b, text=b["text"].replace("X1", "X1 rev"))]))
     assert A.depth_pairs(q, {"error": "offline"}) == []
-    for other in [d, row(1, unit="ms"), row(1, kind="run"), row(8), dict(b, text="Demo X1 MTP k=1")]:
+    for other in [d, row(1, unit="ms"), row(1, kind="run"), row(1, kind="lever:candidate"), row(8), dict(b, text="Demo X1 MTP k=1")]:
         assert not A.depth_pairs(q, dict(data, rows=[a, other]))
     assert not A.depth_pairs(q, dict(data, required=["demo", "x2"]))
     assert not A.depth_pairs(q, dict(data, rows=[a, b], required=["demo", "x1", "extra"]))
