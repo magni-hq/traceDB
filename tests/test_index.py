@@ -172,7 +172,8 @@ def test_prefetch_downloads_current_and_prunes_stale(tmp_path):
     st, work = mk(tmp_path)
     build_index(st, st, jobs=2, work=work)
     stale = os.path.join(st.dir, "idx-00000000deadbeef.sqlite")
-    open(stale, "wb").write(b"old generation")
+    with open(stale, "wb") as stream:
+        stream.write(b"old generation")
     r = prefetch(st)
     assert r["downloaded"] == r["gens"] >= 1 and not os.path.exists(stale)
     assert prefetch(st)["downloaded"] == 0                      # idempotent
