@@ -390,3 +390,13 @@ def test_excerpt_skip_lower_context_and_wrong_units():
     assert A.measurement_excerpt(q, [good, hit]) == ("code/a", good["snippet"])
     assert A.measurement_excerpt(q, [dict(good, snippet="worker peak throughput 120 Mb/s")]) is None
     assert A.measurement_excerpt(q, [dict(good, path="source/code/a")]) is None
+
+
+def test_excerpt_unit_and_context_boundaries():
+    q = "warm cache 5 seconds"
+    h = {"path": "results/one", "snippet": q}
+    assert A.measurement_excerpt(q, [h]) == ("results/one", q)
+    for wrong in ("warm cache x5 seconds", "warm cache .5 seconds", "warm cache 5 secondsExtra seconds",
+                  "1warm cache 5 seconds"):
+        assert A.measurement_excerpt(wrong, [h]) is None
+        assert A.measurement_excerpt(q, [dict(h, snippet=wrong)]) is None
