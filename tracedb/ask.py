@@ -438,21 +438,27 @@ def facts_claims(store, question: str) -> dict | None:
         return {"error": f"{type(e).__name__}: {e}"[:300]}
 
 
-def prefer_complete_page(store, ranked, query):
+def prefer_complete_page(store, ranked, query, *, fallback=False):
     """Promote a curated page only if its visible excerpt covers every substantial query word."""
     words = {w.lower() for w in query.split() if len(w) >= 3}
     pages = [c for c in ranked[:3] if c.get("readme") and c["id"].startswith(("ops/", "memory/"))]
     if len(words) < 2 or len(pages) < 2 or pages[0] is not ranked[0]:
         return None
     requests = [(c["readme"], 0, PAGE_BUDGET) for c in pages]
-    data = store.read_many(requests, max_bytes=-1)
+    # Each page has a single excerpt. The store clips the returned end
+    # offset to EOF, so short pages have a different key from the request.
+    data = {path: raw.decode("utf8", "replace") for (path, _, _), raw in
+            store.read_many(requests, max_bytes=-1).items()}
     matches = []
-    for c, key in zip(pages, requests):
-        text = data[key].decode("utf8", "replace")
+    for c in pages:
+        text = data[c["readme"]]
         if all(re.search(r"(?<![a-z0-9_])" + re.escape(w) + r"(?![a-z0-9_])", text.lower()) for w in words):
             matches.append((c, text))
     if not matches:
-        return None
+        if not fallback:
+            return None
+        leader = pages[0]
+        return {"id": leader["id"], "path": leader["readme"], "text": data[leader["readme"]]}
     c, text = matches[0]
     if c is not ranked[0]:
         c, text = max(matches, key=lambda pair: len(words.intersection(pair[0]["id"].split("/")[-1].split("-"))))
@@ -524,7 +530,7 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         timing["live"] = round(time.time() - t, 2)
     if page and len(parts) == 1:
         try:
-            complete = prefer_complete_page(store, ranked, q)
+            complete = prefer_complete_page(store, ranked, q, fallback=True)
         except Exception:  # one inaccessible page must not hide the others
             complete = None
         if complete:
