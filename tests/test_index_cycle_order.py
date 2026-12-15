@@ -29,7 +29,8 @@ def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, update_rc: int = 
     calls = tmp_path / "calls"
     priorities = tmp_path / "priorities"
     _stub(tools / "nice", f'echo "$1 $2 $4 $5" >> "{priorities}"\nshift 2\nexec "$@"')
-    log = f'echo "$*" >> "{calls}"'
+    argv = tmp_path / "argv"
+    log = f'echo "$*" >> "{calls}"\nprintf "%s|" "$@" >> "{argv}"'
     _stub(work / "venv" / "bin" / CLI,
           log + f'\n[ "$1 $2" = "index update" ] && exit {update_rc}\n[ "$1 $2" = "index merge" ] && exit {merge_rc}\nexit 0')
     _stub(work / "venv" / "bin" / "python", "exit 0")
@@ -47,6 +48,8 @@ def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, update_rc: int = 
     r = subprocess.run(["bash", str(tools / "index_cycle.sh")], env=env,
                        capture_output=True, text=True, timeout=60)
     lines = calls.read_text().splitlines()
+    assert argv.read_text() == (f"index|update|--jobs|{jobs or 8}|"
+                                f"index|merge|--min-deltas|3|--small|{small or 20000}|")
     assert priorities.read_text().splitlines()[0] == "-n 10 index update"
     assert lines[0] == f"index update --jobs {jobs or 8}"
     merges = [l for l in lines if l.startswith("index merge")]
@@ -72,7 +75,7 @@ def test_a_failed_merge_marks_the_cycle_failed(tmp_path):
 
 
 def test_the_small_tail_size_comes_from_the_env_when_set(tmp_path):
-    rc, steps, _ = _run(tmp_path, onto_due=False, small="500")
+    rc, steps, _ = _run(tmp_path, onto_due=False, small="500 600")
     assert (rc, steps) == (0, ["index update", "index merge"])
 
 
@@ -82,7 +85,7 @@ def test_update_error_keeps_failure_stamp_and_runs_due_ontology(tmp_path):
     assert (cyc / "last-fail").exists() and not (cyc / "last-ok").exists()
 
 
-@pytest.mark.parametrize("jobs", ["3", ""])
+@pytest.mark.parametrize("jobs", ["3", "", "1 2", "2 --prefix extra/"])
 def test_update_workers_accept_override_and_empty_default(tmp_path, jobs):
     rc, steps, _ = _run(tmp_path, onto_due=False, jobs=jobs)
     assert (rc, steps) == (0, ["index update", "index merge"])
