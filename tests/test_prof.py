@@ -315,7 +315,14 @@ def test_request_alias_precedence():
             assert prof.norm_request({other: 8, first: 25.75})[column] == expected, (first, other)
 
 
-def test_request_alias_replay(store, tmp_path):
+@pytest.mark.parametrize("bad_reason", [
+    "no request lines with a latency metric outside range",
+    "no request lines with a latency metric (1 lines,",
+    "no request lines with a latency metric (1 lines, 0 not JSON) extra",
+    "no request lines with a latency metric (x lines, 0 not JSON)",
+    "no request lines with a latency metric (1 lines, x not JSON)",
+])
+def test_request_alias_replay(store, tmp_path, bad_reason):
     prefix = "traces/alias/"
     raw = b'{"lat_s":1.25,"prompt_tokens":3}\n'
     store.put([(prefix + name + "/requests.jsonl", data, None) for name, data in [
@@ -332,6 +339,8 @@ def test_request_alias_replay(store, tmp_path):
     with journal.open("w") as stream:
         for i, (path, sha, _) in enumerate(items):
             rec = dict(path=path, sha=sha, status="skipped", reason=reason, kind="requests")
+            if i == 0:
+                rec["reason"] = "no request lines with a latency metric (6119 lines, 10 not JSON)"
             if i == 1:
                 rec["reason"] = "duplicate of " + items[0][0]
             if i == 3:
@@ -341,7 +350,7 @@ def test_request_alias_replay(store, tmp_path):
             if i == 5:
                 rec["status"] = "error"
             if i == 6:
-                rec["reason"] = "no request lines with a latency metric outside range"
+                rec["reason"] = bad_reason
             if i == 7:
                 rec["reason"] = "unrelated: " + reason
             print(json.dumps(rec), file=stream)

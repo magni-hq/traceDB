@@ -766,7 +766,8 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
         if prior:
             # Retry legacy no-latency skips once, preserving existing duplicate links.
             if (prior["sha"] == sha and prior.get("status") == "skipped"
-                    and str(prior.get("reason")).startswith("no request lines with a latency metric (")
+                    and re.fullmatch(r"no request lines with a latency metric \([0-9]+ lines, [0-9]+ not JSON\)",
+                                     str(prior.get("reason")))
                     and not prior.get("request_aliases")):
                 todo.append((path, sha, size, "requests"))
             continue
