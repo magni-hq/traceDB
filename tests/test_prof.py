@@ -726,3 +726,93 @@ def test_split_profiles_multiple_groups(split_sample):
         part.unlink()
     assert run() == [rows, kernels]
     assert run(exclude=["traces/job/rank."])[0] == rows[3:]
+
+
+def test_split_names():
+    for name in ("foo.trace.part00.json.gz", "rank.TRACE.PART000001.JSON.GZ"):
+        assert prof._SPLIT.fullmatch(name)
+    for field in ("trace", "part", "json", "gz", "00"):
+        assert not prof._SPLIT.fullmatch("foo.trace.part00.json.gz".replace(field, ""))
+    for short in ("0", "0000000", "0a"):
+        assert not prof._SPLIT.fullmatch(f"foo.trace.part{short}.json.gz")
+
+
+def test_split_profiles_member_cache(split_sample, tmp_path, monkeypatch):
+    st, _, out = split_sample
+    st.put(make_parts())
+    manifest = prof.candidates(st.db, "traces/", [])
+    read, calls, records = st.read_to_file, [], {}
+    def count(path, target):
+        calls.append(path)
+        read(path, target)
+    monkeypatch.setattr(st, "read_to_file", count)
+    def record(row):
+        records[row["path"]] = row
+    def check():
+        calls.clear()
+        prof._split_profiles(st, manifest[::-1], records.copy(), str(out), str(tmp_path), record, None)
+        assert calls == [p for p, _, _ in manifest]
+    check()
+    for p, _, _ in manifest:
+        records[p]["split"] = "old"
+        check()
+        del records[p]
+        check()
+    records[manifest[0][0]]["status"] = "error"
+    check()
+
+
+def test_split_skip_costs_and_errors(split_sample, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    st, _, out = split_sample
+    st.put(make_parts())
+    manifest = prof.candidates(st.db, "traces/", [])
+    for exc, status, reason, count in [(prof.Skip("invalid", 6), "skipped", "invalid", 6),
+                                       (OSError("read"), "error", "OSError", 0)]:
+        calls, records = [], []
+        def fail(path, target):
+            calls.append(path)
+            raise exc
+        monkeypatch.setattr(st, "read_to_file", fail)
+        clock = iter([1.125, 2.35956, 2.35956, 2.35956])
+        monkeypatch.setattr(prof, "time", SimpleNamespace(time=lambda: next(clock)))
+        prof._split_profiles(st, manifest, {}, str(out), str(tmp_path), records.append, None)
+        assert calls == [manifest[0][0]]
+        assert len(records) == len(manifest)
+        assert {(r["status"],r["reason"],r["rows_out"],r["rows_dropped"],r["seconds"])
+                for r in records} == {(status, reason, 0, count, 1.235)}
+
+
+def test_split_full_group_after_large_group_and_plain_log(split_sample):
+    st, run, _ = split_sample
+    st.put(make_parts() + [("traces/z.trace.part00.json.gz", gzip.compress(json.dumps(TORCH).encode()), None),
+                           ("traces/a/requests.jsonl", b'{"lat_s":2,"prompt_tokens":3}\n', None)])
+    rows, _ = run(limit=1)
+    assert [r["path"] for r in rows] == ["traces/z.trace.part00.json.gz"]
+    rows, _ = run()
+    assert len(rows) == 5
+    assert all(r["rows_dropped"] == 0 for r in rows)
+    assert [r["status"] for r in rows] == ["ok","ok","skipped","skipped","ok"]
+    assert rows[0]["kind"] == "requests" and rows[0]["rows_out"] == 1
+
+
+def test_split_invalid_magic(split_sample):
+    st, run, _ = split_sample
+    st.put([(SPLIT_PREFIX + "00.json.gz", b"invalid", None)])
+    rows, _ = run()
+    assert rows[0]["reason"] == "expected gzip trace part"
+
+
+def test_split_replay_preserves_ordinary_duplicate_owner(split_sample):
+    st, run, _ = split_sample
+    payload = b'{"lat_s":1.5,"output_tokens":20}\n'
+    skipped = b'{"phase":"warmup"}\n'
+    st.put(make_parts() + [("traces/a/requests.jsonl", payload, None),
+                           ("traces/b/requests.jsonl", payload, None),
+                           ("traces/c/requests.jsonl", skipped, None)])
+    run()
+    st.put([("traces/d/requests.jsonl", payload, None), ("traces/e/requests.jsonl", skipped, None)])
+    rows, _ = run()
+    reasons = {r["path"]: r["reason"] for r in rows}
+    assert reasons["traces/d/requests.jsonl"] == "duplicate of traces/a/requests.jsonl"
+    assert reasons["traces/e/requests.jsonl"] == "duplicate of traces/c/requests.jsonl"
