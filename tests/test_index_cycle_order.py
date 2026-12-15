@@ -29,7 +29,7 @@ def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, update_rc: int = 
     calls = tmp_path / "calls"
     log = f'echo "$*" >> "{calls}"'
     _stub(work / "venv" / "bin" / CLI,
-          log + f'\n[ "$1 $2" = "index merge" ] && exit {merge_rc}\n[ "$1 $2" = "index update" ] && exit {update_rc}\nexit 0')
+          '[ "$INDEX_CYCLE_CACHE" = 1 ] || exit 8\n' + log + f'\n[ "$1 $2" = "index merge" ] && exit {merge_rc}\n[ "$1 $2" = "index update" ] && exit {update_rc}\nexit 0')
     _stub(work / "venv" / "bin" / "python", "exit 0")
     _stub(tools / "rebuild_ontology.sh", f'echo ontology >> "{calls}"')
     cyc = work / "index-cycle"
