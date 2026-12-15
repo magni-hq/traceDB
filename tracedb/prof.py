@@ -810,18 +810,22 @@ def _split_profiles(store, manifest, done, parts, tmp, record, limit):
     for members in groups.values():
         members.sort()
         first = members[0][1]
-        current.update(p for _, p, _, _ in members)
+        paths = {p for _, p, _, _ in members}
         token = hashlib.sha256(json.dumps(members).encode()).hexdigest()
         target = _part(parts, "split", token)
         previous = [done.get(p, {}) for _, p, _, _ in members]
         if (all(r.get("split") == token for r in previous)
                 and previous[0].get("status") == "ok" and os.path.isfile(target)):
             active.append(target)
+            current.update(paths)
             continue
         if limit is not None:
             if limit < len(members):
                 continue
             limit -= len(members)
+        # A deferred group contributes no kernels, even if an earlier
+        # journal entry recorded success for the same paths.
+        current.update(paths)
         start = time.time()
         try:
             if [i for i, *_ in members] != list(range(len(members))):

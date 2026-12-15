@@ -645,6 +645,22 @@ def test_split_replay(split_sample, monkeypatch):
     assert rows != sources
 
 
+def test_split_deferred_rebuild_hides_old_sources(split_sample):
+    st, run, out = split_sample
+    st.put(make_parts())
+    original = run()
+    assert len(original[0]) == 3 and len(original[1]) == 1
+    assert run(limit=1) == original
+    assert run(limit=1, exclude=[SPLIT_PREFIX + "01"]) == [[], []]
+    for part in (out / "_parts/split").glob("*.parquet"):
+        part.unlink()
+    assert run(limit=1) == [[], []]
+    assert run(limit=3) == original
+    st.put(make_parts(8))
+    assert run(limit=1) == [[], []]
+    assert run(limit=3)[1][0]["total_us"] == 11
+
+
 def test_split_missing_and_repair(split_sample):
     st, run, _ = split_sample
     members = make_parts()
