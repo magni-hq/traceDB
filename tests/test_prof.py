@@ -315,6 +315,16 @@ def test_request_alias_precedence():
             assert prof.norm_request({other: 8, first: 25.75})[column] == expected, (first, other)
 
 
+def test_request_alias_complete_skip_message():
+    import re
+    message = "no request lines with a latency metric (2 lines, 0 not JSON)"
+    assert prof._legacy_request_skip(message) is True
+    for word in re.finditer(r"[A-Za-z]+ ?", message):
+        partial = message[:word.start()] + message[word.end():]
+        assert prof._legacy_request_skip(partial) is False, partial
+    assert prof._legacy_request_skip(None) is False
+
+
 @pytest.mark.parametrize("bad_reason", [
     "no request lines with a latency metric outside range",
     "no request lines with a latency metric (1 lines,",

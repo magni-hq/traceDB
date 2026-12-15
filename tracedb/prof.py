@@ -748,6 +748,10 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None) -> int:
     return n
 
 
+def _legacy_request_skip(reason):
+    return re.fullmatch(r"no request lines with a latency metric \([0-9]+ lines, [0-9]+ not JSON\)", str(reason)) is not None
+
+
 def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterable[str] = (),
         spec: Optional[str] = None, cache_dir: Optional[str] = None, name: Optional[str] = None,
         nsys: Optional[str] = None, limit: Optional[int] = None, log=print) -> dict:
@@ -766,8 +770,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
         if prior:
             # Retry legacy no-latency skips once, preserving existing duplicate links.
             if (prior["sha"] == sha and prior.get("status") == "skipped"
-                    and re.fullmatch(r"no request lines with a latency metric \([0-9]+ lines, [0-9]+ not JSON\)",
-                                     str(prior.get("reason")))
+                    and _legacy_request_skip(prior.get("reason"))
                     and not prior.get("request_aliases")):
                 todo.append((path, sha, size, "requests"))
             continue
