@@ -291,10 +291,10 @@ def claims_db(root: Path) -> Path | None:
 
 def measured_comparison(c, question, limit):
     """Look for direct, cited comparisons even when neither name is a model or chip."""
-    pair = re.search(r"\b([a-z][\w.-]*)\s+(?:vs\.?|versus)\s+([a-z][\w.-]*)", question.lower())
+    words = _tok(question)
+    pair = re.search(r"(?:^| )([a-z][\w.-]*) (?:vs|versus) ([a-z][\w.-]*)", " ".join(words))
     if not pair or limit < 1:
         return None
-    words = _tok(question)
     if "measured" not in words:
         return None
     generic = {"same", "model", "hardware", "on", "the", "measured", "vs", "versus"}
@@ -302,9 +302,17 @@ def measured_comparison(c, question, limit):
     if not set(pair.groups()) <= set(names) or pair[1] == pair[2]:
         return None
     match = " AND ".join([f'"{t}"' for t in names] + ['("vs" OR "versus")'])
-    rows = [{"kind": "measure", "text": text, "src": src} for text, src in c.execute(
-        "SELECT text, src FROM claims WHERE claims MATCH ? AND kind='measure' ORDER BY bm25(claims) LIMIT ?",
-        (match, limit))]
+    # Measurement text can include the engine version and precision before the comparison.
+    left, right = map(re.escape, pair.groups())
+    meta = r"(?: v?[0-9][\w.-]*)?(?: (?:bf16|fp16|fp8|fp32|int8|int4))?"
+    bound = re.compile(rf"(?:^| )(?:{left}{meta} (?:vs|versus) {right}|{right}{meta} (?:vs|versus) {left})(?: |$)")
+    rows = []
+    for text, src in c.execute(
+            "SELECT text, src FROM claims WHERE claims MATCH ? AND kind='measure' ORDER BY bm25(claims)", (match,)):
+        if bound.search(" ".join(_tok(text))):
+            rows.append({"kind": "measure", "text": text, "src": src})
+            if len(rows) == limit:
+                break
     if rows:
         return {"required": names, "match": match, "rows": rows, "comparison": rows[0]}
 

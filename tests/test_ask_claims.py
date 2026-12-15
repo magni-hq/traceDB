@@ -388,6 +388,7 @@ def test_measured_comparison(store, ask_modules):
     store.put([("facts/measurements/direct.parquet", _parquet([
         _m(engine="quick", levers=["vs Slow"], src_line=11, value=91.0),
         _m(engine="quick", levers=["versus slow"], src_line=12, value=92.0),
+        _m(engine="quick", levers=["vs third", "slow"], src_line=14, value=94.0),
         _m(engine="quick", levers=["slow"], src_line=13, value=93.0)]), {})])
     root = _root(store)
     query = "Quick vs Slow measured on the same hardware"
@@ -404,6 +405,9 @@ def test_measured_comparison(store, ask_modules):
     with closing(sqlite3.connect(facts.claims_db(root))) as db:
         direct = facts.measured_comparison
         db.execute("INSERT INTO claims VALUES ('quick vs slow', 'lever', 'fake')")
+        third = direct(db, "measured quick vs third.", 5)
+        assert third == direct(db, "measured quick vs third", 5)
+        assert [x["src"] for x in third["rows"]] == ["led/A.jsonl:14"]
         both = direct(db, "slow versus quick measured", 5)
         assert {x["src"] for x in both["rows"]} == {"led/A.jsonl:11", "led/A.jsonl:12"}
         assert both["comparison"] == both["rows"][0]
@@ -439,3 +443,23 @@ def test_measured_comparison_order_and_extra_terms(ask_modules):
         assert [row["src"] for row in result["rows"]] == ["a", "z"]
         assert result["comparison"]["src"] == "a"
         assert direct(db, "fast vs 9steady measured", 3) is None
+
+
+def test_measured_comparison_binds_both_sides_before_limiting(ask_modules):
+    import sqlite3
+    from contextlib import closing
+    _, facts = ask_modules
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE VIRTUAL TABLE claims USING fts5(text, kind UNINDEXED, src UNINDEXED)")
+        db.executemany("INSERT INTO claims VALUES (?, 'measure', ?)", [
+            ("rim vs other core", "wrong-right"),
+            ("rim other vs core", "wrong-left"),
+            ("rim vs core-v2 core", "suffix"),
+            ("rim pre-rim vs core", "prefix"),
+            ("chip core v2.1 bf16 vs. rim metric = 100", "reverse"),
+            ("chip rim fp16 versus core metric = 100", "forward"),
+        ])
+        for q in ("measured rim vs. core.", "measured core versus rim?"):
+            result = facts.measured_comparison(db, q, 2)
+            assert {r["src"] for r in result["rows"]} == {"reverse", "forward"}
+            assert facts.measured_comparison(db, q, 1)["rows"] == result["rows"][:1]
