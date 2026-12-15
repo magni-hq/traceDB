@@ -575,6 +575,10 @@ def norm_request(o) -> Optional[dict]:
             "output_tokens": out, "status": status, "ok": ok, "t_start": t_start, "extra": ex}
 
 
+def _legacy_request_skip(reason):
+    return re.fullmatch(r"no request lines with a latency metric \([0-9]+ lines, [0-9]+ not JSON\)", str(reason)) is not None
+
+
 def parse_requests(local: str, facts: dict, sink) -> tuple[int, int]:
     """Streams lines into sink(batch); returns (rows_out, rows_dropped)."""
     kept = dropped = bad = 0
@@ -746,10 +750,6 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None) -> int:
             n += rows
     os.replace(tmp, out)
     return n
-
-
-def _legacy_request_skip(reason):
-    return re.fullmatch(r"no request lines with a latency metric \([0-9]+ lines, [0-9]+ not JSON\)", str(reason)) is not None
 
 
 def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterable[str] = (),
