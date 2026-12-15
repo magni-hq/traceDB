@@ -288,6 +288,49 @@ def test_tiered_merge_folds_only_the_tail(tmp_path):
     assert update_index(st, st, jobs=1, work=work)["mode"] == "noop"
 
 
+@pytest.mark.parametrize("tags,small,keep", [
+    (["m1", "m1", "m1"], 2, None),
+    (["m1", "m1", "m1"], 0, 0),
+    (["m1", "m2", "m2", "d3"], 3, 1),
+    (["m1", "d2", "m1"], 2, 1),
+    (["m1", "m1", "d2"], 1, None),
+    (["m1", "m1", "m2", "d3"], 2, 2),
+    (["m1", "m1", "m1", "d2", "d3"], 2, 3),
+    (["m1", "m1", "d2", "d3"], 1, 0),
+    (["m1", "m1", "d2"], 0, 0),
+    (["d1", "d1", "d2"], 2, 1),
+    (["m1", "m1"], 2, 0),
+])
+def test_sharded_first_fold(tmp_path, monkeypatch, tags, small, keep):
+    from inspect import getmodule
+    from unittest.mock import Mock
+    ix = getmodule(merge_deltas)
+    st = Mock(dir=str(tmp_path))
+    gens = [dict(kind="base", key="base")]
+    for i, tag in enumerate(tags):
+        gens.append(dict(kind="delta", files=5 if tags == ["m1"] * 3 else 1, key=f"{ix.PREFIX_KEY}g-{tag}-{i}.sqlite", dead=[str(i)]))
+    man = dict(gens=gens, scope=[""], catalog_digest="digest")
+    monkeypatch.setattr(ix, "_load_manifest", lambda dst: man)
+    load = Mock(side_effect=lambda dst, g: [g["key"]])
+    monkeypatch.setattr(ix, "_load_state", load)
+    monkeypatch.setattr(ix, "catalog_rows", lambda *a: [(g["key"], "sha") for g in gens])
+    monkeypatch.setattr(ix, "_run_build", Mock(return_value=[{}]))
+    publish = Mock(return_value=dict(gens=[]))
+    monkeypatch.setattr(ix, "_publish", publish)
+    result = merge_deltas(st, work=str(tmp_path), small=small)
+    if keep is None:
+        assert result == {"mode": "noop", "deltas": len(tags)}
+        load.assert_not_called()
+        publish.assert_not_called()
+    else:
+        assert result["mode"] == ("merged-tail" if keep else "merged")
+        assert result["folded"] == len(tags) - keep
+        args = publish.call_args.args
+        assert args[6]["gens"] == gens[:1 + keep]
+        assert set(args[2]) == {g["key"] for g in gens[1 + keep:]}
+        assert args[5] == [str(i) for i in range(keep, len(tags))]
+
+
 def test_big_logs_index_head_and_tail_only(tmp_path, monkeypatch):
     import tracedb.index as I
     monkeypatch.setattr(I, "BIG_LOG", 1000)
