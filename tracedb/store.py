@@ -102,6 +102,17 @@ def _sha(b: bytes) -> str:
 
 # env name of a reader's wait for the catalog write lock (seconds) before it answers from the catalog it holds
 _READ_LOCK_WAIT = __name__.split(".")[0].upper() + "_READ_LOCK_WAIT"
+READ_LOCK_WAIT_S = 5.0
+
+
+def read_lock_wait() -> float:
+    """Seconds a reader waits for the catalog write lock (env, default READ_LOCK_WAIT_S). A value that is empty, not
+    a number, negative or nan falls back to the default, so a bad env never fails every read."""
+    try:
+        v = float(os.environ.get(_READ_LOCK_WAIT, READ_LOCK_WAIT_S))
+    except ValueError:
+        return READ_LOCK_WAIT_S
+    return v if v >= 0 else READ_LOCK_WAIT_S
 
 
 class _Rows(list):
@@ -206,7 +217,7 @@ class Store:
                 last = getattr(self, "_last_sync", 0)
             if time.time() - last < ttl:
                 return None
-        return self.sync(lock_wait=float(os.environ.get(_READ_LOCK_WAIT, 5)))
+        return self.sync(lock_wait=read_lock_wait())
 
     def sync(self, lock_wait: Optional[float] = None) -> dict:
         """Pull only segments we do not have. One HEAD GET when nothing changed.
@@ -227,11 +238,13 @@ class Store:
             except sqlite3.OperationalError as e:
                 # A reader (lock_wait set) whose catalog another process is writing, often a ~1M-row rebuild after a
                 # compaction, answers from the catalog it holds instead of queueing behind that write for minutes.
-                # A catalog never synced has nothing to answer from, so it waits like a writer.
-                if lock_wait is None or "locked" not in str(e) or not self.db.execute("SELECT 1 FROM segs LIMIT 1"):
+                if lock_wait is None or "locked" not in str(e):
                     raise
-                log.info("sync: catalog write lock busy for %.0f s, answering from the catalog held", lock_wait)
-                return {"segments": len(ids), "new": 0, "entries": self.count(), "behind": len(plan[1])}
+                if self.db.execute("SELECT 1 FROM segs LIMIT 1"):
+                    log.info("sync: catalog write lock busy for %.0f s, answering from the catalog held", lock_wait)
+                    return {"segments": len(ids), "new": 0, "entries": self.count(), "behind": len(plan[1])}
+                # A catalog never synced has nothing to answer from: wait the full busy timeout, like a writer.
+                self.db.begin_write(None)
             try:
                 plan = self._missing(ids)
                 if plan and plan[0]:
