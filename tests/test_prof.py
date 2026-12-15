@@ -383,17 +383,6 @@ def test_file_with_every_gpu_record_dropped_is_skipped_with_the_count(store, tmp
         ("skipped", "all 2 GPU records outside 0-60 s", 2), ("skipped", "all 4 GPU records outside 0-60 s", 4)]
 
 
-@pytest.mark.filterwarnings("error")
-def test_parse_requests_closes_its_file(tmp_path):
-    import gc
-    for name, data in (("requests.jsonl", REQS.encode()), ("requests.jsonl.gz", gzip.compress(REQS.encode()))):
-        p = tmp_path / name
-        p.write_bytes(data)
-        got = []
-        assert prof.parse_requests(str(p), prof.path_facts("traces/l/r/requests.jsonl"), got.extend) == (3, 3)
-        gc.collect()
-
-
 def test_request_cache(tmp_path, monkeypatch):
     import hashlib
     parts = tmp_path / "requests"
@@ -451,3 +440,36 @@ def test_request_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(prof, "REQUEST_SCHEMA", prof.REQUEST_SCHEMA.append(pa.field("new", pa.string())))
     check(["two"])
     assert "new" in pq.read_schema(out).names
+
+
+def test_request_cache_ignores_interrupted_and_lookalike_parts(tmp_path, monkeypatch):
+    parts, out = tmp_path / "requests", tmp_path / "requests.parquet"
+    parts.mkdir()
+    for name in ("a.parquet", "b.parquet"):
+        pq.write_table(pa.Table.from_pylist([{"src": name}] * 2, schema=prof.REQUEST_SCHEMA), parts / name)
+    original = os.listdir
+    reverse = False
+    def listing(path):
+        items = original(path)
+        return sorted(items, reverse=reverse) if str(path) == str(parts) else items
+    monkeypatch.setattr(os, "listdir", listing)
+    assert prof._requests(str(parts), str(out)) == 4
+    def unexpected_concat(*args):
+        pytest.fail("invalidating unchanged request parts")
+    monkeypatch.setattr(prof, "_concat", unexpected_concat)
+    reverse = True
+    assert prof._requests(str(parts), str(out)) == 4
+    for name in ("unfinished.parquet.tmp", "notparquet", "c.PARQUET"):
+        (parts / name).write_bytes(b"partial")
+        assert prof._requests(str(parts), str(out)) == 4
+
+
+@pytest.mark.filterwarnings("error")
+def test_parse_requests_closes_its_file(tmp_path):
+    import gc
+    for name, data in (("requests.jsonl", REQS.encode()), ("requests.jsonl.gz", gzip.compress(REQS.encode()))):
+        p = tmp_path / name
+        p.write_bytes(data)
+        got = []
+        assert prof.parse_requests(str(p), prof.path_facts("traces/l/r/requests.jsonl"), got.extend) == (3, 3)
+        gc.collect()
