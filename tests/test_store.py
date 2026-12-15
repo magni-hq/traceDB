@@ -308,3 +308,18 @@ def test_put_without_compact_never_merges_past_the_threshold(tmp_path, monkeypat
     st.put([("x/5", b"v5", None)])                                  # default still compacts
     assert len(json.loads(st.b.get("HEAD"))["segments"]) == 1
     assert [st.read(f"x/{i}") for i in range(6)] == [f"v{i}".encode() for i in range(6)]
+
+
+def test_sync_if_stale_skips_the_count(tmp_path, monkeypatch):
+    be = LocalBackend(tmp_path / "b")
+    a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b")
+    a.put([("one", b"1" * 1000, None)])
+    calls = []
+    real = Store.count
+    monkeypatch.setattr(Store, "count", lambda self: calls.append(1) or real(self))
+    assert "entries" not in b.sync_if_stale(ttl=0)            # applies a new segment, no count
+    assert b.read("one") == b"1" * 1000
+    assert "entries" not in b.sync_if_stale(ttl=0)            # nothing new, no count
+    assert calls == []
+    assert b.sync()["entries"] == 1 and calls == [1]          # plain sync() still reports it
