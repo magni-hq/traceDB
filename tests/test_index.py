@@ -443,7 +443,9 @@ def test_sharded_first_fold(tmp_path, monkeypatch, tags, small, keep):
         gens.append(dict(kind="delta", files=5 if tags == ["mt1"] * 3 else 1, key=f"{ix.PREFIX_KEY}g-{tag}-{i}.sqlite", dead=[str(i)]))
     man = dict(gens=gens, scope=[""], catalog_digest="digest")
     monkeypatch.setattr(ix, "_load_manifest", lambda dst: man)
-    load = Mock(side_effect=lambda dst, g: [g["key"]])
+    for gen in gens:
+        gen["lo"] = gen["hi"] = gen["key"]
+    load = Mock(side_effect=lambda dst, g: {g["key"]: "sha"})
     monkeypatch.setattr(ix, "_load_state", load)
     monkeypatch.setattr(ix, "catalog_rows", lambda *a: [(g["key"], "sha") for g in gens])
     monkeypatch.setattr(ix, "_run_build", Mock(return_value=[{}]))
