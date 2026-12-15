@@ -241,6 +241,14 @@ def claims_db(root: Path) -> Path | None:
     except ImportError:
         return None
     root = Path(root)
+    # A timed-out question can leave a builder running. Share its result
+    # across threads and processes by checking the current key under lock.
+    with (root / ".claims.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _claims_db_locked(root)
+
+
+def _claims_db_locked(root: Path) -> Path | None:
     state = root / ".shas.json"
     shas = json.loads(state.read_text()) if state.exists() else {}  # only the tables read: the manifest churns
     key = "v3:" + hashlib.sha256(json.dumps(sorted((k, v) for k, v in shas.items() if k.startswith(

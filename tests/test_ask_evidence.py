@@ -1,0 +1,62 @@
+import pytest
+from test_ask_serve import A
+
+
+def test_excerpt_render_cites_quantity_before_page():
+    h = {"path": "code/test/run.sh", "snippet": "Blue [worker] [240] [items]/s", "id": "code/test", "via": ["text"], "cmd": "get"}
+    r = {"question": "worker blue 240 items/s", "query": "x", "timing": {}, "hits": [h],
+         "page": {"id": "ops/docs", "path": "ops/docs/README.md", "text": "overview"}}
+    out = A.render(r)
+    assert out.index("matching excerpt (code/test/run.sh)") < out.index(h["snippet"]) < out.index("best page")
+
+
+def test_excerpt_measurement_matches_all_requested_quantities_and_whole_terms():
+    q = "peak cache 24 GiB and 12.5 ms"
+    h = {"path": "results/file", "snippet": "CACHE peak 12.5 ms and [24] GiB"}
+    for value in ("124 GiB", "0.24 GiB", "x24 GiB", "24 GiBs", "24 GB"):
+        assert A.measurement_excerpt(q, [dict(h, snippet=h["snippet"].replace("24] GiB", value).replace("[", ""))]) is None
+    assert A.measurement_excerpt(q, [dict(h, snippet="24 GiB 12.5 ms cache")]) is None
+    assert A.measurement_excerpt(q, [dict(h, snippet="peak cache 24 GiB")]) is None
+    assert A.measurement_excerpt(q, [dict(h, path="traces/log"), {}, {"path": "code/a"}]) is None
+    assert A.measurement_excerpt("cache peak and data", [h]) is None
+    assert A.measurement_excerpt(q, [{}, h]) == ("results/file", h["snippet"])
+
+
+def test_excerpt_skip_lower_context_and_wrong_units():
+    q = "peak worker throughput 120 MB/s"
+    hit = {"path": "code/a", "snippet": "[120] [MB]/s worker throughput"}
+    assert A.measurement_excerpt(q, [hit]) is None
+    good = dict(hit, snippet="Worker peak throughput 120 MB/s")
+    assert A.measurement_excerpt(q, [hit, good]) == ("code/a", good["snippet"])
+    assert A.measurement_excerpt(q, [good, hit]) == ("code/a", good["snippet"])
+    assert A.measurement_excerpt(q, [dict(good, snippet="worker peak throughput 120 Mb/s")]) is None
+    assert A.measurement_excerpt(q, [dict(good, path="source/code/a")]) is None
+
+
+def test_excerpt_unit_and_context_boundaries():
+    q = "warm cache 5 seconds"
+    h = {"path": "results/one", "snippet": q}
+    assert A.measurement_excerpt(q, [h]) == ("results/one", q)
+    for wrong in ("warm cache x5 seconds", "warm cache .5 seconds", "warm cache 5 secondsExtra seconds",
+                  "1warm cache 5 seconds"):
+        assert A.measurement_excerpt(wrong, [h]) is None
+        assert A.measurement_excerpt(q, [dict(h, snippet=wrong)]) is None
+
+
+@pytest.mark.parametrize("question", [
+    "Warm Cache 5 seconds", "warm cache 2.05 seconds", "warm cache 2.25 seconds",
+    "warm cache hit 5ms", "peak link speed 100 Gbit/s", "peak zone churn 50 zones/s",
+    "peak cache rate 50 accesses/s", "peak zone rate 50 Zops/s",
+    "peak link current 50 Amps/s", "peak cache size 24 GB",
+])
+def test_excerpt_retains_context_case_decimal_and_unit(question):
+    hit = {"path": "results/x", "snippet": question}
+    assert A.measurement_excerpt(question, [hit]) == ("results/x", question)
+
+
+def test_excerpt_three_matching_terms_and_unsupported_units():
+    for label in ("azure", "zebra"):
+        hit = {"path": "results/x", "snippet": f"{label} blue 5 seconds"}
+        assert A.measurement_excerpt(f"{label} blue cache 5 seconds", [hit]) == ("results/x", hit["snippet"])
+    for q in ("peak worker rate 52/s", "peak cache size 24 PiB"):
+        assert A.measurement_excerpt(q, [{"path": "results/x", "snippet": q}]) is None
