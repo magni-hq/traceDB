@@ -300,13 +300,18 @@ def _nodes(rows) -> list:
     return [r for r in rows if isinstance(r.get("id"), str) and r.get("kind") != "hint"]
 
 
-def _rank(part: str, onto, ix, limit: int, timing: dict) -> tuple[list, str]:
+def _rank(part: str, onto, ix, limit: int, timing: dict, pool=None) -> tuple[list, str]:
     """Ranked candidates for one ask: ontology + full text fused, anchors applied, curated pages first."""
     words = content_words(part)
     q = " ".join(words)
-    t = time.time()
-    found = _nodes(onto.find(q, limit=limit * 2) if onto else [])
-    timing["find"] = round(timing.get("find", 0) + time.time() - t, 2)
+
+    def find():
+        started = time.time()
+        nodes = _nodes(onto.find(q, limit=limit * 2) if onto else [])
+        return nodes, time.time() - started
+
+    # The index only reads ontology term frequencies. Join before fusing either ranking.
+    pending = pool.submit(find) if pool is not None and onto and ix else None
     t = time.time()
     try:
         hits = ix.search(" ".join(text_terms(words, onto)), limit=limit * 3, per_file=1, snippets=True) if ix else []
@@ -314,6 +319,8 @@ def _rank(part: str, onto, ix, limit: int, timing: dict) -> tuple[list, str]:
         hits, timing["search_error"] = [], repr(e)[:200]
     timing["search"] = round(timing.get("search", 0) + time.time() - t, 2)
 
+    found, elapsed = pending.result() if pending is not None else find()
+    timing["find"] = round(timing.get("find", 0) + elapsed, 2)
     cand: dict[str, dict] = {}
 
     def slot(id_):
@@ -458,7 +465,7 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         parts = split_parts(question)
         lists, queries = [], []
         for part in parts:
-            r, q = _rank(part, onto, ix, limit, timing)
+            r, q = _rank(part, onto, ix, limit, timing, ex)
             lists.append(r); queries.append(q)
         extra = f_also.result()
         t = time.time()
