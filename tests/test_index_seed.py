@@ -94,3 +94,26 @@ def test_seed_cache_cross_device(tmp_path, monkeypatch):
         assert os.path.exists(attempts[0])
     finally:
         st.close()
+
+
+def test_seed_cache_identity_and_result(tmp_path, monkeypatch):
+    import hashlib
+    import inspect
+    from types import SimpleNamespace
+
+    index = inspect.getmodule(build_index)
+    stage = tmp_path / "stage"
+    stage.write_bytes(b"abc")
+    digest = hashlib.sha256(stage.read_bytes()).hexdigest()
+    dest = SimpleNamespace(dir=tmp_path, locate=lambda key: {"sha": digest})
+    original = stage.stat()
+    monkeypatch.delenv("INDEX_CYCLE_CACHE", raising=False)
+    assert index._seed_cache(dest, "key", stage, digest, original) is False
+    monkeypatch.setenv("INDEX_CYCLE_CACHE", "1")
+    # Coarse clocks can give a replacement file the same change time.
+    other = SimpleNamespace(st_dev=original.st_dev, st_ino=original.st_ino + 1,
+                            st_ctime_ns=original.st_ctime_ns)
+    assert index._seed_cache(dest, "key", stage, digest, other) is False
+    assert stage.exists()
+    assert index._seed_cache(dest, "key", stage, digest, original) is True
+    assert not stage.exists()
