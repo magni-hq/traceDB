@@ -12,6 +12,8 @@ Tables written to DIR:
   kernels.parquet   one row per (source file, cat, kernel name), aggregated
   requests.parquet  one row per request line that carries at least one latency metric
   sources.parquet   one row per candidate file: status ok | skipped | error, with the reason
+    Host-only torch traces retain the longest Trace span in microseconds and counts of timed
+    Python and runtime calls. They remain skipped for kernel output.
 
 Units. Kernel times are microseconds. Request latencies are milliseconds: a key ending in _s is seconds, _ms is ms,
 _us is microseconds; the bare keys ttft, lat, latency, e2e and elapsed_seconds are seconds. A bare ttft above 1e6 is
@@ -72,6 +74,7 @@ SOURCE_SCHEMA = pa.schema([
     ("path", pa.string()), ("kind", pa.string()), ("status", pa.string()), ("reason", pa.string()),
     ("rows_out", pa.int64()), ("rows_dropped", pa.int64()), ("sha", pa.string()), ("size", pa.int64()),
     ("seconds", pa.float64()),
+    ("trace_max_us", pa.float64()), ("python_calls", pa.int64()), ("runtime_calls", pa.int64()),
 ])
 
 # --------------------------------------------------------------------------------------------- path facts
@@ -219,9 +222,10 @@ class KernelAgg:
 class Skip(Exception):
     """The file is not a source of this kind (reason in the message); dropped: records discarded before giving up."""
 
-    def __init__(self, reason: str, dropped: int = 0):
+    def __init__(self, reason: str, dropped: int = 0, *, summary=None):
         super().__init__(reason)
         self.dropped = dropped
+        self.summary = summary
 
 
 # --------------------------------------------------------------------------------------------- torch traces
@@ -286,13 +290,24 @@ def _torch_devices(local: str) -> list[str]:
 def parse_torch(local: str, facts: dict) -> tuple[list[dict], dict]:
     agg = KernelAgg()
     n = dropped = 0
+    trace_max = None
+    python_calls = 0
     try:
         for ev in _torch_events(local):
             n += 1
             if not isinstance(ev, dict) or ev.get("ph") != "X":
                 continue
-            cat = _cat(str(ev.get("cat", "")))
+            raw = ev.get("cat")
             dur = ev.get("dur")
+            if raw in ("Trace", "python_function"):
+                us = _num(dur)
+                if us is not None and us >= 0:
+                    if raw == "Trace":
+                        trace_max = max(trace_max or 0., us)
+                    else:
+                        python_calls += 1
+                continue
+            cat = _cat(str(raw))
             if cat is None or not isinstance(dur, (int, float)):
                 continue
             if cat != "cuda_runtime" and not 0 <= dur * 1e3 <= MAX_KERNEL_NS:
@@ -308,7 +323,13 @@ def parse_torch(local: str, facts: dict) -> tuple[list[dict], dict]:
     if not any(c != "cuda_runtime" for c, _ in agg.d):
         if dropped:
             raise Skip("all %d GPU records outside 0-60 s" % dropped, dropped)
-        raise Skip("no GPU kernel events" if n else "no trace events")
+        if not n:
+            raise Skip("no trace events")
+        # Only runtime events can remain here. Do not sum nested Python durations.
+        raise Skip("no GPU kernel events", summary={
+            "trace_max_us": trace_max, "python_calls": python_calls,
+            "runtime_calls": sum(v[0] for v in agg.d.values()),
+        })
     devs = _torch_devices(local)
     chip = next((c for c in map(chip_of, devs) if c), None)
     if chip:
@@ -687,6 +708,8 @@ def process_one(item: tuple) -> dict:
             _write_part(_part(parts, "kernels", sha), rows, KERNEL_SCHEMA)
             res["rows_out"] = len(rows)
     except Skip as e:
+        if e.summary is not None:
+            res.update(e.summary)
         if kind == "requests":
             res["request_aliases"] = True
         res.update(status="skipped", reason=str(e)[:300], rows_dropped=e.dropped)
@@ -808,6 +831,9 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
                     and _legacy_request_skip(prior.get("reason"))
                     and not prior.get("request_aliases")):
                 todo.append((path, sha, size, "requests"))
+            elif (prior["sha"] == sha and prior.get("status") == "skipped"
+                  and prior.get("reason") == "no GPU kernel events" and "python_calls" not in prior):
+                todo.append((path, sha, size, "torch"))
             continue
         if sha in seen_sha:
             done[path] = {"path": path, "kind": kind_of(path), "status": "skipped",
