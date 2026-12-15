@@ -269,6 +269,13 @@ def build_shard(args) -> dict:
     """Build one generation file from `rows` (already sorted). Runs in a worker process."""
     spec, cache_root, rows, out = args
     st = open_store(spec, cache_dir=cache_root) if cache_root else open_store(spec)
+    try:
+        return _build_shard(st, rows, out)
+    finally:
+        st.close()
+
+
+def _build_shard(st, rows, out):
     st.sync_if_stale(ttl=3600)
     w = GenWriter(out)
     t0 = time.time()
