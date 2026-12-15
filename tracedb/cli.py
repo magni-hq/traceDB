@@ -189,6 +189,9 @@ def main(argv=None):
         from .health import check
         rc, o = check(a.store, a.max_age_h); print(json.dumps(o, indent=1)); return rc
     st = open_store(a.store)
+    extra = []  # index / dest stores opened below: closed with st
+    def other(path):
+        extra.append(open_store(path)); return extra[-1]
     os.environ.setdefault("TRACEDB_SYNC_TTL", "0")
     out = lambda o: print(json.dumps(o) if a.json or not isinstance(o, str) else o)
     try:
@@ -264,7 +267,7 @@ def main(argv=None):
                 print(e, file=sys.stderr); return 2
         elif a.cmd == "ask":
             from .ask import ask, render
-            r = ask(st, " ".join(a.text), a.limit, not a.no_page, open_store(a.index_store) if a.index_store else None)
+            r = ask(st, " ".join(a.text), a.limit, not a.no_page, other(a.index_store) if a.index_store else None)
             try:
                 print(json.dumps(r) if a.json else render(r), flush=True)
             except BrokenPipeError:  # `tracedb ask ... | head`
@@ -275,7 +278,7 @@ def main(argv=None):
             from .index import IndexSet
             # search can be minutes stale (ontology-sync refreshes the catalog every 5 min): never pay a compaction here
             st.sync_if_stale(float(os.environ.get("TRACEDB_SEARCH_SYNC_TTL", 600)))
-            ist = open_store(a.index_store) if a.index_store else st
+            ist = other(a.index_store) if a.index_store else st
             if ist is not st:
                 ist.sync_if_stale()
             ix = IndexSet.open(ist, st)
@@ -302,7 +305,7 @@ def main(argv=None):
             out(SearchIndex.open(local).search(" ".join(a.text), a.prefix, a.limit, a.paths))
         elif a.cmd == "index":
             from .index import build_index, update_index, merge_deltas, prefetch, IndexSet
-            dest = open_store(a.dest_store) if a.dest_store else st
+            dest = other(a.dest_store) if a.dest_store else st
             pf = tuple(a.prefix or [""])
             if a.action == "build":
                 out(build_index(st, dest, pf, a.jobs, a.work, a.cold, a.hot_gens))
@@ -324,7 +327,8 @@ def main(argv=None):
     except NotFound as e:
         print(f"not found: {e}", file=sys.stderr); return 4
     finally:
-        st.close()  # the catalog connection and the fetch pool: an embedding caller (tests, tools) would leak them
+        for s in (*extra, st):
+            s.close()  # the catalog connection and the fetch pool: an embedding caller (tests, tools) would leak them
     return 0
 
 
