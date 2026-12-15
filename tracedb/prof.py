@@ -747,8 +747,8 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=()) -> 
             t = pq.read_table(f, schema=schema)
             # Older builds sometimes indexed a truncated first member alone.
             if fix is _reclass and f not in extra:
-                if any(_SPLIT.fullmatch(src) for src in t["src"].unique().to_pylist()):
-                    continue
+                t = t.filter(pa.array([not _SPLIT.fullmatch(src) for src in t["src"].to_pylist()],
+                                      type=pa.bool_()))
             buf.append(fix(t) if fix else t)
             rows += t.num_rows
             if rows >= 500000:
