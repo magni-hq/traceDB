@@ -498,3 +498,34 @@ def test_sync_if_stale_skips_the_count(tmp_path, monkeypatch):
     assert "entries" not in b.sync_if_stale(ttl=0)            # nothing new, no count
     assert calls == []
     assert b.sync(count=True)["entries"] == 1 and calls == [1]
+
+
+
+
+def test_close_serializes_catalog_and_drains_pending_work(st, monkeypatch):
+    conn, shutdown, observed = st.db._c, st._pool.shutdown, []
+
+    class Probe:
+        def close(self):
+            observed.append(("db", st.db._l._is_owned()))
+            conn.close()
+
+    def drain(wait=True, *, cancel_futures=False):
+        observed.append(("pool", wait, cancel_futures))
+        return shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(st.db, "_c", Probe())
+        mp.setattr(st._pool, "shutdown", drain)
+        st.close()
+    assert observed == [("pool", True, False), ("db", True)]
+
+
+def test_sync_reports_total_segments_after_incremental_pull(tmp_path):
+    backend = LocalBackend(tmp_path / "bucket")
+    a = Store(backend, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(backend, cache_dir=str(tmp_path / "cb"), name="b")
+    a.put([("first", b"1", None)])
+    assert b.sync() == {"segments": 1, "new": 1}
+    a.put([("second", b"2", None)])
+    assert b.sync() == {"segments": 2, "new": 1}
