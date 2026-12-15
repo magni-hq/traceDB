@@ -454,9 +454,9 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     the deltas carried moves to the new generation (it hides old copies in base generations).
     Not compare-and-swap, like update_index: if an update publishes meanwhile and this overwrites its manifest, the
     next update finds those files missing from the manifest's state and indexes them again.
-    small > 0 (tiered): while the deltas after the first one hold <= `small` files together, fold only those into one
-    generation and keep the first (big) delta: each cycle then re-indexes a few thousand files, not every delta file,
-    and the index stays at base + 2 deltas. Folding a tail is safe: its tombstones only hide older copies."""
+    small > 0 (tiered): while the deltas after the first merged batch hold <= `small` files together, fold only those into one
+    generation and keep all shards of the first fold: each cycle then re-indexes a few thousand files, not every delta file,
+    and the index stays at base + the first fold + a tail. Folding a tail is safe: its tombstones only hide older copies."""
     dest = dest or src
     src.sync()
     man = _load_manifest(dest)
@@ -470,8 +470,21 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     if len(deltas) < min_deltas:
         return {"mode": "noop", "deltas": len(deltas)}
     start = nb
-    if small and len(deltas) >= 3 and sum(g["files"] for g in deltas[1:]) <= small:
-        start = nb + 1  # tiered: keep the big first delta
+    if small and len(deltas) >= 3:
+        # A fold can emit several shards with the same merge tag. Counting
+        # shard two as fresh work repeatedly rebuilds the whole first fold.
+        first = deltas[0]["key"].rsplit("-", 1)[0]
+        keep = 1
+        if first.startswith(PREFIX_KEY + "g-m"):
+            for shard in deltas[1:]:
+                if shard["key"].rsplit("-", 1)[0] != first:
+                    break
+                keep += 1
+        tail = deltas[keep:]
+        if sum(g["files"] for g in tail) <= small:
+            if len(tail) < 2:
+                return {"mode": "noop", "deltas": len(deltas)}
+            start = nb + keep
     deltas = gens[start:]
     owner: dict = {}  # path -> index of the generation holding its live copy
     for i, g in enumerate(gens):
