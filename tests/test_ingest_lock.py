@@ -36,6 +36,8 @@ class IngestLock(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
                 p.wait()
+            if p.stdout is not None:
+                p.stdout.close()
 
     def holder(self, seconds):
         p = subprocess.Popen([sys.executable, "-c", HOLD_PY, self.lock, str(seconds)], stdout=subprocess.PIPE, text=True)
@@ -170,6 +172,76 @@ class IngestLock(unittest.TestCase):
                 "print(json.dumps(IL._blocking_wait(fd, 1, sys.argv[1])))")
         r = subprocess.run([sys.executable, "-c", code, self.lock], env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(json.loads(r.stdout), False, r.stderr)
+
+    def test_orphaned_lock_requires_granted_exclusive_flock_and_dead_pid(self):
+        import importlib
+        import io
+        from unittest.mock import patch
+        locks = importlib.import_module(PKG + ".ingest_lock")
+        Path(self.lock).touch()
+        target = os.stat(self.lock)
+        unrelated = os.stat(self.d)
+        record = b"lock: 1: FLOCK ADVISORY WRITE 123"
+        with patch.object(os, "listdir", return_value=["5", "6", "7"]), \
+                patch.object(os.path, "exists", side_effect=lambda p: p not in ("/proc/123", "/proc/0")):
+            for line, expected in [
+                (record, True), (record[:-3] + b"0", True), (record + b"0", False), (record[:-4], False),
+                (record[:-3] + b"?", False), (b"", False),
+                (record.replace(b"lock:", b"note:"), False),
+                (record.replace(b"WRITE", b"READ"), False),
+                (record.replace(b"FLOCK", b"POSIX"), False),
+                (record.replace(b"ADVISORY", b"OTHER"), False),
+                (record.replace(b"1:", b"1: ->"), False),
+            ]:
+                with self.subTest(line=line), \
+                        patch.object(os, "fstat", side_effect=[OSError(), unrelated, target]) as stat, \
+                        patch("builtins.open", return_value=io.BytesIO(b"pos: 0\n" + line)) as info:
+                    self.assertIs(locks._orphaned_lock(self.lock), expected)
+                    self.assertEqual(stat.call_count, 3)
+                    info.assert_called_once_with("/proc/self/fdinfo/7", "rb")
+        with patch.object(os, "listdir", side_effect=OSError()):
+            self.assertIs(locks._orphaned_lock(self.lock), False)
+
+    def test_orphan_rejected_before_open_or_wait(self):
+        import importlib
+        from unittest.mock import patch
+        locks = importlib.import_module(PKG + ".ingest_lock")
+        with patch.object(locks, "held_by_ancestor", return_value=False), \
+                patch.object(locks, "_orphaned_lock", return_value=True), \
+                patch.object(os, "open", side_effect=AssertionError("opened a second descriptor")), \
+                patch.object(locks, "_blocking_wait", side_effect=AssertionError("entered wait")):
+            for delay in (0, 3, None):
+                with self.subTest(delay=delay), self.assertRaisesRegex(locks.LockTimeout, "inherited"):
+                    locks.acquire(self.lock, wait_s=delay)
+
+    def test_inherited_dead_writer_fails_closed(self):
+        import importlib
+        locks = importlib.import_module(PKG + ".ingest_lock")
+        if not sys.platform.startswith("linux"):
+            self.skipTest("requires Linux fdinfo")
+        with open(self.lock, "w") as shared, open(self.lock, "r") as other:
+            fd = shared.fileno()
+            code = "import sys, fcntl; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)"
+            subprocess.run([sys.executable, "-c", code, str(fd)], pass_fds=[fd], check=True)
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                for delay in (0, 3):
+                    with self.assertRaisesRegex(locks.LockTimeout, "inherited from an exited writer"):
+                        locks.acquire(self.lock, wait_s=delay)
+                    with self.assertRaisesRegex(locks.LockTimeout, "inherited from an exited writer"):
+                        worker.submit(locks.acquire, self.lock, wait_s=delay).result(timeout=15)
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            other_path = self.lock + ".other"
+            os.close(locks.acquire(other_path, wait_s=0))
+            self.assertTrue(Path(other_path).exists())
+            fcntl.flock(shared, fcntl.LOCK_UN)
+            acquired = locks.acquire(self.lock, wait_s=0)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(acquired)
 
     def test_8_no_machine_path_in_the_module(self):  # this repository holds no machine path
         src = (ROOT / "tracedb" / "ingest_lock.py").read_text()
