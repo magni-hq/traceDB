@@ -155,9 +155,9 @@ def _live_fetch() -> tuple[dict, str]:
     return out, ("local" if here else f"ssh {LIVE_HOST}")
 
 
-def live_summary(store) -> dict:
+def live_summary(store, fetched=None) -> dict:
     import json as _j
-    got, how = _live_fetch()
+    got, how = _live_fetch() if fetched is None else fetched
     src = {k: f"live via {how}" for k in got}
     for k, path in LIVE.items():
         if k not in got:
@@ -471,9 +471,13 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         store.sync_if_stale(float(os.environ.get("TRACEDB_ASK_SYNC_TTL", 1800)))
         return IndexSet.open(index_store or store, store)
 
+    wants_live = bool({w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS)
     with ThreadPoolExecutor(3) as ex:
         f_ix = ex.submit(open_index)
         f_also = ex.submit(also, question)
+        # Only fetch the remote or local snapshot here. Store fallbacks must
+        # wait for the catalog sync and search to finish.
+        f_live = ex.submit(_live_fetch) if wants_live else None
         num_box: list = []  # own daemon thread: a pool's exit (and atexit) would join a slow numbers leg
         num_t = threading.Thread(target=lambda: num_box.append(facts_numbers(store, question)), daemon=True)
         cl_box: list = []  # its own thread: a slow numbers leg must not starve it
@@ -498,6 +502,14 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         num = num_box[0] if num_box else {"error": "timeout"}
         claims = cl_box[0] if cl_box else None  # past the wait (a cold build): none this time
         timing["numbers_wait"] = round(time.time() - t, 2)
+        if f_live is not None:
+            # Report the remaining live wait including any store fallbacks.
+            t = time.time()
+            try:
+                live = live_summary(store, f_live.result())
+            except Exception as e:
+                live = {"error": f"{type(e).__name__}: {e}"}
+            timing["live"] = round(time.time() - t, 2)
     ranked, seen = [], set()
     for i in range(limit):  # interleave the parts' rankings: each ask gets its best answers near the top
         for L in lists:
@@ -515,13 +527,8 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         out["claims"] = claims
     if ix is not None and ix.skipped:
         timing["index_skipped_gens"] = len(ix.skipped)
-    if {w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS:
-        t = time.time()
-        try:  # live state is an extra: a drifted status file must never cost the answer
-            out["live"] = live_summary(store)
-        except Exception as e:
-            out["live"] = {"error": f"{type(e).__name__}: {e}"}
-        timing["live"] = round(time.time() - t, 2)
+    if f_live is not None:
+        out["live"] = live
     if page and len(parts) == 1:
         try:
             complete = prefer_complete_page(store, ranked, q)
