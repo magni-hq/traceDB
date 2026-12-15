@@ -114,3 +114,58 @@ def test_registry_keeps_compact_overflow_in_priority_order(monkeypatch):
                             "a: P2 rsi=test", "b: P2 rsi=beta", "y: P10 rsi=?", "q: P? rsi=?"]
     output = ask.render({"question": "q", "query": "q", "timing": {}, "hits": [], "live": live})
     assert "q: P? rsi=?" in output
+
+
+def test_overlap_live_snapshot(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    started, ranked = threading.Event(), threading.Event()
+    store = Mock()
+    store.sync_if_stale.side_effect = OSError("no index")
+    for name in ("facts_numbers", "facts_claims", "also", "_load_onto"):
+        monkeypatch.setattr(ask, name, lambda *a: None)
+
+    def fetch():
+        started.set()
+        assert ranked.wait(5)
+        return {"stallwatch": _units()}, "local"
+
+    def rank(part, *args):
+        assert started.wait(5)
+        ranked.set()
+        return [], part
+
+    def fallback(*args, **kwargs):
+        assert ranked.is_set()
+        raise OSError("missing")
+
+    store.read.side_effect = fallback
+    monkeypatch.setattr(ask, "_rank", rank)
+    load = Mock(side_effect=fetch)
+    monkeypatch.setattr(ask, "_live_fetch", load)
+    ticks = iter([0, 1, 1, 1, 2, 3.4567, 6])
+    monkeypatch.setattr(ask, "time", SimpleNamespace(time=lambda: next(ticks)))
+    result = ask.ask(store, "Status?", page=False)
+    load.assert_called_once_with()
+    assert result["live"]["stallwatch"]["failed_units"] == ["b.service: failed", "org-sync status: already-sent"]
+    assert result["timing"]["live"] == 1.46
+    assert store.read.called
+
+
+def test_overlap_live_opt_in_and_error(monkeypatch):
+    from unittest.mock import Mock
+    store = Mock()
+    store.sync_if_stale.side_effect = OSError("no index")
+    for name in ("facts_numbers", "facts_claims", "also", "_load_onto"):
+        monkeypatch.setattr(ask, name, lambda *a: None)
+    monkeypatch.setattr(ask, "_rank", lambda part, *args: ([{"id": "example"}], part))
+    load = Mock(side_effect=ValueError("unavailable"))
+    monkeypatch.setattr(ask, "_live_fetch", load)
+    ordinary = ask.ask(store, "relive", page=False)
+    load.assert_not_called()
+    assert "live" not in ordinary and "live" not in ordinary["timing"]
+    result = ask.ask(store, "now", page=False)
+    assert result["live"] == {"error": "ValueError: unavailable"}
+    assert result["hits"] == [{"id": "example"}]
+    assert "live" in result["timing"]
