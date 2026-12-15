@@ -368,7 +368,7 @@ def test_complete_page_matches_whole_terms_and_preserves_other_ranks():
     keys = [(h["readme"], 0, 6000) for h in hits]
     store = Mock()
     store.read_many.return_value = dict(zip(keys, [b"xALPHA beta.2", b"Alpha beta.2!", b"alpha BETA.2", b"alpha beta.2"]))
-    run = lambda q: A.prefer_complete_page(store, hits, q)
+    run = lambda q: A.prefer_complete_page(store, hits, query=q)
     assert run("alpha beta.2 xx") == {"id": names[2], "path": keys[2][0], "text": "alpha BETA.2"}
     assert [h["id"] for h in hits] == [names[2], names[0], names[1], names[3]]
     store.read_many.assert_called_once_with(keys[:3], max_bytes=-1)
