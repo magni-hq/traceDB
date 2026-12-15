@@ -416,3 +416,12 @@ def test_complete_page_integration(monkeypatch):
     store.read_many.side_effect = OSError()
     assert A.ask(store, "first second")["page"]["text"] == "original"
     assert store.read_many.call_count == 2
+
+
+def test_complete_page_keeps_complete_leader_even_if_runner_up_has_better_slug():
+    from unittest.mock import Mock
+    store = Mock()
+    store.read_many.return_value = {("a", 0, 6000): b"abc xyz", ("b", 0, 6000): b"xyz abc"}
+    hits = [{"id": "ops/guide", "readme": "a"}, {"id": "ops/abc-xyz", "readme": "b"}]
+    assert A.prefer_complete_page(store, hits, "abc xyz")["id"] == "ops/guide"
+    assert hits[0]["id"] == "ops/guide"
