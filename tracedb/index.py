@@ -421,7 +421,7 @@ def build_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int
             "chunks": sum(r["chunks"] for r in res), "index_bytes": sum(r["bytes"] for r in res), "secs": round(time.time() - t0, 1)}
 
 
-def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 2, work=None) -> dict:
+def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 2, work=None, small: int = 0) -> dict:
     """Incremental: index only entries new/changed since the manifest, tombstone removed/changed ones. Falls back to full."""
     dest = dest or src
     src.sync()
@@ -432,6 +432,15 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
     cd = digest(rows)
     if cd == man["catalog_digest"]:
         return {"mode": "noop", "entries": len(rows), "gens": len(man["gens"])}
+    if small:
+        # Diff against the bases and first delta. This replaces the tail in
+        # the same publish, including its tombstones, without exposing a
+        # third delta. Counts are relative to the retained generations.
+        jobs = 1
+        for i, g in enumerate(man["gens"]):
+            if g["kind"] == "delta":
+                man = dict(man, gens=man["gens"][:i + 1])
+                break
     state: dict = {}
     for g in man["gens"]:  # oldest first: a gen's tombstones remove older entries, then its own files are added
         for p in g.get("dead", ()):
@@ -478,7 +487,9 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     if len(deltas) < min_deltas:
         return {"mode": "noop", "deltas": len(deltas)}
     start = nb
-    if small and len(deltas) >= 3 and sum(g["files"] for g in deltas[1:]) <= small:
+    if small and sum(g["files"] for g in deltas[1:]) <= small:
+        if len(deltas) <= 2:
+            return {"mode": "noop", "deltas": len(deltas)}
         start = nb + 1  # tiered: keep the big first delta
     deltas = gens[start:]
     owner: dict = {}  # path -> index of the generation holding its live copy

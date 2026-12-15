@@ -172,7 +172,8 @@ def test_prefetch_downloads_current_and_prunes_stale(tmp_path):
     st, work = mk(tmp_path)
     build_index(st, st, jobs=2, work=work)
     stale = os.path.join(st.dir, "idx-00000000deadbeef.sqlite")
-    open(stale, "wb").write(b"old generation")
+    with open(stale, "wb") as stream:
+        stream.write(b"old generation")
     r = prefetch(st)
     assert r["downloaded"] == r["gens"] >= 1 and not os.path.exists(stale)
     assert prefetch(st)["downloaded"] == 0                      # idempotent
@@ -262,6 +263,45 @@ def test_cold_prefix_left_out_of_default_search(tmp_path):
     assert build_index(st, st, jobs=1, work=work)["cold_gens"] == 1
 
 
+def test_replace_tail_before_publish(tmp_path, monkeypatch):
+    import sys
+    module = sys.modules[IndexSet.__module__]
+    build = module._run_build
+    def one(spec, cache, rows, jobs, *args):
+        assert jobs == 1
+        return build(spec, cache, rows, jobs, *args)
+
+    st, work = mk(tmp_path)
+    build_index(st, st, jobs=2, work=work)
+    monkeypatch.setattr(module, "_run_build", one)
+    def update():
+        result = update_index(st, jobs=8, work=work, small=2)
+        st.sync()
+        ix = IndexSet.open(st)
+        assert result["gens"] == len(ix.man["gens"]) <= 4
+        return ix
+
+    st.put([("repos/first.md", b"zebra", {})])
+    first = update().man["gens"]
+    assert len(first) == 3
+    st.put([("repos/x/README.md", b"otter", {}), ("repos/second.md", b"orca", {})])
+    ix = update()
+    assert len(ix.man["gens"]) == 4 and ix.man["gens"][:3] == first
+    assert merge_deltas(st, work=work, small=2)["mode"] == "noop"
+    st.delete(["repos/first.md", "repos/second.md"])
+    st.put([("repos/third.md", b"finch", {})])
+    ix = update()
+    assert ix.man["gens"][:3] == first
+    for q in ("zebra", "orca", "tenpct"):
+        assert ix.search(q, prefix="repos/") == [], (q, ix.man["gens"][-1]["dead"])
+    assert ix.search("otter") and ix.search("finch")
+    st.put([("repos/fourth.md", b"crow", {})])
+    ix = update()
+    assert ix.man["gens"][:3] == first
+    assert merge_deltas(st, work=work, small=2)["mode"] == "merged"
+    st.sync()
+    assert len(IndexSet.open(st).man["gens"]) == 3
+    assert update_index(st, work=work, small=2)["mode"] == "noop"
 def test_tiered_merge_folds_only_the_tail(tmp_path):
     st, work = mk(tmp_path)
     build_index(st, st, jobs=1, work=work)

@@ -13,7 +13,7 @@ exec 9>"$W/lock"; flock -n 9 || { echo "another index cycle is running"; exit 0;
 log() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
 fail=0
 log "index update"
-$T sync && nice -n 10 $T index update --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
+$T sync && nice -n 10 $T index update --small "${MERGE_SMALL:-20000}" --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
 LASTO=$W/last-ontology; NOW=$(date +%s)
 if [ ! -f "$LASTO" ] || [ $((NOW - $(cat "$LASTO"))) -gt "${ONTOLOGY_EVERY_S:-3600}" ]; then
   log "ontology rebuild"
@@ -22,8 +22,8 @@ if [ ! -f "$LASTO" ] || [ $((NOW - $(cat "$LASTO"))) -gt "${ONTOLOGY_EVERY_S:-36
 fi
 # merge runs last: a long fold (an hour on a loaded host) must not hold back the ontology rebuild, and a
 # timeout that kills the fold then loses only the fold, which the next cycle redoes.
-# every search opens every generation: keep base + 2 deltas. Each cycle folds the small tail of deltas (a few
+# every search opens every generation: keep base + 2 deltas. Each update replaces the small tail of deltas (a few
 # thousand files, seconds); once that tail passes MERGE_SMALL files every delta folds into one (bigger, rarer).
-nice -n 10 $T index merge --min-deltas 3 --small "${MERGE_SMALL:-20000}" || { log "index merge rc=$?"; fail=1; }
+nice -n 10 $T index merge --min-deltas 2 --small "${MERGE_SMALL:-20000}" || { log "index merge rc=$?"; fail=1; }
 rm -f "$W/last-ok" "$W/last-fail"; date -u +%FT%TZ > "$W/last-$( [ $fail = 0 ] && echo ok || echo fail )"
 log "done fail=$fail"; exit $fail
