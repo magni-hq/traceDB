@@ -172,7 +172,8 @@ def test_prefetch_downloads_current_and_prunes_stale(tmp_path):
     st, work = mk(tmp_path)
     build_index(st, st, jobs=2, work=work)
     stale = os.path.join(st.dir, "idx-00000000deadbeef.sqlite")
-    open(stale, "wb").write(b"old generation")
+    with open(stale, "wb") as f:
+        f.write(b"old generation")
     r = prefetch(st)
     assert r["downloaded"] == r["gens"] >= 1 and not os.path.exists(stale)
     assert prefetch(st)["downloaded"] == 0                      # idempotent
@@ -297,3 +298,71 @@ def test_big_logs_index_head_and_tail_only(tmp_path, monkeypatch):
     build_index(st, st, jobs=1, work=str(tmp_path / "w")); st.sync(); ix = IndexSet.open(st)
     assert ix.search("startmarker", limit=5) and ix.search("endmarker", limit=5)
     assert [h["path"] for h in ix.search("middlemarker", limit=5)] == ["traces/r/notes.md"]   # .log: head+tail only
+
+
+def test_catalog_digest_stream(tmp_path, monkeypatch):
+    from inspect import getmodule
+    from types import SimpleNamespace
+    import sqlite3
+    ix = getmodule(update_index)
+    monkeypatch.chdir(tmp_path)
+    from pathlib import Path
+    st = SimpleNamespace(dir=Path("catalog ?#"))
+    st.dir.mkdir()
+    path = st.dir / "catalog.sqlite"
+    with pytest.raises(sqlite3.OperationalError):
+        ix.catalog_digest(st)
+    assert not path.exists()
+    db = sqlite3.connect(path)
+    st.db = db
+    db.execute("CREATE TABLE entries (path TEXT PRIMARY KEY,sha TEXT,size INTEGER,meta TEXT)")
+    db.commit()
+    assert ix.catalog_digest(st) == (ix.digest([]), 0)
+    db.executemany("INSERT INTO entries VALUES (?,?,1,'{}')", [
+        ("docs/a", "a"), ("", "b"), ("docs/b", "c"), ("index/fts-old", "d"),
+        (ix.PREFIX_KEY + "manifest", "e"), (chr(0x10fffe), "f"), (chr(0x10ffff), "g")])
+    db.commit()
+    assert ix.catalog_digest(st, iter(["docs/", "docs/a"])) == (ix.digest([("docs/a", "a"), ("docs/b", "c")]), 2)
+    rows = ix.catalog_rows(st)
+    assert [p for p, *_ in rows] == ["", "docs/a", "docs/b", chr(0x10fffe)]
+    expected = ix.digest(rows)
+    monkeypatch.setattr(ix, "catalog_rows", lambda *a: pytest.fail("metadata loaded on unchanged catalog"))
+    reader = sqlite3.connect(path)
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", lambda *a, **kw: reader)
+        assert ix.catalog_digest(st) == (expected, 4)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        reader.execute("SELECT 1")
+    st.sync = lambda: None
+    monkeypatch.setattr(ix, "_load_manifest", lambda dst: dict(scope=[""], catalog_digest=expected, gens=[{}]))
+    assert update_index(st) == dict(mode="noop", entries=4, gens=1)
+    db.close()
+
+
+def test_catalog_digest_stream_changed_snapshot(tmp_path, monkeypatch):
+    from inspect import getmodule
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    ix = getmodule(update_index)
+    st = SimpleNamespace(sync=Mock(), spec="test", dir=str(tmp_path))
+    manifest = dict(scope=[], catalog_digest="old", gens=[])
+    monkeypatch.setattr(ix, "_load_manifest", lambda dst: manifest)
+    probe = Mock(return_value=("intermediate", 1))
+    monkeypatch.setattr(ix, "catalog_digest", probe)
+    rows = [("docs/new", "fresh", 42, "{}")]
+    catalog = Mock(return_value=rows)
+    monkeypatch.setattr(ix, "catalog_rows", catalog)
+    publish = Mock()
+    monkeypatch.setattr(ix, "_publish", publish)
+    monkeypatch.setattr(ix, "_run_build", Mock(return_value=[{"chunks": 1}]))
+    result = update_index(st, prefixes=iter(["docs/"]), work=str(tmp_path))
+    assert result["mode"] == "incremental"
+    probe.assert_called_once_with(st, ("docs/",))
+    catalog.assert_called_once_with(st, ("docs/",))
+    assert publish.call_args.args[-1] == ix.digest(rows)
+
+
+def test_catalog_digest_stream_existing_scope(tmp_path):
+    st, work = mk(tmp_path)
+    build_index(st, st, prefixes=("repos/",), jobs=1, work=work)
+    assert update_index(st, prefixes=("config/",), work=work) == {"mode": "noop", "entries": 2, "gens": 1}
