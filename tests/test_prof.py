@@ -439,3 +439,17 @@ def test_request_alias_replay(store, tmp_path):
         table = pq.read_table(out / "requests.parquet")
         assert table["e2e_ms"].to_pylist() == [1250.]
         assert table["src"].to_pylist() == [items[0][0]]
+
+
+def test_request_alias_all_scales():
+    for column, scales in {
+        "ttft_ms": {1: ("ttft_ms", "ttft_dispatch_ms"), 1000: ("ttft_s", "ttft"), .001: ("ttft_us",)},
+        "e2e_ms": {1: ("e2e_ms", "latency_ms", "elapsed_ms", "lat_ms"),
+                   1000: ("e2e_s", "latency_s", "lat_s", "elapsed_seconds", "elapsed_s", "e2e", "lat", "latency")},
+        "tpot_ms": {1: ("tpot_ms", "itl_ms", "mean_itl_ms"), 1000: ("tpot_s", "itl_s")},
+    }.items():
+        for scale, fields in scales.items():
+            for field in fields:
+                row = prof.norm_request({field: 25.75})
+                assert row[column] == 25.75 * scale, field
+                assert row["extra"] is None, field
