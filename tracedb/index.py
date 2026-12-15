@@ -20,6 +20,7 @@ Stdlib only; apsw is optional.
 """
 from __future__ import annotations
 import hashlib, json, os, re, sqlite3, threading, time, uuid, zlib
+from pathlib import Path
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 
@@ -363,7 +364,7 @@ def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: lis
     gens = list((manifest or {}).get("gens", [])) if kind == "delta" else []
     first_new = len(gens)
     for r in res:
-        sha = hashlib.sha256(open(r["file"], "rb").read()).hexdigest()[:12]
+        sha = hashlib.sha256(Path(r["file"]).read_bytes()).hexdigest()[:12]
         key = f"{PREFIX_KEY}g-{tag}-{sha}.sqlite"
         fkey = key[:-len(".sqlite")] + ".files"
         sub = ({p: s for p, s in state.items() if r["lo"] <= p <= r["hi"] and is_cold(p, cold) == bool(r.get("cold"))}
