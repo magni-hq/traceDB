@@ -32,7 +32,7 @@ if [ ! -f "$LASTO" ] || [ $((NOW - $(cat "$LASTO"))) -gt "${ONTOLOGY_EVERY_S:-36
   if DESCRIBE=$W/describe.json nice -n 10 bash "$TL/rebuild_ontology.sh"; then echo "$NOW" > "$LASTO"; else log "ontology rc=$?"; fail=1; fi
 fi
 exit "$fail"
-) || fail=1
+) || fail=$?
 if [ "${1:-}" = --ontology-only ]; then exit "$fail"; fi
 # merge runs last: a long fold (an hour on a loaded host) must not hold back the ontology rebuild, and a
 # timeout that kills the fold then loses only the fold, which the next cycle redoes.
