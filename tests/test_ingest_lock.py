@@ -36,6 +36,8 @@ class IngestLock(unittest.TestCase):
             if p.poll() is None:
                 p.kill()
                 p.wait()
+            if p.stdout is not None:
+                p.stdout.close()
 
     def holder(self, seconds):
         p = subprocess.Popen([sys.executable, "-c", HOLD_PY, self.lock, str(seconds)], stdout=subprocess.PIPE, text=True)
@@ -170,6 +172,22 @@ class IngestLock(unittest.TestCase):
                 "print(json.dumps(IL._blocking_wait(fd, 1, sys.argv[1])))")
         r = subprocess.run([sys.executable, "-c", code, self.lock], env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(json.loads(r.stdout), False, r.stderr)
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux fdinfo")
+    def test_inherited_dead_writer_fails_closed(self):
+        import importlib
+        locks = importlib.import_module(PKG + ".ingest_lock")
+        with open(self.lock, "w") as shared, open(self.lock, "r") as other:
+            fd = shared.fileno()
+            code = "import sys, fcntl; fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX)"
+            subprocess.run([sys.executable, "-c", code, str(fd)], pass_fds=[fd], check=True)
+            with self.assertRaisesRegex(locks.LockTimeout, "inherited from an exited writer"):
+                locks.acquire(self.lock, wait_s=0)
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.close(locks.acquire(self.lock + ".other", wait_s=0))
+            fcntl.flock(shared, fcntl.LOCK_UN)
+            os.close(locks.acquire(self.lock, wait_s=0))
 
     def test_8_no_machine_path_in_the_module(self):  # this repository holds no machine path
         src = (ROOT / "tracedb" / "ingest_lock.py").read_text()

@@ -11,7 +11,7 @@ an ancestor only if all of these are true:
 - that PID is in this process's live parent chain;
 - that PID has an open fd on the same inode right now.
 So a locker that exited (its PID dead, or reused by an unrelated process that happens to be an ancestor) is never taken
-for an ancestor: put waits, as for any other holder.
+for an ancestor. If we inherited the orphaned lock ourselves, fail closed immediately.
 """
 from __future__ import annotations
 
@@ -54,7 +54,8 @@ def holders(path: str) -> list[int]:
     """PIDs with a GRANTED flock on path's device + inode, from /proc/locks (lines with '->' are waiters)."""
     try:
         want = _key(os.stat(path))
-        lines = open("/proc/locks").read().splitlines()
+        with open("/proc/locks") as table:
+            lines = table.read().splitlines()
     except OSError:
         return []
     out = []
@@ -95,6 +96,32 @@ def held_by_ancestor(path: str, pid: int | None = None) -> bool:
     return any(h in anc and _has_fd_on(h, st) for h in holders(path))
 
 
+def _orphaned_lock(path: str) -> bool:
+    """An inherited open file description can keep a dead writer's flock alive.
+    Opening a second description and waiting on it would stall the entire queue.
+    A missing procfs hint must never grant access.
+    """
+    try:
+        target = os.stat(path)
+        names = os.listdir("/proc/self/fd")
+    except OSError:
+        return False
+    for name in names:
+        try:
+            if not os.path.samestat(target, os.fstat(int(name))):
+                continue
+            with open(f"/proc/self/fdinfo/{name}", "rb") as info:
+                for line in info:
+                    fields = line.split()
+                    if (len(fields) >= 6 and fields[0] == b"lock:"
+                            and fields[2:5] == [b"FLOCK", b"ADVISORY", b"WRITE"]
+                            and fields[5].isdigit() and not os.path.exists(f"/proc/{int(fields[5])}")):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
 class _Expired(Exception):
     pass
 
@@ -129,12 +156,14 @@ def _blocking_wait(fd: int, wait_s: float, path: str) -> bool:
 
 def acquire(path: str | None = None, wait_s: float | None = None):
     """-> an open fd holding the lock (close it to release), or None when no lock is configured or an ancestor holds it.
-    Raises LockTimeout after wait_s."""
+    Raises LockTimeout after wait_s or immediately for an inherited orphaned lock."""
     path = path if path is not None else (os.environ.get("TRACEDB_INGEST_LOCK") or "")
     if not path:
         return None
     if held_by_ancestor(path):
         return None
+    if _orphaned_lock(path):
+        raise LockTimeout(f"ingest lock {path} inherited from an exited writer")
     wait_s = float(wait_s if wait_s is not None else os.environ.get("TRACEDB_INGEST_LOCK_WAIT", "900"))
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
     if _blocking_wait(fd, wait_s, path):
