@@ -633,6 +633,20 @@ def test_a_long_term_next_to_a_digit_is_redacted(terms):
     assert r.text("Zorblaxian and xzorblax")[1] == 0
 
 
+
+def test_a_term_right_after_a_json_escape_is_redacted(terms):
+    terms.write_text("qzx\nZorblax\n")
+    r = redact.load()
+    # raw JSON text: the char before the term is the letter of the escape
+    assert r.text('{"o":"x\\nzorblax-mass-ro"}') == ('{"o":"x\\n' + alias("zorblax") + '-mass-ro"}', 1)
+    assert r.text('{"o":"x\\tZorblax y"}') == ('{"o":"x\\t' + alias("zorblax") + ' y"}', 1)
+    assert r.text('{"o":"x\\\\zorblax y"}')[1] == 1
+    assert r.text("dir: zorblax-mass-ro")[1] == 1
+    for e in ("r", "b", "f", "u00e9"):
+        assert r.text('"a\\' + e + 'Zorblax"')[1] == 1, e
+        assert r.text('"a\\' + e + 'qzx b"')[1] == 1, e   # short terms too
+    assert r.text("an xzorblax and qzxy")[1] == 0        # no new match inside a word
+
 def test_a_short_term_is_not_matched_next_to_a_digit(terms):
     terms.write_text("qzx\nZorblax\n")
     r = redact.load()
