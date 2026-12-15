@@ -100,6 +100,10 @@ def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+# env name of a reader's wait for the catalog write lock (seconds) before it answers from the catalog it holds
+_READ_LOCK_WAIT = __name__.split(".")[0].upper() + "_READ_LOCK_WAIT"
+
+
 class _Rows(list):
     def fetchone(self):
         return self[0] if self else None
@@ -136,13 +140,21 @@ class _DB:
         with self._l:
             self._c.rollback()
 
-    def begin_write(self):
-        """Take the catalog's write lock now (BEGIN IMMEDIATE), waiting up to the connection's busy timeout for
-        another process to finish its write. A pending implicit transaction is committed first."""
+    def begin_write(self, wait_s: Optional[float] = None):
+        """Take the catalog's write lock now (BEGIN IMMEDIATE), waiting up to the connection's busy timeout (or wait_s)
+        for another process to finish its write. A pending implicit transaction is committed first."""
         with self._l:
             if self._c.in_transaction:
                 self._c.commit()
-            self._c.execute("BEGIN IMMEDIATE")
+            if wait_s is None:
+                self._c.execute("BEGIN IMMEDIATE")
+                return
+            (prev,), = self._c.execute("PRAGMA busy_timeout").fetchall()
+            self._c.execute(f"PRAGMA busy_timeout={int(wait_s * 1000)}")
+            try:
+                self._c.execute("BEGIN IMMEDIATE")
+            finally:
+                self._c.execute(f"PRAGMA busy_timeout={int(prev)}")
 
 
 class Store:
@@ -194,9 +206,9 @@ class Store:
                 last = getattr(self, "_last_sync", 0)
             if time.time() - last < ttl:
                 return None
-        return self.sync()
+        return self.sync(lock_wait=float(os.environ.get(_READ_LOCK_WAIT, 5)))
 
-    def sync(self) -> dict:
+    def sync(self, lock_wait: Optional[float] = None) -> dict:
         """Pull only segments we do not have. One HEAD GET when nothing changed.
 
         Several processes share the catalog. Segments are downloaded and verified before the write lock is taken, and
@@ -210,7 +222,16 @@ class Store:
                 self._touch_stamp()
                 return {"segments": len(ids), "new": 0, "entries": self.count()}
             blobs = self._fetch_segments(plan[1])
-            self.db.begin_write()
+            try:
+                self.db.begin_write(lock_wait)
+            except sqlite3.OperationalError as e:
+                # A reader (lock_wait set) whose catalog another process is writing, often a ~1M-row rebuild after a
+                # compaction, answers from the catalog it holds instead of queueing behind that write for minutes.
+                # A catalog never synced has nothing to answer from, so it waits like a writer.
+                if lock_wait is None or "locked" not in str(e) or not self.db.execute("SELECT 1 FROM segs LIMIT 1"):
+                    raise
+                log.info("sync: catalog write lock busy for %.0f s, answering from the catalog held", lock_wait)
+                return {"segments": len(ids), "new": 0, "entries": self.count(), "behind": len(plan[1])}
             try:
                 plan = self._missing(ids)
                 if plan and plan[0]:
