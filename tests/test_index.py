@@ -172,7 +172,8 @@ def test_prefetch_downloads_current_and_prunes_stale(tmp_path):
     st, work = mk(tmp_path)
     build_index(st, st, jobs=2, work=work)
     stale = os.path.join(st.dir, "idx-00000000deadbeef.sqlite")
-    open(stale, "wb").write(b"old generation")
+    with open(stale, "wb") as f:
+        f.write(b"old generation")
     r = prefetch(st)
     assert r["downloaded"] == r["gens"] >= 1 and not os.path.exists(stale)
     assert prefetch(st)["downloaded"] == 0                      # idempotent
@@ -285,6 +286,20 @@ def test_tiered_merge_folds_only_the_tail(tmp_path):
     assert len(ix.man["gens"]) == 2 and ix.search("rhino")[0]["path"] == "traces/codex/n0.jsonl"
     assert ix.search("zebra") == []                                      # superseded copy stays hidden
     assert update_index(st, st, jobs=1, work=work)["mode"] == "noop"
+
+
+def test_sharded_first_fold_publish_key(tmp_path):
+    from inspect import getmodule
+    from unittest.mock import Mock
+    import hashlib
+    ix = getmodule(update_index)
+    shard = tmp_path / "chunk"
+    shard.write_bytes(b"example")
+    part = dict(file=str(shard), lo="", hi="", files=0, chunks=0, bytes=7)
+    result = ix._publish(Mock(), [part], {}, "unit", "base", [], None, [""], "abc")
+    expected = hashlib.sha256(b"example").hexdigest()[:12]
+    assert result["gens"][0]["key"] == f"{ix.PREFIX_KEY}g-unit-{expected}.sqlite"
+    assert not shard.exists()
 
 
 @pytest.mark.parametrize("tags,small,keep", [
