@@ -430,6 +430,10 @@ def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: lis
         # publish's own other shards (on the last one it hid changed files re-indexed into an earlier shard)
         gens[first_new]["dead"] = sorted(set(gens[first_new].get("dead", [])) | set(dead))
     man = {"v": 3, "built": time.time(), "scope": list(scope), "catalog_digest": cat_digest, "gens": gens}
+    # Folding generations republishes the same catalog snapshot. A slow
+    # merge must not make a stale snapshot look newly indexed.
+    if manifest is not None and manifest["catalog_digest"] == cat_digest:
+        man["built"] = manifest["built"]
     if cold:
         man["cold"] = cold
     dest.put([(MANIFEST, json.dumps(man).encode(), {"kind": "index-manifest"})])
