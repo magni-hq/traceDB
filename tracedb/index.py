@@ -364,6 +364,19 @@ def is_cold(path: str, cold) -> bool:
     return any(path.startswith(c) for c in cold)
 
 
+def _cache_published(dest, key, shard, digest):
+    """Keep large local generations ready before exposing a new manifest."""
+    if shard["bytes"] <= 64 << 20:
+        return
+    entry = dest.locate(key)
+    if entry and entry["sha"] == digest:
+        try:
+            os.link(shard["file"], os.path.join(dest.dir, "idx-" + digest[:16] + ".sqlite"))
+        except OSError:
+            # Already cached or different filesystems: normal prefetch still works.
+            pass
+
+
 def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: list, manifest, scope, cat_digest, cold=None):
     """cold: path prefixes left out of default search (manifest "cold"); a result with r["cold"] is a cold generation."""
     cold = list((manifest or {}).get("cold", []) if cold is None else cold)
@@ -371,8 +384,8 @@ def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: lis
     first_new = len(gens)
     for r in res:
         with open(r["file"], "rb") as handle:
-            sha = hashlib.sha256(handle.read()).hexdigest()[:12]
-        key = f"{PREFIX_KEY}g-{tag}-{sha}.sqlite"
+            sha = hashlib.sha256(handle.read()).hexdigest()
+        key = f"{PREFIX_KEY}g-{tag}-{sha[:12]}.sqlite"
         fkey = key[:-len(".sqlite")] + ".files"
         sub = ({p: s for p, s in state.items() if r["lo"] <= p <= r["hi"] and is_cold(p, cold) == bool(r.get("cold"))}
                if kind == "base" else state)
@@ -382,6 +395,7 @@ def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: lis
                      "chunks": r["chunks"], "bytes": r["bytes"], "dead": []})
         if r.get("cold"):
             gens[-1]["cold"] = True
+        _cache_published(dest, key, r, sha)
         os.remove(r["file"])
     if dead:  # on the FIRST new generation: a tombstone hides copies in older generations only, never this
         # publish's own other shards (on the last one it hid changed files re-indexed into an earlier shard)
