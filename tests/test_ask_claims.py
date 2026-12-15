@@ -411,3 +411,10 @@ def test_measured_comparison(store, ask_modules):
         assert direct(db, query, -1) is None
         for other in ["quick vs slow", "quick slow measured", "quick vs quick measured slow", "quick vs hardware measured slow", query + " other"]:
             assert direct(db, other, 5) is None
+        assert direct(db, "measured quick  slow", 5) is None
+        assert direct(db, "hardware vs slow measured quick", 5) is None
+        db.execute("INSERT INTO claims VALUES ('9quick vs slow quick', 'measure', 'numeric')")
+        assert direct(db, "9quick vs slow measured quick", 5) is None
+    # Disabled searches must skip the database entirely.
+    assert direct(db, query, 0) is None
+    assert "Reported comparison" not in ask.render(dict(question=query, query=query, timing={}, hits=[]))
