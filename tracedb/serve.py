@@ -121,8 +121,15 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             return {"error": "settings differ"}
         from .ask import ask, render
         t = time.time()
-        with self.lock:
+        # A stalled query must not hold every client behind it. Refuse
+        # before starting work so the existing local fallback runs once.
+        if not self.lock.acquire(timeout=2.0):
+            print("ask-serve: queue timeout", file=self.log, flush=True)
+            return {"error": "busy"}
+        try:
             r = ask(self.st, str(req["text"]), int(req.get("limit", 8)), bool(req.get("page", True)))
+        finally:
+            self.lock.release()
         print(f"ask-serve: {time.time() - t:.2f}s", file=self.log, flush=True)
         return {"out": json.dumps(r) if req.get("json") else render(r)}
 
