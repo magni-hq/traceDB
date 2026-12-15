@@ -107,12 +107,19 @@ def test_ask_renders_claims(store, monkeypatch):
 
 
 def test_ask_has_claims_even_when_numbers_is_slow(store, monkeypatch):
-    import time
+    import threading
     from tracedb import ask, facts
     facts.claims_db(_root(store))                                                # warm, as the timer does
     monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "1")
-    monkeypatch.setattr(ask, "facts_numbers", lambda st, q: time.sleep(20) or None)
-    r = ask.ask(store, "zeta-9b q900 draft depth")
+    release = threading.Event()
+    monkeypatch.setattr(ask, "_load_onto", lambda: None)
+    monkeypatch.setattr(ask, "also", lambda question: [])
+    monkeypatch.setattr(ask, "_rank", lambda part, *_: ([], part))
+    monkeypatch.setattr(ask, "facts_numbers", lambda st, q: release.wait(20) and None)
+    try:
+        r = ask.ask(store, "zeta-9b q900 draft depth")
+    finally:
+        release.set()
     assert r["numbers"] == {"error": "timeout"}
     assert r["claims"]["rows"][0]["src"] == "levers/zeta.json"
     assert "## claims" in ask.render(r)
