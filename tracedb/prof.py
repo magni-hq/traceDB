@@ -746,8 +746,9 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=()) -> 
         for f in files:
             t = pq.read_table(f, schema=schema)
             # Older builds sometimes indexed a truncated first member alone.
-            if fix is _reclass and f not in extra and t.num_rows and _SPLIT.fullmatch(t["src"][0].as_py()):
-                continue
+            if fix is _reclass and f not in extra:
+                if any(_SPLIT.fullmatch(src) for src in t["src"].unique().to_pylist()):
+                    continue
             buf.append(fix(t) if fix else t)
             rows += t.num_rows
             if rows >= 500000:
@@ -836,7 +837,7 @@ def _split_profiles(store, manifest, done, parts, tmp, record, limit):
                             if f.read(2) != b"\x1f\x8b":
                                 raise Skip("expected gzip trace part")
                             f.seek(0)
-                            for buf in iter(lambda: f.read(1 << 20), b""):
+                            for buf in iter(lambda: f.read(shutil.COPY_BUFSIZE), b""):
                                 digest.update(buf)
                                 out.write(buf)
                         if digest.hexdigest() != sha or os.path.getsize(piece) != size:
@@ -879,8 +880,9 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     t0 = time.time()
     manifest = candidates(store.db, prefix, exclude)
     ordinary, split_files, limit, current = _split_profiles(store, manifest, done, parts, tmp, record, limit)
-    seen_sha = {r["sha"]: r["path"] for r in done.values() if "split" not in r and (
-                r.get("status") != "skipped" or not str(r.get("reason", "")).startswith("duplicate of"))}
+    individual = (r for r in done.values() if "split" not in r)
+    seen_sha = {r["sha"]: r["path"] for r in individual if r.get("status") != "skipped"
+                or not str(r.get("reason", "")).startswith("duplicate of")}
     todo = []
     for path, sha, size in ordinary:
         prior = done.get(path)
@@ -900,8 +902,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
             continue
         seen_sha[sha] = path
         todo.append((path, sha, size, kind_of(path)))
-    if limit is not None:
-        todo = todo[:limit]
+    todo = todo[:limit]
     todo.sort(key=lambda x: -x[2])  # biggest first so one huge file does not finish alone at the end
     log("prof: %d to process, %d already in the journal" % (len(todo), len(done)))
 
