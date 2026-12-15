@@ -807,22 +807,51 @@ def _split_profiles(store, manifest, done, parts, tmp, record, limit):
             ordinary.append((path, sha, size))
     active = []
     current = set()
+    # Prefer an existing owner when another copy appears earlier in the catalog.
+    owners = {}
     for members in groups.values():
         members.sort()
+
+    def priority(group):
+        return done.get(group[0][1], {}).get("status") != "ok"
+
+    for members in sorted(groups.values(), key=priority):
         first = members[0][1]
         paths = {p for _, p, _, _ in members}
         token = hashlib.sha256(json.dumps(members).encode()).hexdigest()
+        # Individual compressed ranges may be shared by different profiles.
+        # Deduplicate only when the entire ordered sequence matches.
+        identity = tuple((i, sha, size) for i, _, sha, size in members)
+        if identity in owners:
+            current.update(paths)
+            for (_, path, sha, size), owner in zip(members, owners[identity]):
+                row = dict(path=path, kind="torch", sha=sha, size=size, split=token,
+                           status="skipped", reason="duplicate of " + owner[1],
+                           rows_out=0, rows_dropped=0, seconds=0.0)
+                if done.get(path) != row:
+                    record(row)
+            continue
         target = _part(parts, "split", token)
         previous = [done.get(p, {}) for _, p, _, _ in members]
-        if (all(r.get("split") == token for r in previous)
-                and previous[0].get("status") == "ok" and os.path.isfile(target)):
-            active.append(target)
-            current.update(paths)
-            continue
+        if all(r.get("split") == token for r in previous):
+            if previous[0].get("status") == "ok" and os.path.isfile(target):
+                active.append(target)
+                owners[identity] = members
+                current.update(paths)
+                continue
+            # Bounded passes must progress past unchanged failures. An
+            # unrestricted pass retries them, as does a changed part list.
+            leader = previous[0]
+            if (limit is not None and leader["status"] != "ok"
+                    and not str(leader["reason"]).startswith("duplicate of ")):
+                owners[identity] = members
+                current.update(paths)
+                continue
         if limit is not None:
             if limit < len(members):
                 continue
             limit -= len(members)
+        owners[identity] = members
         # A deferred group contributes no kernels, even if an earlier
         # journal entry recorded success for the same paths.
         current.update(paths)

@@ -864,3 +864,64 @@ def test_split_duplicate_links_ignore_only_skipped_aliases(split_sample):
         st.put([(path, payload, None)])
         current, _ = run()
         assert next(r for r in current if r["path"] == path)["reason"] == "duplicate of " + expected
+
+
+def test_split_copy_replay_and_owner_change(split_sample, monkeypatch):
+    st, run, out = split_sample
+    group = make_parts()
+    copy = [(p.replace("rank.", "copy."), data, None) for p, data, _ in group]
+    st.put(group)
+    initial = run()
+    st.put(copy)
+    with monkeypatch.context() as m:
+        m.setattr(st, "read_to_file", lambda *_: pytest.fail("duplicate fetched"))
+        rows, kernels = run(limit=0)
+        assert kernels == initial[1] and rows[3:] == initial[0]
+        assert [r["reason"] for r in rows[:3]] == ["duplicate of " + p for p, _, _ in group]
+        assert all(r["status"] == "skipped" and not r["rows_out"] for r in rows[:3])
+        journal = out / "_parts/journal.jsonl"
+        before = journal.read_bytes()
+        assert run() == [rows, kernels]
+        assert journal.read_bytes() == before
+    rows, kernels = run(limit=3, exclude=["traces/job/rank."])
+    assert len(rows) == 3 and len(kernels) == 1 and kernels[0]["src"] == copy[0][0]
+
+
+def test_split_equal_groups_new_store(split_sample):
+    st, run, _ = split_sample
+    group = make_parts()
+    st.put(group + [(p.replace("rank.", "copy."), data, None) for p, data, _ in group])
+    for _ in range(2):
+        rows, kernels = run()
+        assert len(rows) == 6 and sum(k["total_us"] for k in kernels) == 10
+        assert sum(r["rows_out"] for r in rows) == 1
+
+
+def test_split_budget_progress_after_gap(split_sample):
+    st, run, _ = split_sample
+    group = make_parts()
+    st.put(group[::2] + [("traces/z/requests.jsonl", b'{"lat_s":1,"prompt_tokens":4}\n', None)])
+    rows, _ = run(limit=2)
+    assert len(rows) == 2
+    rows, _ = run(limit=2)
+    assert len(rows) == 3 and rows[-1]["kind"] == "requests" and rows[-1]["status"] == "ok"
+    st.put(group[1:2])
+    assert len(run(limit=3)[1]) == 1
+
+
+def test_split_failure_aliases_and_later_group(split_sample, monkeypatch):
+    st, run, _ = split_sample
+    group = make_parts()
+    copy = [(p.replace("rank.", "copy."), data, None) for p, data, _ in group]
+    later = [(p.replace("rank.", "worker."), data, None) for p, data, _ in make_parts(12)]
+    st.put(group + copy + later)
+    with monkeypatch.context() as m:
+        def fail(*args):
+            raise OSError("read")
+        m.setattr(st, "read_to_file", fail)
+        rows, kernels = run(limit=3)
+        assert not kernels and len(rows) == 6 and rows[0]["status"] == "error"
+    more, kernels = run(limit=3)
+    assert more[:6] == rows and len(more) == 9 and len(kernels) == 1
+    assert kernels[0]["total_us"] == 15
+    assert sorted(k["total_us"] for k in run()[1]) == [10, 15]
