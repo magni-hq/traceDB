@@ -1,3 +1,5 @@
+import hashlib
+from pathlib import Path
 import gzip
 import json
 import os
@@ -596,3 +598,95 @@ def test_compressed_profile_names_keep_existing_candidates(store):
     names = ["kernel.csv", "requests.jsonl", "report.nsys-rep", "per_req.json.gz", "prof.json.gz"]
     store.put([(prefix + name, b"sample", None) for name in names])
     assert [p for p, _, _ in prof.candidates(store.db, prefix, [])] == sorted(prefix + name for name in names)
+
+
+SPLIT_PREFIX = "traces/job/rank.trace.part"
+
+
+def make_parts(duration=7):
+    raw = json.dumps({"traceEvents": [
+        {"cat": "kernel", "ph": "X", "name": "matrix", "dur": 3},
+        {"cat": "kernel", "ph": "X", "name": "matrix", "dur": duration}]}).encode()
+    return [(f"{SPLIT_PREFIX}{i:02}.json.gz", gzip.compress(data, mtime=0), None)
+            for i, data in enumerate([raw[:12], raw[12:-5], raw[-5:]])]
+
+
+@pytest.fixture
+def split_sample(tmp_path):
+    st = Store(LocalBackend(str(tmp_path / "store")), str(tmp_path / "cache"))
+    out = tmp_path / "out"
+    def run(**kwargs):
+        prof.run(st, str(out), jobs=1, **kwargs)
+        return [pq.read_table(out / (name + ".parquet")).to_pylist() for name in ("sources", "kernels")]
+    return st, run, out
+
+
+def test_split_replay(split_sample, monkeypatch):
+    st, run, out = split_sample
+    members = make_parts()
+    st.put(members[::-1])
+    assert run(limit=2) == [[], []]
+    sources, kernels = run(limit=3)
+    assert len(kernels) == 1
+    assert kernels[0]["total_us"] == 10 and kernels[0]["calls"] == 2
+    assert kernels[0]["src"] == members[0][0]
+    assert [r["sha"] for r in sources] == [hashlib.sha256(data).hexdigest() for _, data, _ in members]
+    assert [r["rows_out"] for r in sources] == [1, 0, 0]
+    assert [r["reason"] for r in sources] == [None, "part of " + members[0][0], "part of " + members[0][0]]
+    journal = out / "_parts/journal.jsonl"
+    before = journal.read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(st, "read_to_file", lambda *_: pytest.fail("unchanged group fetched again"))
+        assert run() == [sources, kernels]
+    assert journal.read_bytes() == before
+    st.put(make_parts(8))
+    rows, new = run()
+    assert len(new) == 1 and new[0]["total_us"] == 11
+    assert rows != sources
+
+
+def test_split_missing_and_repair(split_sample):
+    st, run, _ = split_sample
+    members = make_parts()
+    st.put(members[::2])
+    rows, kernels = run()
+    assert not kernels and len(rows) == 2
+    assert all(r["reason"] == "missing or repeated trace part" for r in rows)
+    st.put(members[1:2])
+    assert run()[1][0]["calls"] == 2
+    assert run(exclude=[SPLIT_PREFIX + "01"])[1] == []
+
+
+@pytest.mark.parametrize("bad", [b"plain text", gzip.compress(b"broken")])
+def test_split_invalid_data(split_sample, bad):
+    st, run, _ = split_sample
+    members = make_parts()
+    st.put(members[:2] + [(members[2][0], bad, None)])
+    rows, kernels = run()
+    assert not kernels and all(r["status"] == "skipped" for r in rows)
+
+
+def test_split_changed_during_fetch(split_sample, monkeypatch):
+    st, run, _ = split_sample
+    st.put(make_parts())
+    with monkeypatch.context() as m:
+        m.setattr(st, "read_to_file", lambda _, path: Path(path).write_bytes(gzip.compress(b"x")))
+        rows, kernels = run()
+        assert not kernels and all(r["status"] == "error" for r in rows)
+    assert run()[1][0]["calls"] == 2
+
+
+def test_split_supersedes_partial_kernel_cache(split_sample, monkeypatch):
+    st, run, out = split_sample
+    st.put(make_parts())
+    _, kernels = run()
+    legacy = prof._part(str(out / "_parts"), "kernels", "f" * 64)
+    prof._write_part(legacy, kernels, prof.KERNEL_SCHEMA)
+    assert run()[1] == kernels
+    with monkeypatch.context() as m:
+        m.setattr(prof, "parse_torch", lambda *_: (kernels, {"note": "truncated after 1 events", "dropped": 0}))
+        st.put(make_parts(9))
+        rows, missing = run()
+        assert missing == []
+        assert {r["reason"] for r in rows} == {"incomplete split trace"}
+    assert run()[1][0]["total_us"] == 12
