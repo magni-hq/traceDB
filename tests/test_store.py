@@ -383,3 +383,54 @@ def test_close_releases_the_catalog_and_the_fetch_pool(st):
         st.db.execute("SELECT 1")
     with pytest.raises(RuntimeError):
         st._pool.submit(int)
+
+
+def test_put_delete_compact_and_verify_never_pay_an_extra_count(st, monkeypatch):
+    calls = []
+    real = Store.count
+    monkeypatch.setattr(Store, "count", lambda self: (calls.append(1), real(self))[1])
+    st.put([("one", b"1" * 100, None), ("two", b"2" * 100, None)])
+    assert st.delete(["one"], compact=True)["deleted"] == 1
+    assert st.compact()["entries"] == 1
+    assert calls == []
+    assert st.verify()["entries"] == 1
+    assert calls == [1]                                     # verify's own figure, no sync count on top
+
+
+def test_delete_compact_and_verify_first_catch_up_with_other_writers(tmp_path, monkeypatch):
+    be = LocalBackend(tmp_path / "b")
+    a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b")
+    b.sync()
+    a.put([("x", b"x" * 100, None)])
+    assert b.delete(["x"], compact=False)["deleted"] == 1    # b had never seen x
+    a.put([("y", b"y" * 100, None)])
+    assert b.verify()["entries"] == 1                       # y, written after b's last sync
+    a.put([("z", b"z" * 100, None)])
+    real_put = be.put_if_absent
+    late = []
+
+    def put_then_race(key, data):
+        out = real_put(key, data)
+        if not late:                                        # another writer lands between the merge and the HEAD flip
+            late.append(1)
+            a.put([("w", b"w" * 100, None)])
+        return out
+    monkeypatch.setattr(be, "put_if_absent", put_then_race)
+    assert b.compact()["entries"] == 2                      # y and z: b caught up before merging
+    monkeypatch.setattr(be, "put_if_absent", real_put)
+    assert sorted(x["path"] for x in b.ls("")) == ["w", "y", "z"]   # w adopted without another sync
+
+
+def test_close_waits_for_a_fetch_in_flight(st):
+    import threading
+    started, done = threading.Event(), []
+
+    def slow():
+        started.set()
+        time.sleep(0.3)
+        done.append(1)
+    st._pool.submit(slow)
+    started.wait(5)
+    st.close()
+    assert done == [1]
