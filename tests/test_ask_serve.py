@@ -359,3 +359,27 @@ def test_relative_ontology_dirs_are_told_apart(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path / "b")
     A._load_onto()
     assert loads == [str(tmp_path / "a" / "onto"), str(tmp_path / "b" / "onto")]
+
+
+def test_historical_decision_routes_topic_and_keeps_live_queries(monkeypatch):
+    from unittest.mock import Mock
+    store = Mock()
+    store.sync_if_stale.side_effect = OSError()
+    for name in ("facts_numbers", "facts_claims", "also", "_load_onto"):
+        monkeypatch.setattr(A, name, lambda *args: None)
+    monkeypatch.setattr(A, "_rank", lambda part, *args: ([], part))
+    live = Mock(return_value={"active": True})
+    monkeypatch.setattr(A, "live_summary", live)
+    for q in (" What did we decide on status colors? ", "what did you decide about status colors?"):
+        result = A.ask(store, q)
+        assert result["question"] == q and result["query"] == "status colors?"
+        assert "live" not in result
+    live.assert_not_called()
+    for q in ("show status", "what did they decide on status colors?", "what did we decide about"):
+        result = A.ask(store, q)
+        assert result["query"] == q
+    assert live.call_count == 2
+    monkeypatch.setattr(A, "split_parts", lambda q: ["status colors", "current status"])
+    result = A.ask(store, "what did we decide on status colors? current status?")
+    assert result["query"] == "status colors | current status"
+    assert result["live"] == {"active": True}
