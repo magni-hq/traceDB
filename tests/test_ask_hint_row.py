@@ -106,13 +106,15 @@ def test_rank_overlap_preserves_scores_and_timings(monkeypatch):
     expected = ask._rank("pelican", Onto(), Index(), 5, {})
     assert expected[0][0]["via"] == ["ontology", "text"]
     assert len(expected[0]) == 1
-    main = iter([10, 11.234])
-    worker = iter([34, 36.3456])
+    main = iter([7, 11, 10, 11.234])
+    worker = iter([22, 25, 34, 36.3456])
     def clock():
         return next(main if get_ident() == owner else worker)
-    timing = dict(find=3.0, search=4.0)
+    timing = {}
     monkeypatch.setattr(ask, "time", SimpleNamespace(time=clock))
     with ask.ThreadPoolExecutor(1) as pool:
+        assert ask._rank("pelican", Onto(), Index(), 5, timing, pool) == expected
+        assert timing == {"find": 3.0, "search": 4.0}
         assert ask._rank("pelican", Onto(), Index(), 5, timing, pool) == expected
     assert timing == {"find": 5.35, "search": 5.23}
 
