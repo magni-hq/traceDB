@@ -367,3 +367,9 @@ def test_catalog_digest_stream_publish_key(tmp_path):
     expected = hashlib.sha256(b"example").hexdigest()[:12]
     assert result["gens"][0]["key"] == f"{ix.PREFIX_KEY}g-unit-{expected}.sqlite"
     assert not shard.exists()
+
+
+def test_catalog_digest_stream_existing_scope(tmp_path):
+    st, work = mk(tmp_path)
+    build_index(st, st, prefixes=("repos/",), jobs=1, work=work)
+    assert update_index(st, prefixes=("config/",), work=work) == {"mode": "noop", "entries": 2, "gens": 1}
