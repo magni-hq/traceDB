@@ -170,7 +170,7 @@ def live_summary(store) -> dict:
     R = got.get("registry")
     if R and R.get("rows"):
         rows = [x for x in R["rows"] if x.get("status") == "active"]
-        rows.sort(key=lambda x: (x.get("priority", 9), x["lane"]))
+        rows.sort(key=lambda x: (x.get("priority", float("inf")), x["lane"]))
         out["registry"] = {"source": src["registry"], "age": _age((R.get("meta") or {}).get("snapshot", "")),
                            "active": len(rows), "total": len(R["rows"]),
                            "lanes": [f"{x['lane']}: P{x.get('priority')} rsi={x.get('rsi')} {len(x.get('live') or [])}/"
