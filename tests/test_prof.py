@@ -3,7 +3,6 @@ import json
 import os
 import sqlite3
 
-import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -109,6 +108,7 @@ def test_end_to_end(store, tmp_path):
         assert st[p][0] == "ok", (p, st[p])
     assert r["sources"] == len(src) == 10
 
+    import duckdb
     k = duckdb.connect()
     kp = os.path.join(out, "kernels.parquet")
     rows = k.execute(f"SELECT src, kernel, kernel_class, cat, calls, total_us, share, chip, model, engine, lane, basis "
@@ -388,3 +388,54 @@ def test_parse_requests_closes_its_file(tmp_path):
         got = []
         assert prof.parse_requests(str(p), prof.path_facts("traces/l/r/requests.jsonl"), got.extend) == (3, 3)
         gc.collect()
+
+
+def test_request_alias_units_and_priority():
+    line = dict(lat_s=1.375, mean_itl_ms=17.5, ttft_dispatch_ms=31.75)
+    row = prof.norm_request(line)
+    assert (row["e2e_ms"], row["ttft_ms"], row["tpot_ms"], row["tpot_src"], row["extra"]) == (
+        1375, 31.75, 17.5, "logged", None)
+    assert prof.norm_request(dict(lat_ms=27.5))["e2e_ms"] == 27.5
+    assert prof.norm_request(dict(lat_ms=27.5))["extra"] is None
+    row = prof.norm_request(dict(line, e2e_ms=88, ttft_ms=11, itl_ms=9))
+    assert (row["e2e_ms"], row["ttft_ms"], row["tpot_ms"]) == (88, 11, 9)
+    assert prof.norm_request({"visible_ttft_dispatch_ms": 17, "wall_s": 9}) is None
+
+
+def test_request_alias_replay(store, tmp_path):
+    prefix = "traces/alias/"
+    raw = b'{"lat_s":1.25,"prompt_tokens":3}\n'
+    store.put([(prefix + name + "/requests.jsonl", data, None) for name, data in [
+        ("a", raw), ("b", raw), ("c", b'{"phase":"no latency"}\n'),
+        ("d", b'{"phase":"unrelated"}\n'), ("e", b'{"phase":"changed"}\n'),
+        ("f", b'{"phase":"exception"}\n')]])
+    out = tmp_path / "replay"
+    journal = out / "_parts" / "journal.jsonl"
+    journal.parent.mkdir(parents=True)
+    items = prof.candidates(store.db, prefix, [])
+    assert len(items) == 6
+    reason = "no request lines with a latency metric (1 lines, 0 not JSON)"
+    with journal.open("w") as stream:
+        for i, (path, sha, _) in enumerate(items):
+            rec = dict(path=path, sha=sha, status="skipped", reason=reason, kind="requests")
+            if i == 1:
+                rec["reason"] = "duplicate of " + items[0][0]
+            if i == 3:
+                rec["reason"] = "empty"
+            if i == 4:
+                rec["sha"] = "previous"
+            if i == 5:
+                rec["status"] = "error"
+            print(json.dumps(rec), file=stream)
+
+    for _ in range(2):
+        result = prof.run(store, str(out), prefix=prefix, jobs=1)
+        assert (result["requests"], result["sources"]) == (1, 6)
+        entries = prof._read_journal(str(journal))
+        assert len(entries) == 8
+        by_path = {r["path"]: r for r in entries[6:]}
+        assert by_path[items[0][0]]["status"] == "ok"
+        assert by_path[items[2][0]]["request_aliases"] is True
+        table = pq.read_table(out / "requests.parquet")
+        assert table["e2e_ms"].to_pylist() == [1250.]
+        assert table["src"].to_pylist() == [items[0][0]]

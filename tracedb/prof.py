@@ -466,6 +466,7 @@ def parse_csv(local: str, facts: dict) -> tuple[list[dict], dict]:
 
 # --------------------------------------------------------------------------------------------- requests
 _CONSUMED_SIMPLE = {
+    "lat_s", "lat_ms", "mean_itl_ms", "ttft_dispatch_ms",
     "ttft_ms", "ttft_s", "ttft_us", "ttft", "tpot_ms", "tpot_s", "itl_ms", "itl_s", "e2e_ms", "e2e_s", "e2e",
     "lat", "latency", "latency_s", "latency_ms", "elapsed_seconds", "elapsed_s", "elapsed_ms",
     "input_tokens", "input_len", "isl", "prompt_tokens", "prompt_len", "output_tokens", "output_len", "osl",
@@ -511,7 +512,7 @@ def norm_request(o) -> Optional[dict]:
     first = _get(o, "t_first_token", "first")
 
     ttft = None
-    for k, mul in (("ttft_ms", 1.0), ("ttft_s", 1e3), ("ttft_us", 1e-3)):
+    for k, mul in (("ttft_ms", 1.0), ("ttft_s", 1e3), ("ttft_us", 1e-3), ("ttft_dispatch_ms", 1.0)):
         v = _num(o.get(k))
         if v is not None:
             ttft = v * mul
@@ -522,7 +523,8 @@ def norm_request(o) -> Optional[dict]:
         ttft = (first - t_start) * 1e3
 
     e2e = None
-    for k, mul in (("e2e_ms", 1.0), ("latency_ms", 1.0), ("elapsed_ms", 1.0), ("e2e_s", 1e3), ("latency_s", 1e3),
+    for k, mul in (("e2e_ms", 1.0), ("latency_ms", 1.0), ("elapsed_ms", 1.0), ("lat_ms", 1.0),
+                   ("e2e_s", 1e3), ("latency_s", 1e3), ("lat_s", 1e3),
                    ("elapsed_seconds", 1e3), ("elapsed_s", 1e3), ("e2e", 1e3), ("lat", 1e3), ("latency", 1e3)):
         v = _num(o.get(k))
         if v is not None:
@@ -536,7 +538,7 @@ def norm_request(o) -> Optional[dict]:
                "tokens", "osl")
 
     tpot, tpot_src = None, None
-    for k, mul in (("tpot_ms", 1.0), ("itl_ms", 1.0), ("tpot_s", 1e3), ("itl_s", 1e3)):
+    for k, mul in (("tpot_ms", 1.0), ("itl_ms", 1.0), ("tpot_s", 1e3), ("itl_s", 1e3), ("mean_itl_ms", 1.0)):
         v = _num(o.get(k))
         if v is not None:
             tpot, tpot_src = v * mul, "logged"
@@ -681,6 +683,8 @@ def process_one(item: tuple) -> dict:
             _write_part(_part(parts, "kernels", sha), rows, KERNEL_SCHEMA)
             res["rows_out"] = len(rows)
     except Skip as e:
+        if kind == "requests":
+            res["request_aliases"] = True
         res.update(status="skipped", reason=str(e)[:300], rows_dropped=e.dropped)
     except subprocess.TimeoutExpired:
         res.update(status="error", reason="nsys export timed out")
@@ -758,7 +762,13 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     todo = []
     t0 = time.time()
     for path, sha, size in candidates(store.db, prefix, exclude):
-        if path in done:
+        prior = done.get(path)
+        if prior:
+            # Retry legacy no-latency skips once, preserving existing duplicate links.
+            if (prior["sha"] == sha and prior.get("status") == "skipped"
+                    and str(prior.get("reason")).startswith("no request lines with a latency metric (")
+                    and not prior.get("request_aliases")):
+                todo.append((path, sha, size, "requests"))
             continue
         if sha in seen_sha:
             done[path] = {"path": path, "kind": kind_of(path), "status": "skipped",
