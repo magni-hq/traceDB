@@ -744,6 +744,36 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None) -> int:
     return n
 
 
+def _request_stamp(parts_dir: str, out: str) -> str:
+    """Identify the exact input and output files in this local, single-writer cache."""
+    def identity(path):
+        st = os.stat(path)
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    parts = sorted((name, identity(os.path.join(parts_dir, name))) for name in os.listdir(parts_dir)
+                   if name.endswith(".parquet"))
+    digest = hashlib.sha256(REQUEST_SCHEMA.serialize())
+    digest.update(json.dumps([parts, identity(out)]).encode())
+    return digest.hexdigest()
+
+
+def _requests(parts_dir: str, out: str) -> int:
+    """Skip recompression when only kernel traces or skipped inputs changed."""
+    os.makedirs(parts_dir, exist_ok=True)
+    stamp = out + ".stamp"
+    try:
+        with open(stamp, encoding="ascii") as f:
+            if f.read() == _request_stamp(parts_dir, out):
+                return pq.read_metadata(out).num_rows
+    except (OSError, ValueError):
+        pass  # absent, interrupted or unreadable cache
+    count = _concat(parts_dir, out, REQUEST_SCHEMA)
+    with open(stamp + ".tmp", "w", encoding="ascii") as f:
+        f.write(_request_stamp(parts_dir, out))
+    os.replace(stamp + ".tmp", stamp)
+    return count
+
+
 def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterable[str] = (),
         spec: Optional[str] = None, cache_dir: Optional[str] = None, name: Optional[str] = None,
         nsys: Optional[str] = None, limit: Optional[int] = None, log=print) -> dict:
@@ -798,7 +828,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     shutil.rmtree(tmp, ignore_errors=True)
 
     nk = _concat(os.path.join(parts, "kernels"), os.path.join(out, "kernels.parquet"), KERNEL_SCHEMA, _reclass)
-    nr = _concat(os.path.join(parts, "requests"), os.path.join(out, "requests.parquet"), REQUEST_SCHEMA)
+    nr = _requests(os.path.join(parts, "requests"), os.path.join(out, "requests.parquet"))
     src = sorted(done.values(), key=lambda r: r["path"])
     pq.write_table(pa.Table.from_pylist([{f.name: r.get(f.name) for f in SOURCE_SCHEMA} for r in src],
                                         schema=SOURCE_SCHEMA), os.path.join(out, "sources.parquet"),
