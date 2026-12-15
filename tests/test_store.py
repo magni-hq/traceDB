@@ -346,6 +346,7 @@ def test_a_reader_answers_from_its_catalog_while_another_process_holds_the_write
 
 
 def test_a_never_synced_reader_waits_for_the_lock_instead_of_answering_empty(tmp_path, monkeypatch):
+    monkeypatch.setenv(ENV + "SYNC_TTL", "60")
     import sqlite3
     monkeypatch.setenv(ENV + "READ_LOCK_WAIT", "0.1")
     monkeypatch.setenv(ENV + "LOCK_WAIT", "0.3")
@@ -398,7 +399,8 @@ def test_a_reader_waits_5_s_for_the_lock_by_default(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("raw,want", [("7", 7.0), ("0", 0.0), ("0.001", 0.001), ("-0.001", 5.0), ("-1", 5.0),
-                                      ("", 5.0), ("x", 5.0), ("nan", 5.0), (None, 5.0)])
+                                      ("", 5.0), ("x", 5.0), ("nan", 5.0), ("inf", 5.0), ("1e7", 5.0),
+                                      ("2147483.647", 2147483.647), ("2147483.648", 5.0), (None, 5.0)])
 def test_read_lock_wait_falls_back_to_the_default_on_a_bad_env(monkeypatch, raw, want):
     st = sys.modules[Store.__module__]
     if raw is None:

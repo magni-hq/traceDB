@@ -106,13 +106,13 @@ READ_LOCK_WAIT_S = 5.0
 
 
 def read_lock_wait() -> float:
-    """Seconds a reader waits for the catalog write lock (env, default READ_LOCK_WAIT_S). A value that is empty, not
-    a number, negative or nan falls back to the default, so a bad env never fails every read."""
+    """Seconds a reader waits for the catalog write lock (env, default READ_LOCK_WAIT_S). Invalid values
+    and waits outside SQLite's signed 32-bit millisecond range fall back to the default."""
     try:
         v = float(os.environ.get(_READ_LOCK_WAIT, READ_LOCK_WAIT_S))
     except ValueError:
         return READ_LOCK_WAIT_S
-    return v if v >= 0 else READ_LOCK_WAIT_S
+    return v if 0 <= v <= (2**31 - 1) / 1000 else READ_LOCK_WAIT_S
 
 
 class _Rows(list):
@@ -225,7 +225,6 @@ class Store:
         Several processes share the catalog. Segments are downloaded and verified before the write lock is taken, and
         what is missing is decided again under the lock, so a process that waited for another's sync (or its full
         rebuild after a compaction) applies only what is still missing, usually nothing."""
-        self._last_sync = time.time()
         with self._lock:
             ids = self._segment_ids()
             plan = self._missing(ids)
@@ -322,6 +321,7 @@ class Store:
         return blobs
 
     def _touch_stamp(self):
+        self._last_sync = time.time()
         try:
             with open(self._stamp, "a"):
                 os.utime(self._stamp)
