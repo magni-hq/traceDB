@@ -445,10 +445,11 @@ def prefer_complete_page(store, ranked, query):
     if len(words) < 2 or len(pages) < 2 or pages[0] is not ranked[0]:
         return None
     requests = [(c["readme"], 0, PAGE_BUDGET) for c in pages]
-    data = store.read_many(requests, max_bytes=-1)
+    # One prefix per path. The store clips range ends to the file size.
+    data = {path: blob for (path, _, _), blob in store.read_many(requests, max_bytes=-1).items()}
     matches = []
-    for c, key in zip(pages, requests):
-        text = data[key].decode("utf8", "replace")
+    for c in pages:
+        text = data[c["readme"]].decode("utf8", "replace")
         if all(re.search(r"(?<![a-z0-9_])" + re.escape(w) + r"(?![a-z0-9_])", text.lower()) for w in words):
             matches.append((c, text))
     if not matches:
