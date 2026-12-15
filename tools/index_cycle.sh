@@ -13,7 +13,9 @@ exec 9>"$W/lock"; flock -n 9 || { echo "another index cycle is running"; exit 0;
 log() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
 fail=0
 log "index update"
-$T sync && nice -n 10 $T index update --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
+# update_index syncs before reading the manifest. A separate CLI sync
+# also counts the entire catalog, which the cycle does not use.
+nice -n 10 $T index update --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
 LASTO=$W/last-ontology; NOW=$(date +%s)
 if [ ! -f "$LASTO" ] || [ $((NOW - $(cat "$LASTO"))) -gt "${ONTOLOGY_EVERY_S:-3600}" ]; then
   log "ontology rebuild"
