@@ -71,3 +71,28 @@ def test_worker_closes_catalog_even_on_failure(monkeypatch, fail):
     opener.assert_called_once_with("test", cache_dir="cache")
     worker.assert_called_once_with(store, ["row"], "out")
     store.close.assert_called_once_with()
+
+
+def test_manifest_clock_tracks_catalog_changes(monkeypatch):
+    from inspect import getmodule
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    ix = getmodule(merge_deltas)
+    dest = Mock()
+    clock = Mock(side_effect=[100, 220, 370, 450])
+    monkeypatch.setattr(ix, "time", SimpleNamespace(time=clock))
+
+    def publish(previous, digest, expected):
+        kind = "base" if previous is None else "delta"
+        result = ix._publish(dest, [], {}, "batch", kind, [], previous, [""], digest)
+        key, body, _ = dest.put.call_args.args[0][0]
+        assert key == ix.MANIFEST
+        assert json.loads(body) == result
+        assert result["built"] == expected
+        assert result["catalog_digest"] == digest
+        return result
+
+    base = publish(None, "a", 100)
+    first = publish(base, "a", 100)
+    second = publish(first, "a", 100)
+    publish(second, "b", 450)
