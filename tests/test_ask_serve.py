@@ -368,7 +368,7 @@ def test_complete_page_matches_whole_terms_and_preserves_other_ranks():
     keys = [(h["readme"], 0, 6000) for h in hits]
     store = Mock()
     store.read_many.return_value = dict(zip(keys, [b"xALPHA beta.2", b"Alpha beta.2!", b"alpha BETA.2", b"alpha beta.2"]))
-    run = lambda q: A.prefer_complete_page(store, hits, q)
+    run = lambda q: A.prefer_complete_page(store, hits, query=q)
     assert run("alpha beta.2 xx") == {"id": names[2], "path": keys[2][0], "text": "alpha BETA.2"}
     assert [h["id"] for h in hits] == [names[2], names[0], names[1], names[3]]
     store.read_many.assert_called_once_with(keys[:3], max_bytes=-1)
@@ -426,3 +426,29 @@ def test_complete_page_keeps_complete_leader_even_if_runner_up_has_better_slug()
     hits = [{"id": "ops/guide", "readme": "a"}, {"id": "ops/abc-xyz", "readme": "b"}]
     assert A.prefer_complete_page(store, hits, "abc xyz")["id"] == "ops/guide"
     assert hits[0]["id"] == "ops/guide"
+
+
+def test_complete_page_short_files(tmp_path, monkeypatch):
+    from importlib import import_module
+    module = import_module(A.__package__ + ".store")
+    store = module.open_store(str(tmp_path / "store"), cache_dir=str(tmp_path / "cache"))
+    try:
+        store.put([("a", b"first", {}), ("b", b"first second\xff", {})])
+        store.sync()
+        for name in ("facts_numbers", "facts_claims", "also", "_load_onto"):
+            monkeypatch.setattr(A, name, lambda *args: None)
+        def rank(part, *args):
+            return [{"id": "ops/a", "readme": "a"}, {"id": "memory/b", "readme": "b"}], part
+        monkeypatch.setattr(A, "_rank", rank)
+        def reread(*args, **kwargs):
+            pytest.fail("re-read an excerpt already returned by the batch")
+        monkeypatch.setattr(store, "read", reread)
+        monkeypatch.setattr(store, "sync_if_stale", lambda ttl: (_ for _ in ()).throw(OSError()))
+        result = A.ask(store, "first second")
+        assert result["hits"][0]["id"] == "memory/b"
+        assert result["page"] == {"id": "memory/b", "path": "b", "text": "first second\ufffd"}
+        miss = A.ask(store, "first third")
+        assert miss["hits"][0]["id"] == "ops/a"
+        assert miss["page"] == {"id": "ops/a", "path": "a", "text": "first"}
+    finally:
+        store.close()
