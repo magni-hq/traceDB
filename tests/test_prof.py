@@ -196,6 +196,13 @@ def test_nsys_rep_without_binary_is_skipped(tmp_path):
     assert (row["kind"], row["status"], row["reason"]) == ("nsys", "skipped", "nsys binary not available")
 
 
+def test_host_spans_skip_contract():
+    assert prof.Skip("empty").dropped == 0
+    assert prof.Skip(reason="range", dropped=7).dropped == 7
+    with pytest.raises(TypeError):
+        prof.Skip("invalid", 0, {})
+
+
 def test_host_spans(tmp_path):
     st = Store(LocalBackend(str(tmp_path / "b")), cache_dir=str(tmp_path / "c"), name="t")
     events = [{"ph": "X", "cat": cat, "dur": duration} for cat, duration in (
