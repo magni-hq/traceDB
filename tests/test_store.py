@@ -4,6 +4,21 @@ from tracedb import Store, LocalBackend, BudgetExceeded, NotFound
 from tracedb.backend import CASConflict
 
 
+@pytest.fixture(autouse=True)
+def _close_stores(monkeypatch):
+    """Close each catalog a test opened; under -W error a leaked sqlite handle fails the test."""
+    made = []
+    orig_init = Store.__init__
+
+    def recording_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        made.append(self)
+    monkeypatch.setattr(Store, "__init__", recording_init)
+    yield
+    for st_ in made:
+        st_.close()
+
+
 @pytest.fixture
 def st(tmp_path):
     return Store(LocalBackend(tmp_path / "bucket"), cache_dir=str(tmp_path / "cache"), name="t")

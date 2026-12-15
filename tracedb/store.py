@@ -132,6 +132,10 @@ class _DB:
         with self._l:
             self._c.commit()
 
+    def close(self):
+        with self._l:
+            self._c.close()
+
     def rollback(self):
         with self._l:
             self._c.rollback()
@@ -178,6 +182,11 @@ class Store:
         self._warmed = False
         self._lock = threading.RLock()
         self.stats = {"requests": 0, "bytes": 0, "cache_hits": 0}
+
+    def close(self):
+        """Release the catalog connection and the fetch pool (an unclosed sqlite connection warns at exit)."""
+        self._pool.shutdown(wait=True)
+        self.db.close()
 
     # ------------------------------------------------------------------ sync
     def _segment_ids(self) -> list[str]:
