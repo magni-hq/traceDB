@@ -18,7 +18,7 @@ def _hold_write_lock(catalog, seconds, ready):
 def _sync(bucket, cache, q):
     try:
         st = Store(LocalBackend(bucket), cache_dir=cache, name="t")
-        q.put(("ok", st.sync()["entries"]))
+        q.put(("ok", st.sync(count=True)["entries"]))
     except Exception as e:  # the failure tonight: sqlite3.OperationalError: database is locked
         q.put(("err", repr(e)))
 
@@ -29,7 +29,7 @@ def _setup(tmp_path):
     for i in range(3):
         writer.put([(f"a/{i}.txt", f"v{i}".encode(), None)])
     reader = Store(LocalBackend(bucket), cache_dir=cache, name="t")
-    assert reader.count() == 0 and reader.sync()["entries"] == 3
+    assert reader.count() == 0 and reader.sync(count=True)["entries"] == 3
     writer.put([("a/3.txt", b"v3", None)])
     writer.compact()  # every segment the reader holds is replaced: its next sync rebuilds
     return bucket, cache, reader._stamp.replace("last_sync", "catalog.sqlite")
