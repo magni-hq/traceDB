@@ -237,6 +237,22 @@ def test_compact_outlasts_more_than_twenty_cas_conflicts(tmp_path, monkeypatch):
     assert all(st.read(f"p{i}") == b"y" * 50 for i in range(3))
 
 
+def test_compact_raises_once_tries_and_budget_are_spent_and_keeps_the_head(tmp_path, monkeypatch):
+    S = sys.modules[Store.__module__]
+    monkeypatch.setattr(S, "_sleep", lambda s: None)
+    monkeypatch.setattr(S, "CAS_BUDGET_S", 0.0)
+    be = _ConflictingBackend(str(tmp_path / "b"), 0)
+    st = Store(be, cache_dir=str(tmp_path / "c"), name="w")
+    for i in range(3):
+        st.put([(f"p{i}", b"y" * 50, None)])
+    head = be.get("HEAD")
+    be.left, be.tries = 10 ** 9, 0
+    with pytest.raises(RuntimeError, match="HEAD CAS kept conflicting"):
+        st.compact(retries=5)
+    assert be.tries == 5 and be.get("HEAD") == head    # bounded by the retry count; the head is untouched
+    assert all(st.read(f"p{i}") == b"y" * 50 for i in range(3))
+
+
 @pytest.mark.parametrize("raw,ok", [(None, 60.0), ("", 60.0), ("5", 5.0), ("0", 0.0), ("abc", None), ("-1", None),
                                     ("inf", None), ("nan", None)])
 def test_cas_budget_is_parsed_once_and_named_when_malformed(raw, ok):
