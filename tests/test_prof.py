@@ -878,7 +878,8 @@ def test_split_copy_replay_and_owner_change(split_sample, monkeypatch):
         rows, kernels = run(limit=0)
         assert kernels == initial[1] and rows[3:] == initial[0]
         assert [r["reason"] for r in rows[:3]] == ["duplicate of " + p for p, _, _ in group]
-        assert all(r["status"] == "skipped" and not r["rows_out"] for r in rows[:3])
+        assert {(r["status"], r["rows_out"], r["rows_dropped"], r["seconds"])
+                for r in rows[:3]} == {("skipped", 0, 0, 0.0)}
         journal = out / "_parts/journal.jsonl"
         before = journal.read_bytes()
         assert run() == [rows, kernels]
@@ -925,3 +926,16 @@ def test_split_failure_aliases_and_later_group(split_sample, monkeypatch):
     assert more[:6] == rows and len(more) == 9 and len(kernels) == 1
     assert kernels[0]["total_us"] == 15
     assert sorted(k["total_us"] for k in run()[1]) == [10, 15]
+
+@pytest.mark.parametrize("index", [0, -1])
+def test_split_identity_includes_both_ends(split_sample, index):
+    st, run, _ = split_sample
+    group = make_parts()
+    other = [(p.replace("rank.", "worker."), data, None) for p, data, _ in group]
+    path, data, _ = other[index]
+    # Valid gzip ranges with identical payloads and sizes but different hashes.
+    other[index] = (path, gzip.compress(gzip.decompress(data), mtime=1), None)
+    st.put(group + other)
+    rows, kernels = run()
+    assert len(rows) == 6 and len(kernels) == 2
+    assert {k["src"] for k in kernels} == {group[0][0], other[0][0]}
