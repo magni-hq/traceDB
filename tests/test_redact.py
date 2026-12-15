@@ -774,3 +774,9 @@ def test_site_marker_requires_and_names_the_mask(st, tmp_path, monkeypatch):
     marker.write_text(str(f) + "\n")
     out = po.store_form(st, [("ops/quuxcorp/README.md", b"about QuuxCorp", {})])
     assert [(p, b) for p, b, _ in out] == [("ops/<C0>/README.md", b"about <C0>")]
+    # the mask path is the whole marker file, trimmed at both ends; a second line makes it unloadable
+    marker.write_text(" \t" + str(f) + " \n")
+    assert callable(po.put_mask().mask_bytes)
+    marker.write_text(str(f) + "\nother.py\n")
+    with pytest.raises(SystemExit, match="not loadable"):
+        po.put_mask()
