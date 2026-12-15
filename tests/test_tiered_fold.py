@@ -73,18 +73,23 @@ def test_worker_closes_catalog_even_on_failure(monkeypatch, fail):
     store.close.assert_called_once_with()
 
 
-def test_manifest_clock_tracks_catalog_changes(monkeypatch):
+def test_manifest_clock_tracks_catalog_changes(monkeypatch, tmp_path):
     from inspect import getmodule
     from types import SimpleNamespace
     from unittest.mock import Mock
     ix = getmodule(merge_deltas)
     dest = Mock()
-    clock = Mock(side_effect=[100, 220, 370, 450])
+    clock = Mock(side_effect=[100.25, 220, 370, 450.5])
     monkeypatch.setattr(ix, "time", SimpleNamespace(time=clock))
 
-    def publish(previous, digest, expected):
+    shard = tmp_path / "chunk.sqlite"
+    shard.write_bytes(b"data")
+    parts = [dict(file=str(shard), lo="x", hi="x", files=1, chunks=1, bytes=4)]
+
+    def publish(previous, digest, expected, fold=False):
         kind = "base" if previous is None else "delta"
-        result = ix._publish(dest, [], {}, "batch", kind, [], previous, [""], digest)
+        result = ix._publish(dest, parts if fold else [], {"x": "abc"} if fold else {},
+                             "batch", kind, ["old"] if fold else [], previous, [""], digest)
         key, body, _ = dest.put.call_args.args[0][0]
         assert key == ix.MANIFEST
         assert json.loads(body) == result
@@ -92,7 +97,8 @@ def test_manifest_clock_tracks_catalog_changes(monkeypatch):
         assert result["catalog_digest"] == digest
         return result
 
-    base = publish(None, "a", 100)
-    first = publish(base, "a", 100)
-    second = publish(first, "a", 100)
-    publish(second, "b", 450)
+    digest = "a" * 64
+    base = publish(None, digest, 100.25)
+    first = publish(base, digest, 100.25, fold=True)
+    second = publish(first, digest, 100.25)
+    publish(second, digest[:-1] + "b", 450.5)
