@@ -384,6 +384,56 @@ def test_tiered_merge_folds_only_the_tail(tmp_path):
     assert update_index(st, st, jobs=1, work=work)["mode"] == "noop"
 
 
+@pytest.mark.parametrize("tags,small,keep", [
+    (["mt1", "mt1", "mt1"], 2, None),
+    (["mt1", "mt1", "mt1"], 0, 0),
+    (["mt1", "mt2", "mt2", "d3"], 3, 1),
+    (["mt1", "d2", "mt1"], 2, 1),
+    (["mt1", "mt1", "d2"], 1, None),
+    (["mt1", "mt1", "mt2", "d3"], 2, 2),
+    (["mt1", "mt1", "mt1", "d2", "d3"], 2, 3),
+    (["mt1", "mt1", "d2", "d3"], 1, 0),
+    (["mt1", "mt1", "d2"], 0, 0),
+    (["d1", "d1", "d2"], 2, 1),
+    (["mt1", "mt1"], 2, None),
+    (["m1", "m1", "d2"], 2, 1),
+    (["mt1", "d2"], 1, None),
+    (["mt1", "d2"], 0, 0),
+])
+def test_sharded_first_fold(tmp_path, monkeypatch, tags, small, keep):
+    from inspect import getmodule
+    from unittest.mock import Mock
+    ix = getmodule(merge_deltas)
+    st = Mock(dir=str(tmp_path))
+    gens = [dict(kind="base", key="base")]
+    for i, tag in enumerate(tags):
+        gens.append(dict(kind="delta", files=5 if tags == ["mt1"] * 3 else 1, key=f"{ix.PREFIX_KEY}g-{tag}-{i}.sqlite", dead=[str(i)]))
+    man = dict(gens=gens, scope=[""], catalog_digest="digest")
+    monkeypatch.setattr(ix, "_load_manifest", lambda dst: man)
+    load = Mock(side_effect=lambda dst, g: [g["key"]])
+    monkeypatch.setattr(ix, "_load_state", load)
+    monkeypatch.setattr(ix, "catalog_rows", lambda *a: [(g["key"], "sha") for g in gens])
+    monkeypatch.setattr(ix, "_run_build", Mock(return_value=[{}]))
+    publish = Mock(return_value=dict(gens=[]))
+    monkeypatch.setattr(ix, "_publish", publish)
+    monkeypatch.setenv("MERGE_PARALLEL", "1")
+    monkeypatch.setattr(ix.time, "time_ns", lambda: 123456789)
+    result = merge_deltas(st, work=str(tmp_path), small=small)
+    if keep is None:
+        assert result == {"mode": "noop", "deltas": len(tags)}
+        load.assert_not_called()
+        publish.assert_not_called()
+    else:
+        assert result["mode"] == ("merged-tail" if keep else "merged")
+        assert result["folded"] == len(tags) - keep
+        args = publish.call_args.args
+        assert ix._run_build.call_args.args[3] == (1 if keep else 2)
+        assert (args[3] == "mt123456789") == bool(small and not keep)
+        assert args[6]["gens"] == gens[:1 + keep]
+        assert set(args[2]) == {g["key"] for g in gens[1 + keep:]}
+        assert args[5] == [str(i) for i in range(keep, len(tags))]
+
+
 def test_big_logs_index_head_and_tail_only(tmp_path, monkeypatch):
     import tracedb.index as I
     monkeypatch.setattr(I, "BIG_LOG", 1000)
@@ -426,3 +476,34 @@ def test_bounded_rank_limit():
         queries = [s for s in sql if s.startswith("SELECT rowid, rank FROM chunks")]
         assert len(queries) == 3
         assert all("ORDER BY +rank LIMIT" in s for s in queries)
+
+
+@pytest.mark.parametrize("flag", ["1", "0"])
+def test_tiered_parallel_fold_survives_updates(tmp_path, monkeypatch, flag):
+    import sys
+    module = sys.modules[IndexSet.__module__]
+    monkeypatch.setattr(module, "SHARD_MIN", 1)
+    monkeypatch.setenv("MERGE_PARALLEL", flag)
+    st, work = mk(tmp_path)
+    build_index(st, jobs=1, work=work)
+    for i in range(5):
+        st.put([(f"repos/{i}.md", f"falconmarker{i} text".encode(), {})])
+        update_index(st, jobs=1, work=work)
+    count = 2 if flag == "1" else 1
+    assert merge_deltas(st, jobs=2, work=work, small=2)["gens_after"] == 1 + count
+    st.sync()
+    first = IndexSet.open(st).man["gens"][1:]
+    assert all(g["key"].startswith(module.PREFIX_KEY + "g-mt") == (flag == "1") for g in first)
+    assert merge_deltas(st, jobs=2, work=work, small=2)["mode"] == "noop"
+    monkeypatch.delenv("MERGE_PARALLEL")
+    for i, key in enumerate(("0", "4"), 1):
+        st.put([(f"repos/{key}.md", f"merlinmarker{key}".encode(), {})])
+        assert update_index(st, jobs=2, work=work, small=2)["new_or_changed"] == i
+        assert merge_deltas(st, jobs=2, work=work, small=2)["mode"] == "noop"
+        st.sync()
+        ix = IndexSet.open(st)
+        assert ix.man["gens"][1:-1] == first
+        assert len(ix.man["gens"]) == 2 + count
+        assert ix.search(f"merlinmarker{key}")[0]["path"] == f"repos/{key}.md"
+        assert not ix.search(f"falconmarker{key}")
+        assert ix.search("falconmarker2")[0]["path"] == "repos/2.md"
