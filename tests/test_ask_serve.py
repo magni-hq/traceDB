@@ -460,6 +460,7 @@ def test_busy_queue_refuses_before_starting_work(server, monkeypatch):
     lock = Mock()
     lock.acquire.return_value = False
     log = StringIO()
+    monkeypatch.setattr(log, "flush", Mock(wraps=log.flush))
     monkeypatch.setattr(server, "lock", lock)
     monkeypatch.setattr(server, "log", log)
     request = dict(store="mem://s", settings=server.settings, text="busy")
@@ -467,6 +468,7 @@ def test_busy_queue_refuses_before_starting_work(server, monkeypatch):
     lock.acquire.assert_called_once_with(timeout=2.0)
     lock.release.assert_not_called()
     assert log.getvalue() == "ask-serve: queue timeout\n"
+    log.flush.assert_called_once_with()
     assert S.ask_via_server("mem://s", "waiting", 8, True, True) is None
     assert not server.calls
     lock.acquire.return_value = True
