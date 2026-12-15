@@ -106,9 +106,15 @@ def test_ask_renders_claims(store, monkeypatch):
     assert ask.facts_claims(store, "zeta-9b q900") is None
 
 
-def test_ask_has_claims_even_when_numbers_is_slow(store, monkeypatch):
-    import time
+@pytest.fixture
+def ask_modules():
     from tracedb import ask, facts
+    return ask, facts
+
+
+def test_ask_has_claims_even_when_numbers_is_slow(store, monkeypatch, ask_modules):
+    import time
+    ask, facts = ask_modules
     facts.claims_db(_root(store))                                                # warm, as the timer does
     monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "1")
     monkeypatch.setattr(ask, "facts_numbers", lambda st, q: time.sleep(20) or None)
@@ -231,6 +237,7 @@ def test_ask_waits_for_claims_up_to_the_timeout(store, monkeypatch):
     import time
     from tracedb import ask
     rows = {"required": ["zeta-9b"], "match": '"zeta-9b"', "rows": [{"kind": "measure", "text": "t", "src": "s"}]}
+    monkeypatch.setattr(ask, "also", lambda q: None)  # an external command can outlast the simulated claims delay
     waiting = threading.Event()  # set when ask reaches its facts wait, so the leg's 0.5 s counts from there
     split = ask.split_parts  # runs on ask's own thread right before the wait
     monkeypatch.setattr(ask, "split_parts", lambda q: (split(q), waiting.set())[0])
@@ -372,3 +379,35 @@ def test_a_runs_table_without_optional_columns_still_indexes(mk):
     r = facts.claims(_root(st), "zeta-9b q900 compile")
     assert [x["text"] for x in r["rows"]] == [
         f"acme/Zeta-9B-Instruct-FP8-dyn q900 2x eng 1.2.0 status ok log.compile_s (log compile s) = 19.0 s; {_TAIL}"]
+
+
+def test_measured_comparison(store, ask_modules):
+    ask, facts = ask_modules
+    import sqlite3
+    from contextlib import closing
+    store.put([("facts/measurements/direct.parquet", _parquet([
+        _m(engine="quick", levers=["vs Slow"], src_line=11, value=91.0),
+        _m(engine="quick", levers=["versus slow"], src_line=12, value=92.0),
+        _m(engine="quick", levers=["slow"], src_line=13, value=93.0)]), {})])
+    root = _root(store)
+    query = "Quick vs Slow measured on the same hardware"
+    r = facts.claims(root, query, limit=1)
+    assert r["required"] == ["quick", "slow"]
+    assert r["match"] == '"quick" AND "slow" AND ("vs" OR "versus")'
+    assert r["rows"] == [r["comparison"]]
+    first = r["comparison"]
+    assert first["kind"] == "measure"
+    assert first["src"] in {"led/A.jsonl:11", "led/A.jsonl:12"}
+    assert "quick" in first["text"]
+    rendered = ask.render(dict(question=query, query=query, claims=r, timing={}, hits=[]))
+    assert "\n\n## Reported comparison\n" + first["text"] + "  (" + first["src"] + ")" in rendered
+    with closing(sqlite3.connect(facts.claims_db(root))) as db:
+        direct = facts.measured_comparison
+        db.execute("INSERT INTO claims VALUES ('quick vs slow', 'lever', 'fake')")
+        both = direct(db, "slow versus quick measured", 5)
+        assert {x["src"] for x in both["rows"]} == {"led/A.jsonl:11", "led/A.jsonl:12"}
+        assert both["comparison"] == both["rows"][0]
+        assert direct(db, query, 0) is None
+        assert direct(db, query, -1) is None
+        for other in ["quick vs slow", "quick slow measured", "quick vs quick measured slow", "quick vs hardware measured slow", query + " other"]:
+            assert direct(db, other, 5) is None
