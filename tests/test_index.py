@@ -374,3 +374,28 @@ def test_compact_shard_replaces_once_without_copyback(tmp_path, monkeypatch, fai
     assert len(moves) == 1 and not moves[0].parent.exists()
     with pytest.raises(sqlite3.ProgrammingError):
         writers[0].execute("SELECT 1")
+
+
+def test_compact_shard_closes_writer_on_vacuum_failure(tmp_path):
+    import sqlite3
+    from inspect import getmodule
+
+    work = tmp_path / "build"
+    work.mkdir()
+    path = work / "shard.sqlite"
+    writer = getmodule(merge_deltas).GenWriter(str(path))
+    denied = []
+
+    def authorize(action, target, *args):
+        if action == sqlite3.SQLITE_ATTACH:
+            denied.append(target)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    writer.c.set_authorizer(authorize)
+    with pytest.raises(sqlite3.DatabaseError):
+        writer.close({})
+    assert len(denied) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        writer.c.execute("SELECT 1")
+    assert list(work.iterdir()) == [path]
