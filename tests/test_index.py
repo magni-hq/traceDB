@@ -304,6 +304,9 @@ def test_sharded_first_fold_publish_key(tmp_path):
 
 @pytest.mark.parametrize("tags,small,keep", [
     (["m1", "m1", "m1"], 2, None),
+    (["m1", "m1", "m1"], 0, 0),
+    (["m1", "m2", "m2", "d3"], 3, 1),
+    (["m1", "d2", "m1"], 2, 1),
     (["m1", "m1", "d2"], 1, None),
     (["m1", "m1", "m2", "d3"], 2, 2),
     (["m1", "m1", "m1", "d2", "d3"], 2, 3),
@@ -319,7 +322,7 @@ def test_sharded_first_fold(tmp_path, monkeypatch, tags, small, keep):
     st = Mock(dir=str(tmp_path))
     gens = [dict(kind="base", key="base")]
     for i, tag in enumerate(tags):
-        gens.append(dict(kind="delta", files=1, key=f"{ix.PREFIX_KEY}g-{tag}-{i}.sqlite", dead=[str(i)]))
+        gens.append(dict(kind="delta", files=5 if tags == ["m1"] * 3 else 1, key=f"{ix.PREFIX_KEY}g-{tag}-{i}.sqlite", dead=[str(i)]))
     man = dict(gens=gens, scope=[""], catalog_digest="digest")
     monkeypatch.setattr(ix, "_load_manifest", lambda dst: man)
     load = Mock(side_effect=lambda dst, g: [g["key"]])
