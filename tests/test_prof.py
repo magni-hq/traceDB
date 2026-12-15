@@ -1,3 +1,5 @@
+import hashlib
+from pathlib import Path
 import gzip
 import json
 import os
@@ -596,3 +598,366 @@ def test_compressed_profile_names_keep_existing_candidates(store):
     names = ["kernel.csv", "requests.jsonl", "report.nsys-rep", "per_req.json.gz", "prof.json.gz"]
     store.put([(prefix + name, b"sample", None) for name in names])
     assert [p for p, _, _ in prof.candidates(store.db, prefix, [])] == sorted(prefix + name for name in names)
+
+
+SPLIT_PREFIX = "traces/job/rank.trace.part"
+
+
+def make_parts(duration=7):
+    raw = json.dumps({"traceEvents": [
+        {"cat": "kernel", "ph": "X", "name": "matrix", "dur": 3},
+        {"cat": "kernel", "ph": "X", "name": "matrix", "dur": duration}]}).encode()
+    return [(f"{SPLIT_PREFIX}{i:02}.json.gz", gzip.compress(data, mtime=0), None)
+            for i, data in enumerate([raw[:12], raw[12:-5], raw[-5:]])]
+
+
+@pytest.fixture
+def split_sample(tmp_path):
+    st = Store(LocalBackend(str(tmp_path / "store")), str(tmp_path / "cache"))
+    out = tmp_path / "out"
+    def run(**kwargs):
+        prof.run(st, str(out), jobs=1, **kwargs)
+        return [pq.read_table(out / (name + ".parquet")).to_pylist() for name in ("sources", "kernels")]
+    return st, run, out
+
+
+def test_split_replay(split_sample, monkeypatch):
+    st, run, out = split_sample
+    members = make_parts()
+    st.put(members[::-1])
+    assert run(limit=2) == [[], []]
+    sources, kernels = run(limit=3)
+    assert len(kernels) == 1
+    assert kernels[0]["total_us"] == 10 and kernels[0]["calls"] == 2
+    assert kernels[0]["src"] == members[0][0]
+    assert [r["sha"] for r in sources] == [hashlib.sha256(data).hexdigest() for _, data, _ in members]
+    assert [r["rows_out"] for r in sources] == [1, 0, 0]
+    assert [r["reason"] for r in sources] == [None, "part of " + members[0][0], "part of " + members[0][0]]
+    journal = out / "_parts/journal.jsonl"
+    before = journal.read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(st, "read_to_file", lambda *_: pytest.fail("unchanged group fetched again"))
+        assert run() == [sources, kernels]
+    assert journal.read_bytes() == before
+    st.put(make_parts(8))
+    rows, new = run()
+    assert len(new) == 1 and new[0]["total_us"] == 11
+    assert rows != sources
+
+
+def test_split_deferred_rebuild_hides_old_sources(split_sample):
+    st, run, out = split_sample
+    st.put(make_parts())
+    original = run()
+    assert len(original[0]) == 3 and len(original[1]) == 1
+    assert run(limit=1) == original
+    assert run(limit=1, exclude=[SPLIT_PREFIX + "01"]) == [[], []]
+    for part in (out / "_parts/split").glob("*.parquet"):
+        part.unlink()
+    assert run(limit=1) == [[], []]
+    assert run(limit=3) == original
+    st.put(make_parts(8))
+    assert run(limit=1) == [[], []]
+    assert run(limit=3)[1][0]["total_us"] == 11
+
+
+def test_split_missing_and_repair(split_sample):
+    st, run, _ = split_sample
+    members = make_parts()
+    st.put(members[::2])
+    rows, kernels = run()
+    assert not kernels and len(rows) == 2
+    assert all(r["reason"] == "missing or repeated trace part" for r in rows)
+    st.put(members[1:2])
+    assert run()[1][0]["calls"] == 2
+    assert run(exclude=[SPLIT_PREFIX + "01"])[1] == []
+
+
+@pytest.mark.parametrize("bad", [b"plain text", gzip.compress(b"broken")])
+def test_split_invalid_data(split_sample, bad):
+    st, run, _ = split_sample
+    members = make_parts()
+    st.put(members[:2] + [(members[2][0], bad, None)])
+    rows, kernels = run()
+    assert not kernels and all(r["status"] == "skipped" for r in rows)
+
+
+def test_split_changed_during_fetch(split_sample, monkeypatch):
+    st, run, _ = split_sample
+    st.put(make_parts())
+    with monkeypatch.context() as m:
+        m.setattr(st, "read_to_file", lambda _, path: Path(path).write_bytes(gzip.compress(b"x")))
+        rows, kernels = run()
+        assert not kernels and all(r["status"] == "error" for r in rows)
+    assert run()[1][0]["calls"] == 2
+
+
+def test_split_supersedes_partial_kernel_cache(split_sample, monkeypatch):
+    st, run, out = split_sample
+    st.put(make_parts())
+    _, kernels = run()
+    legacy = prof._part(str(out / "_parts"), "kernels", "f" * 64)
+    prof._write_part(legacy, kernels, prof.KERNEL_SCHEMA)
+    assert run()[1] == kernels
+    with monkeypatch.context() as m:
+        m.setattr(prof, "parse_torch", lambda *_: (kernels, {"note": "truncated after 1 events", "dropped": 0}))
+        st.put(make_parts(9))
+        rows, missing = run()
+        assert missing == []
+        assert {r["reason"] for r in rows} == {"incomplete split trace"}
+    assert run()[1][0]["total_us"] == 12
+
+
+@pytest.mark.parametrize("changed", ["sha", "size"])
+def test_split_profiles_catalog_mismatch(split_sample, tmp_path, monkeypatch, changed):
+    st, _, out = split_sample
+    st.put(make_parts())
+    manifest = prof.candidates(st.db, "traces/", [])
+    p, sha, size = manifest[0]
+    manifest[0] = (p, "0" * 64 if changed == "sha" else sha, size + (changed == "size"))
+    reads, recorded = [], []
+    read = st.read_to_file
+    def count(path, target):
+        reads.append(path)
+        read(path, target)
+    monkeypatch.setattr(st, "read_to_file", count)
+    ordinary, files, remaining, current = prof._split_profiles(
+        st, manifest, {}, str(out), str(tmp_path), recorded.append, 4)
+    assert not ordinary and not files and remaining == 1
+    assert current == {p for p, _, _ in manifest}
+    assert reads == [p]
+    assert len(recorded) == 3 and all(r["status"] == "error" for r in recorded)
+
+
+def test_split_profiles_multiple_groups(split_sample):
+    st, run, out = split_sample
+    group = make_parts()
+    other = [(p.replace("rank.", "worker."), b, None) for p, b, _ in make_parts(12)]
+    st.put(group + other)
+    rows, kernels = run(limit=3)
+    assert len(rows) == 3 and len(kernels) == 1
+    rows, kernels = run()
+    assert len(rows) == 6 and sorted(r["total_us"] for r in kernels) == [10, 15]
+    for part in (out / "_parts/split").glob("*.parquet"):
+        part.unlink()
+    assert run() == [rows, kernels]
+    assert run(exclude=["traces/job/rank."])[0] == rows[3:]
+
+
+def test_split_names():
+    for name in ("foo.trace.part00.json.gz", "rank.TRACE.PART000001.JSON.GZ"):
+        assert prof._SPLIT.fullmatch(name)
+    for field in ("trace", "part", "json", "gz", "00"):
+        assert not prof._SPLIT.fullmatch("foo.trace.part00.json.gz".replace(field, ""))
+    for short in ("0", "0000000", "0a"):
+        assert not prof._SPLIT.fullmatch(f"foo.trace.part{short}.json.gz")
+
+
+def test_split_profiles_member_cache(split_sample, tmp_path, monkeypatch):
+    st, _, out = split_sample
+    st.put(make_parts())
+    manifest = prof.candidates(st.db, "traces/", [])
+    read, calls, records = st.read_to_file, [], {}
+    def count(path, target):
+        calls.append(path)
+        read(path, target)
+    monkeypatch.setattr(st, "read_to_file", count)
+    def record(row):
+        records[row["path"]] = row
+    def check():
+        calls.clear()
+        prof._split_profiles(st, manifest[::-1], records.copy(), str(out), str(tmp_path), record, None)
+        assert calls == [p for p, _, _ in manifest]
+    check()
+    for p, _, _ in manifest:
+        records[p]["split"] = "old"
+        check()
+        del records[p]
+        check()
+    records[manifest[0][0]]["status"] = "error"
+    check()
+
+
+def test_split_skip_costs_and_errors(split_sample, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    st, _, out = split_sample
+    st.put(make_parts())
+    manifest = prof.candidates(st.db, "traces/", [])
+    for exc, status, reason, count in [(prof.Skip("invalid", 6), "skipped", "invalid", 6),
+                                       (OSError("read"), "error", "OSError", 0)]:
+        calls, records = [], []
+        def fail(path, target):
+            calls.append(path)
+            raise exc
+        monkeypatch.setattr(st, "read_to_file", fail)
+        clock = iter([1.125, 2.35956, 2.35956, 2.35956])
+        monkeypatch.setattr(prof, "time", SimpleNamespace(time=lambda: next(clock)))
+        prof._split_profiles(st, manifest, {}, str(out), str(tmp_path), records.append, None)
+        assert calls == [manifest[0][0]]
+        assert len(records) == len(manifest)
+        assert {(r["status"],r["reason"],r["rows_out"],r["rows_dropped"],r["seconds"])
+                for r in records} == {(status, reason, 0, count, 1.235)}
+
+
+def test_split_full_group_after_large_group_and_plain_log(split_sample):
+    st, run, _ = split_sample
+    st.put(make_parts() + [("traces/z.trace.part00.json.gz", gzip.compress(json.dumps(TORCH).encode()), None),
+                           ("traces/a/requests.jsonl", b'{"lat_s":2,"prompt_tokens":3}\n', None)])
+    rows, _ = run(limit=1)
+    assert [r["path"] for r in rows] == ["traces/z.trace.part00.json.gz"]
+    rows, _ = run()
+    assert len(rows) == 5
+    assert all(r["rows_dropped"] == 0 for r in rows)
+    assert [r["status"] for r in rows] == ["ok","ok","skipped","skipped","ok"]
+    assert rows[0]["kind"] == "requests" and rows[0]["rows_out"] == 1
+
+
+def test_split_invalid_magic(split_sample):
+    st, run, _ = split_sample
+    st.put([(SPLIT_PREFIX + "00.json.gz", b"invalid", None)])
+    rows, _ = run()
+    assert rows[0]["reason"] == "expected gzip trace part"
+
+
+def test_split_replay_preserves_ordinary_duplicate_owner(split_sample):
+    st, run, _ = split_sample
+    payload = b'{"lat_s":1.5,"output_tokens":20}\n'
+    skipped = b'{"phase":"warmup"}\n'
+    st.put(make_parts() + [("traces/a/requests.jsonl", payload, None),
+                           ("traces/b/requests.jsonl", payload, None),
+                           ("traces/c/requests.jsonl", skipped, None)])
+    run()
+    st.put([("traces/d/requests.jsonl", payload, None), ("traces/e/requests.jsonl", skipped, None)])
+    rows, _ = run()
+    reasons = {r["path"]: r["reason"] for r in rows}
+    assert reasons["traces/d/requests.jsonl"] == "duplicate of traces/a/requests.jsonl"
+    assert reasons["traces/e/requests.jsonl"] == "duplicate of traces/c/requests.jsonl"
+
+
+def test_split_concat_keeps_other_rows_and_request_sources(tmp_path):
+    src = SPLIT_PREFIX + "00.json.gz"
+    for schema, fix, expected in [(prof.KERNEL_SCHEMA, prof._reclass, ["other"]),
+                                  (prof.REQUEST_SCHEMA, None, [src, "other"])]:
+        directory = tmp_path / ("kernel" if fix else "request")
+        directory.mkdir()
+        data = [{"src": p, "kernel": "add", "cat": "kernel"} for p in (src, "other")]
+        prof._write_part(str(directory / "chunk.parquet"), data, schema)
+        out = str(tmp_path / "out.parquet")
+        assert prof._concat(str(directory), out, schema, fix) == len(expected)
+        assert pq.read_table(out)["src"].to_pylist() == expected
+
+
+def test_split_duplicate_links_ignore_only_skipped_aliases(split_sample):
+    st, run, out = split_sample
+    payload = b'{"lat_s":2.5,"output_tokens":8}\n'
+    original = "traces/a/requests.jsonl"
+    alias = "traces/b/requests.jsonl"
+    st.put([(original, payload, None)])
+    rows, _ = run()
+    journal = out / "_parts/journal.jsonl"
+    # A journal from a later refresh lists aliases after the canonical row.
+    for status, expected, letter in [("skipped", original, "c"), ("error", alias, "d")]:
+        with journal.open("a") as stream:
+            stream.write(json.dumps(dict(rows[0], path=alias, status=status,
+                                         reason="duplicate of " + original)) + "\n")
+        path = f"traces/{letter}/requests.jsonl"
+        st.put([(path, payload, None)])
+        current, _ = run()
+        assert next(r for r in current if r["path"] == path)["reason"] == "duplicate of " + expected
+
+
+def test_split_copy_replay_and_owner_change(split_sample, monkeypatch):
+    st, run, out = split_sample
+    group = make_parts()
+    copy = [(p.replace("rank.", "copy."), data, None) for p, data, _ in group]
+    st.put(group)
+    initial = run()
+    st.put(copy)
+    with monkeypatch.context() as m:
+        m.setattr(st, "read_to_file", lambda *_: pytest.fail("duplicate fetched"))
+        rows, kernels = run(limit=0)
+        assert kernels == initial[1] and rows[3:] == initial[0]
+        assert [r["reason"] for r in rows[:3]] == ["duplicate of " + p for p, _, _ in group]
+        assert {(r["status"], r["rows_out"], r["rows_dropped"], r["seconds"])
+                for r in rows[:3]} == {("skipped", 0, 0, 0.0)}
+        journal = out / "_parts/journal.jsonl"
+        before = journal.read_bytes()
+        assert run() == [rows, kernels]
+        assert journal.read_bytes() == before
+    rows, kernels = run(limit=3, exclude=["traces/job/rank."])
+    assert len(rows) == 3 and len(kernels) == 1 and kernels[0]["src"] == copy[0][0]
+
+
+def test_split_equal_groups_new_store(split_sample):
+    st, run, _ = split_sample
+    group = make_parts()
+    st.put(group + [(p.replace("rank.", "copy."), data, None) for p, data, _ in group])
+    for _ in range(2):
+        rows, kernels = run()
+        assert len(rows) == 6 and sum(k["total_us"] for k in kernels) == 10
+        assert sum(r["rows_out"] for r in rows) == 1
+
+
+def test_split_budget_progress_after_gap(split_sample):
+    st, run, _ = split_sample
+    group = make_parts()
+    st.put(group[::2] + [("traces/z/requests.jsonl", b'{"lat_s":1,"prompt_tokens":4}\n', None)])
+    rows, _ = run(limit=2)
+    assert len(rows) == 2
+    rows, _ = run(limit=2)
+    assert len(rows) == 3 and rows[-1]["kind"] == "requests" and rows[-1]["status"] == "ok"
+    st.put(group[1:2])
+    assert len(run(limit=3)[1]) == 1
+
+
+def test_split_failure_aliases_and_later_group(split_sample, monkeypatch):
+    st, run, _ = split_sample
+    group = make_parts()
+    copy = [(p.replace("rank.", "copy."), data, None) for p, data, _ in group]
+    later = [(p.replace("rank.", "worker."), data, None) for p, data, _ in make_parts(12)]
+    st.put(group + copy + later)
+    with monkeypatch.context() as m:
+        def fail(*args):
+            raise OSError("read")
+        m.setattr(st, "read_to_file", fail)
+        rows, kernels = run(limit=3)
+        assert not kernels and len(rows) == 6 and rows[0]["status"] == "error"
+    more, kernels = run(limit=3)
+    assert more[:6] == rows and len(more) == 9 and len(kernels) == 1
+    assert kernels[0]["total_us"] == 15
+    assert sorted(k["total_us"] for k in run()[1]) == [10, 15]
+
+
+@pytest.mark.parametrize("index", [0, 1, -1])
+def test_split_identity_includes_every_range(split_sample, index):
+    st, run, _ = split_sample
+    group = make_parts()
+    other = [(p.replace("rank.", "worker."), data, None) for p, data, _ in group]
+    path, data, _ = other[index]
+    # Valid gzip ranges with identical payloads and sizes but different hashes.
+    other[index] = (path, gzip.compress(gzip.decompress(data), mtime=1), None)
+    st.put(group + other)
+    rows, kernels = run()
+    assert len(rows) == 6 and len(kernels) == 2
+    assert {k["src"] for k in kernels} == {group[0][0], other[0][0]}
+
+
+def test_split_existing_owner_becomes_alias_then_recovers(split_sample):
+    st, run, _ = split_sample
+    group = make_parts()
+    copy = [(p.replace("rank.", "worker."), data, None) for p, data, _ in group]
+    st.put(group + copy)
+    # Both paths have independently cached successful outputs.
+    original = run(exclude=["traces/job/worker."])
+    alternate = run(exclude=["traces/job/rank."])
+    assert len(original[1]) == len(alternate[1]) == 1
+    for _ in range(2):
+        rows, kernels = run()
+        assert kernels == original[1] and len(rows) == 6
+        assert [r["reason"] for r in rows[3:]] == ["duplicate of " + p for p, _, _ in group]
+        assert all(r["status"] == "skipped" and r["rows_out"] == 0 for r in rows[3:])
+    # A cached file alone cannot validate a journal entry pointing to a
+    # different group when its owner leaves the catalog.
+    rows, kernels = run(exclude=["traces/job/rank."])
+    assert kernels == alternate[1] and rows[0]["status"] == "ok"
+    assert [r["reason"] for r in rows[1:]] == ["part of " + copy[0][0]] * 2
