@@ -494,13 +494,21 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
             return {"mode": "noop", "deltas": len(deltas)}
         start = nb + 1  # tiered: keep the big first delta
     deltas = gens[start:]
-    owner: dict = {}  # path -> index of the generation holding its live copy
+    # Keep the exact retained versions. A fold reads fresh versions only
+    # for its own paths, so neither the prior nor live digest is reliable.
+    retained = {}
+    paths = set()
     for i, g in enumerate(gens):
         for q in g.get("dead", ()):
-            owner.pop(q, None)
-        for q in _load_state(dest, g):
-            owner[q] = i
-    paths = {q for q, i in owner.items() if i >= start}
+            retained.pop(q, None)
+            paths.discard(q)
+        for q, sha in _load_state(dest, g).items():
+            if g["lo"] <= q <= g["hi"]:
+                if i < start:
+                    retained[q] = sha
+                else:
+                    retained.pop(q, None)
+                    paths.add(q)
     dead = sorted({q for g in deltas for q in g.get("dead", ())})
     rows = [r for r in catalog_rows(src, man["scope"] or ("",)) if r[0] in paths]
     t0 = time.time()
@@ -511,13 +519,15 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     if small:
         jobs = 1
     res = _run_build(src.spec, os.path.dirname(src.dir), rows, jobs, work, tag, 4 * SHARD_MIN) if rows else []
-    base_man = dict(man, gens=gens[:start])
     state = {q: sh for q, sh, *_ in rows}
+    retained.update(state)
+    snapshot = digest((q, retained[q]) for q in sorted(retained))
+    base_man = dict(man, gens=gens[:start], catalog_digest=snapshot)
     if not res:
         ep = os.path.join(work, tag + "-e.sqlite")
         w = GenWriter(ep); w.close({"lo": "", "hi": ""})
         res = [{"file": ep, "files": 0, "chunks": 0, "bytes": os.path.getsize(ep), "lo": "", "hi": ""}]
-    new = _publish(dest, res, state, tag, "delta", dead, base_man, man["scope"], man["catalog_digest"])
+    new = _publish(dest, res, state, tag, "delta", dead, base_man, man["scope"], snapshot)
     return {"mode": "merged" if start == nb else "merged-tail", "deltas_before": len(gens) - nb, "folded": len(deltas),
             "gens_after": len(new["gens"]), "files": len(rows),
             "tombstones": len(dead), "secs": round(time.time() - t0, 1)}
