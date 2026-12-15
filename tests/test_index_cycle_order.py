@@ -20,7 +20,7 @@ def _stub(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
-def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, update_rc: int = 0, small: str | None = None):
+def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, update_rc: int = 0, small: str | None = None, jobs: str | None = None):
     tools, work, home = tmp_path / "tools", tmp_path / "work", tmp_path / "home"
     (work / "venv" / "bin").mkdir(parents=True)
     tools.mkdir()
@@ -40,13 +40,15 @@ def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, update_rc: int = 
         (cyc / "last-ontology").write_text(str(int(time.time())))
     env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(home), WORK_VAR: str(work), STORE_VAR: "s3://example/store",
            "ONTOLOGY_EVERY_S": "3600"}
+    if jobs is not None:
+        env["INDEX_JOBS"] = jobs
     if small is not None:
         env[SMALL_VAR] = small
     r = subprocess.run(["bash", str(tools / "index_cycle.sh")], env=env,
                        capture_output=True, text=True, timeout=60)
     lines = calls.read_text().splitlines()
     assert priorities.read_text().splitlines()[0] == "-n 10 index update"
-    assert lines[0] == "index update --jobs 8"
+    assert lines[0] == f"index update --jobs {jobs or 8}"
     merges = [l for l in lines if l.startswith("index merge")]
     assert merges == [f"index merge --min-deltas 3 --small {small or 20000}"]
     steps = [" ".join(l.split()[:2]) for l in lines]
@@ -78,3 +80,9 @@ def test_update_error_keeps_failure_stamp_and_runs_due_ontology(tmp_path):
     rc, steps, cyc = _run(tmp_path, onto_due=True, update_rc=7)
     assert (rc, steps) == (1, ["index update", "ontology", "index merge"])
     assert (cyc / "last-fail").exists() and not (cyc / "last-ok").exists()
+
+
+@pytest.mark.parametrize("jobs", ["3", ""])
+def test_update_workers_accept_override_and_empty_default(tmp_path, jobs):
+    rc, steps, _ = _run(tmp_path, onto_due=False, jobs=jobs)
+    assert (rc, steps) == (0, ["index update", "index merge"])
