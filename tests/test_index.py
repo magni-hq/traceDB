@@ -297,3 +297,37 @@ def test_big_logs_index_head_and_tail_only(tmp_path, monkeypatch):
     build_index(st, st, jobs=1, work=str(tmp_path / "w")); st.sync(); ix = IndexSet.open(st)
     assert ix.search("startmarker", limit=5) and ix.search("endmarker", limit=5)
     assert [h["path"] for h in ix.search("middlemarker", limit=5)] == ["traces/r/notes.md"]   # .log: head+tail only
+
+
+@pytest.mark.parametrize("small,expected", [(0, 2), (1, 1), (2, 1)])
+def test_large_fold_keeps_tiered_deltas_single_shard(tmp_path, monkeypatch, small, expected):
+    import hashlib
+    st, work = mk(tmp_path)
+    try:
+        build_index(st, st, jobs=1, work=work)
+
+        def add(i):
+            st.put([(f"traces/n{i}.jsonl", json.dumps({"content": f"testword{i}"}).encode() + b"\n", {})])
+            update_index(st, st, jobs=1, work=work)
+        for i in range(4):
+            add(i)
+        # Force the size threshold that splits large merges, even on this tiny store.
+        monkeypatch.setattr(f"{merge_deltas.__module__}.SHARD_MIN", 1)
+        result = merge_deltas(st, st, jobs=2, work=work, min_deltas=3, small=small)
+        assert result["mode"] == "merged"
+        assert result["gens_after"] == 1 + expected
+        if small == 2:
+            add(4)
+            add(5)
+            result = merge_deltas(st, st, jobs=2, work=work, min_deltas=3, small=small)
+            assert result["mode"] == "merged-tail"
+            assert result["files"] == 2 and result["gens_after"] == 3
+        st.sync()
+        ix = IndexSet.open(st)
+        for gen in ix.man["gens"]:
+            sha = hashlib.sha256(st.read(gen["key"], max_bytes=-1)).hexdigest()[:12]
+            assert gen["key"].endswith(f"-{sha}.sqlite")
+        for i in range(6 if small == 2 else 4):
+            assert ix.search(f"testword{i}")[0]["path"] == f"traces/n{i}.jsonl"
+    finally:
+        st.close()
