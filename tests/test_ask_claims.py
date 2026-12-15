@@ -472,6 +472,6 @@ def test_comparison_excludes_self_pairs_and_numeric_prefixes_even_with_matching_
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE VIRTUAL TABLE claims USING fts5(text, kind UNINDEXED, src UNINDEXED)")
         db.executemany("INSERT INTO claims VALUES (?, 'measure', 'sample')",
-                       [("quick vs quick",), ("quick vs slow 9quick",), ("hardware vs slow",)])
-        for query in ("quick vs quick measured", "9quick vs slow measured quick", "hardware vs slow measured"):
+                       [("quick vs quick",), ("quick vs slow 9quick",), ("hardware vs slow",), ("quick vs hardware",)])
+        for query in ("quick vs quick measured", "9quick vs slow measured quick", "hardware vs slow measured", "quick vs hardware measured"):
             assert facts.measured_comparison(db, query, 1) is None
