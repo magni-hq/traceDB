@@ -352,7 +352,7 @@ def test_put_and_sync_skip_full_count_unless_asked(tmp_path, monkeypatch):
     a.put([("one", b"1" * 1000, None)])
     a.put([("two", b"2" * 1000, None)])
     assert b.sync() == {"segments": 2, "new": 2}
-    assert b.sync_if_stale() == {"segments": 2, "new": 0}
+    assert b.sync_if_stale(ttl=0) == {"segments": 2, "new": 0}
     assert calls == []
     assert b.sync(count=True)["entries"] == 7 and calls == [1]
 
@@ -529,3 +529,159 @@ def test_sync_reports_total_segments_after_incremental_pull(tmp_path):
     assert b.sync() == {"segments": 1, "new": 1}
     a.put([("second", b"2", None)])
     assert b.sync() == {"segments": 2, "new": 1}
+ENV = Store.__module__.split(".")[0].upper() + "_"
+
+
+def test_a_reader_answers_from_its_catalog_while_another_process_holds_the_write_lock(tmp_path, monkeypatch, caplog):
+    """Replay of 2026-12-15: every get/ls synced and queued on the catalog write lock behind a compaction rebuild, so
+    reads hung for minutes. A reader gives up the lock after its read lock wait and answers from what it holds;
+    a writer (plain sync) still waits, and the next reader sync once the lock is free applies what it missed."""
+    import sqlite3
+    monkeypatch.setenv(ENV + "READ_LOCK_WAIT", "0.2")
+    monkeypatch.setenv(ENV + "LOCK_WAIT", "0.5")
+    monkeypatch.delenv(ENV + "SYNC_TTL", raising=False)
+    be = LocalBackend(tmp_path / "b")
+    a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b", workers=2)
+    a.put([("one", b"1" * 1000, None)])
+    assert b.sync()["new"] == 1
+    a.put([("two", b"2" * 1000, None)])
+    other = sqlite3.connect(str(tmp_path / "cb" / "b" / "catalog.sqlite"), timeout=0)
+    other.execute("BEGIN IMMEDIATE")
+    caplog.set_level("INFO", logger=Store.__module__)
+    with monkeypatch.context() as check:
+        check.setattr(b, "count", lambda: pytest.fail("busy reader counted the catalog"))
+        t0 = time.time()
+        r = b.sync_if_stale()
+        assert time.time() - t0 < 5
+    assert any("catalog write lock busy" in rec.getMessage() and rec.args == (0.2,) for rec in caplog.records)
+    assert r == {"segments": 2, "new": 0, "behind": 1}
+    assert b.sync(count=True, lock_wait=0) == dict(r, entries=1)
+    assert b.read("one") == b"1" * 1000
+    assert b.locate("two") is None
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        b.sync()  # a writer (put, summary) still waits its full busy timeout and fails loud, never a silent skip
+    (prev,), = b.db.execute("PRAGMA busy_timeout")
+    assert prev == 500  # the reader's short wait does not leak into the connection's busy timeout
+    other.rollback(); other.close()
+    r = b.sync_if_stale()
+    assert r == {"segments": 2, "new": 1}
+    assert b.read("two") == b"2" * 1000
+
+
+def test_a_never_synced_reader_waits_for_the_lock_instead_of_answering_empty(tmp_path, monkeypatch):
+    monkeypatch.setenv(ENV + "SYNC_TTL", "60")
+    import sqlite3
+    monkeypatch.setenv(ENV + "READ_LOCK_WAIT", "0.1")
+    monkeypatch.setenv(ENV + "LOCK_WAIT", "0.3")
+    be = LocalBackend(tmp_path / "b")
+    Store(be, cache_dir=str(tmp_path / "ca"), name="a").put([("one", b"1" * 1000, None)])
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b", workers=2)
+    other = sqlite3.connect(str(tmp_path / "cb" / "b" / "catalog.sqlite"), timeout=0)
+    other.execute("BEGIN IMMEDIATE")
+    calls = []
+    begin = b.db.begin_write
+    monkeypatch.setattr(b.db, "begin_write", lambda w: (calls.append(w), begin(w))[1])
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        b.sync_if_stale()  # held past the full busy timeout (0.3 s): it fails loud, never answers empty
+    assert calls == [0.1, None]
+    other.rollback(); other.close()
+    assert b.sync_if_stale() == {"segments": 1, "new": 1}
+
+
+def test_a_never_synced_reader_gets_the_rows_when_the_lock_frees_after_its_read_wait(tmp_path, monkeypatch):
+    """A fresh cache must wait the full busy timeout, not raise after the short read wait."""
+    import sqlite3
+    import threading
+    monkeypatch.setenv(ENV + "READ_LOCK_WAIT", "0.2")
+    monkeypatch.setenv(ENV + "LOCK_WAIT", "5")
+    be = LocalBackend(tmp_path / "b")
+    Store(be, cache_dir=str(tmp_path / "ca"), name="a").put([("one", b"1" * 1000, None)])
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b", workers=2)
+    other = sqlite3.connect(str(tmp_path / "cb" / "b" / "catalog.sqlite"), timeout=0, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    t = threading.Timer(1.0, lambda: (other.rollback(), other.close()))
+    t.start()
+    t0 = time.time()
+    try:
+        r = b.sync_if_stale()
+    finally:
+        t.join()
+    assert time.time() - t0 >= 0.9
+    assert r == {"segments": 1, "new": 1}
+    assert b.read("one") == b"1" * 1000
+
+
+def test_a_reader_waits_5_s_for_the_lock_by_default(tmp_path, monkeypatch):
+    """Pin the default read wait the reader hands begin_write."""
+    st = sys.modules[Store.__module__]
+    monkeypatch.delenv(ENV + "READ_LOCK_WAIT", raising=False)
+    monkeypatch.delenv(ENV + "SYNC_TTL", raising=False)
+    be = LocalBackend(tmp_path / "b")
+    Store(be, cache_dir=str(tmp_path / "ca"), name="a").put([("one", b"1", None)])
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b", workers=2)
+    seen, real = [], b.db.begin_write
+    monkeypatch.setattr(b.db, "begin_write", lambda w=None: (seen.append(w), real(w))[1])
+    assert b.sync_if_stale() == {"segments": 1, "new": 1}
+    assert seen == [5.0] and st.READ_LOCK_WAIT_S == 5.0
+
+
+@pytest.mark.parametrize("raw,want", [("7", 7.0), ("0", 0.0), ("0.001", 0.001), ("-0.001", 5.0), ("-1", 5.0),
+                                      ("", 5.0), ("x", 5.0), ("nan", 5.0), ("inf", 5.0), ("1e7", 5.0),
+                                      ("2147483.647", 2147483.647), ("2147483.648", 5.0), (None, 5.0)])
+def test_read_lock_wait_falls_back_to_the_default_on_a_bad_env(monkeypatch, raw, want):
+    st = sys.modules[Store.__module__]
+    if raw is None:
+        monkeypatch.delenv(ENV + "READ_LOCK_WAIT", raising=False)
+    else:
+        monkeypatch.setenv(ENV + "READ_LOCK_WAIT", raw)
+    assert st.read_lock_wait() == want
+
+
+def test_begin_write_with_a_wait_gives_up_after_it_and_restores_the_busy_timeout(tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setenv(ENV + "LOCK_WAIT", "2")
+    s = Store(LocalBackend(tmp_path / "b"), cache_dir=str(tmp_path / "c"), name="s")
+    s.put([("one", b"1", None)])
+    path = str(tmp_path / "c" / "s" / "catalog.sqlite")
+    other = sqlite3.connect(path, timeout=0)
+    other.execute("BEGIN IMMEDIATE")
+    t0 = time.time()
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        s.db.begin_write(0.1)
+    assert time.time() - t0 < 1.5  # the short wait, not the 2 s busy timeout
+    (prev,), = s.db.execute("PRAGMA busy_timeout")
+    assert prev == 2000
+    other.rollback()
+    s.db.begin_write(0.1)  # free: it takes the lock and holds it
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        other.execute("BEGIN IMMEDIATE")
+    s.db.rollback()
+    other.close()
+
+
+def test_a_reader_reraises_a_catalog_error_that_is_not_the_lock(tmp_path, monkeypatch):
+    import sqlite3
+    be = LocalBackend(tmp_path / "b")
+    a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b")
+    a.put([("one", b"1", None)])
+    b.sync()
+    a.put([("two", b"2", None)])
+    def boom(wait_s=None):
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(b.db, "begin_write", boom)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        b.sync_if_stale(0)
+
+
+def test_begin_write_uses_exact_milliseconds_and_restores_original(st):
+    calls = []
+    st.db._c.set_trace_callback(calls.append)
+    try:
+        st.db.begin_write(1.25)
+        assert "PRAGMA busy_timeout=1250" in calls
+        assert calls.index("PRAGMA busy_timeout=1250") < calls.index("BEGIN IMMEDIATE")
+    finally:
+        st.db._c.set_trace_callback(None)
+        st.db.rollback()
