@@ -44,7 +44,8 @@ def store(tmp_path, monkeypatch):
             _m(model="acme/Omega-3B v0.34.0", model_family="omega", chip_id="r50", value=7.0, src_line=5, levers=[])]
     st.put([("facts/levers/part.parquet", _parquet(levers), {}),
             ("facts/measurements/part.parquet", _parquet(meas), {})])
-    return st
+    yield st
+    st.close()  # the catalog stays open otherwise: an unclosed-database ResourceWarning under -W error
 
 
 def _root(st):
@@ -136,7 +137,8 @@ def mk(tmp_path, monkeypatch):
             items.append(("facts/levers/part.parquet", _parquet(list(levers)), {}))
         st.put(items)
         return st, _root(st)
-    return make
+    yield make
+    st.close()
 
 
 def _db_rows(db):
@@ -238,9 +240,16 @@ def test_ask_waits_for_claims_up_to_the_timeout(store, monkeypatch):
     monkeypatch.setattr(ask, "facts_claims", lambda st, q: (waiting.wait(10), time.sleep(0.5), rows)[2])
     monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "3")
     assert ask.ask(store, "zeta-9b q900")["claims"] == rows
-    waiting.clear()
+    held = threading.Event()  # the leg finishes only after ask returns, however long ranking takes on a busy box
+    monkeypatch.setattr(ask, "facts_claims", lambda st, q: (held.wait(10), rows)[1])
     monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "0.1")
-    assert "claims" not in ask.ask(store, "zeta-9b q900")
+    t = time.time()
+    try:
+        r = ask.ask(store, "zeta-9b q900")
+    finally:
+        held.set()
+    assert "claims" not in r
+    assert r["timing"]["numbers_wait"] < 1 and time.time() - t < 9   # gave up at the timeout, not at the leg's end
 
 
 def test_cli_warm_builds_the_claims_db_here(store, tmp_path, monkeypatch, capfd):
@@ -258,7 +267,7 @@ def test_a_tmp_removed_by_another_build_after_glob_is_skipped(store, monkeypatch
     root = _root(store)
     gone = root / ".claims.997.1.tmp"
     real = facts.Path.glob
-    monkeypatch.setattr(facts.Path, "glob", lambda self, pat: iter([gone]) if pat == ".claims.*.tmp" else real(self, pat))
+    monkeypatch.setattr(facts.Path, "glob", lambda self, pat, **kw: iter([gone]) if pat == ".claims.*.tmp" else real(self, pat, **kw))  # 3.13 rglob passes kwargs
     assert facts.claims_db(root) is not None        # another process removed it after glob: build still runs
 
 
@@ -372,3 +381,14 @@ def test_a_runs_table_without_optional_columns_still_indexes(mk):
     r = facts.claims(_root(st), "zeta-9b q900 compile")
     assert [x["text"] for x in r["rows"]] == [
         f"acme/Zeta-9B-Instruct-FP8-dyn q900 2x eng 1.2.0 status ok log.compile_s (log compile s) = 19.0 s; {_TAIL}"]
+
+
+def test_cli_closes_its_store(store, tmp_path, monkeypatch):
+    import importlib
+    Store = type(store)
+    main = importlib.import_module(Store.__module__.split(".")[0] + ".cli").main
+    closed = []
+    real = Store.close
+    monkeypatch.setattr(Store, "close", lambda self: (closed.append(1), real(self))[1])
+    assert main(["--store", str(tmp_path / "s"), "sync"]) == 0
+    assert closed == [1]

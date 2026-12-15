@@ -105,11 +105,17 @@ def test_cli_prints_the_servers_answer_without_opening_the_store(server, capsys,
     assert json.loads(capsys.readouterr().out)["question"] == "gamma delta"
 
 
+class _St(str):
+    """A fake store: compares as its name; main() closes the store it opened."""
+    def close(self):
+        pass
+
+
 def test_cli_asks_in_process_without_a_server(sockdir, monkeypatch, capsys):
     from tracedb import cli
     import tracedb.store as store_mod
     monkeypatch.setenv("TRACEDB_ASK_SOCK", os.path.join(sockdir, "none.sock"))
-    monkeypatch.setattr(store_mod, "open_store", lambda url: "LOCAL")
+    monkeypatch.setattr(store_mod, "open_store", lambda url: _St("LOCAL"))
     seen = []
     monkeypatch.setattr(A, "ask", lambda st, q, limit, page, ist: seen.append((st, q)) or
                         {"question": q, "query": q, "hits": [], "timing": {"total": 0}})
@@ -262,7 +268,7 @@ def test_cli_passes_limit_and_page_to_the_server(server):
 def test_cli_index_store_never_uses_the_server(server, monkeypatch, capsys):
     from tracedb import cli
     import tracedb.store as store_mod
-    monkeypatch.setattr(store_mod, "open_store", lambda url: "OPEN:" + url)
+    monkeypatch.setattr(store_mod, "open_store", lambda url: _St("OPEN:" + url))
     seen = []
     monkeypatch.setattr(A, "ask", lambda st, q, limit=8, page=True, ist=None: seen.append((st, ist)) or
                         {"question": q, "query": q, "hits": [], "timing": {"total": 0}})  # the server could answer
