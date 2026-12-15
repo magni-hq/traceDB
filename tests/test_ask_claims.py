@@ -231,9 +231,17 @@ def test_ask_waits_for_claims_up_to_the_timeout(store, monkeypatch):
     import time
     from tracedb import ask
     rows = {"required": ["zeta-9b"], "match": '"zeta-9b"', "rows": [{"kind": "measure", "text": "t", "src": "s"}]}
-    waiting = threading.Event()  # set when ask reaches its facts wait, so the leg's 0.5 s counts from there
-    split = ask.split_parts  # runs on ask's own thread right before the wait
-    monkeypatch.setattr(ask, "split_parts", lambda q: (split(q), waiting.set())[0])
+    # split_parts runs before search. Release the claims worker at the end
+    # of ranking so a slow local ontology cannot consume the test delay.
+    waiting = threading.Event()
+
+    def ranked(part, *_):
+        waiting.set()
+        return [], part
+
+    monkeypatch.setattr(ask, "_load_onto", lambda: None)
+    monkeypatch.setattr(ask, "also", lambda question: [])
+    monkeypatch.setattr(ask, "_rank", ranked)
     monkeypatch.setattr(ask, "facts_numbers", lambda st, q: None)
     monkeypatch.setattr(ask, "facts_claims", lambda st, q: (waiting.wait(10), time.sleep(0.5), rows)[2])
     monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "3")
