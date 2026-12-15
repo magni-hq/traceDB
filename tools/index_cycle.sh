@@ -14,14 +14,16 @@ log() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
 fail=0
 log "index update"
 $T sync && nice -n 10 $T index update --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
-# every search opens every generation: keep base + 2 deltas. Each cycle folds the small tail of deltas (a few
-# thousand files, seconds); once that tail passes MERGE_SMALL files every delta folds into one (bigger, rarer).
-nice -n 10 $T index merge --min-deltas 3 --small "${MERGE_SMALL:-20000}" || { log "index merge rc=$?"; fail=1; }
 LASTO=$W/last-ontology; NOW=$(date +%s)
 if [ ! -f "$LASTO" ] || [ $((NOW - $(cat "$LASTO"))) -gt "${ONTOLOGY_EVERY_S:-3600}" ]; then
   log "ontology rebuild"
   $PY "$TL/tls13_client.py" get "${TRACEDB_STORE%/*}/setup/describe.json" describe.json 2>/dev/null || true
   if DESCRIBE=$W/describe.json nice -n 10 bash "$TL/rebuild_ontology.sh"; then echo "$NOW" > "$LASTO"; else log "ontology rc=$?"; fail=1; fi
 fi
+# merge runs last: a long fold (an hour on a loaded host) must not hold back the ontology rebuild, and a
+# timeout that kills the fold then loses only the fold, which the next cycle redoes.
+# every search opens every generation: keep base + 2 deltas. Each cycle folds the small tail of deltas (a few
+# thousand files, seconds); once that tail passes MERGE_SMALL files every delta folds into one (bigger, rarer).
+nice -n 10 $T index merge --min-deltas 3 --small "${MERGE_SMALL:-20000}" || { log "index merge rc=$?"; fail=1; }
 rm -f "$W/last-ok" "$W/last-fail"; date -u +%FT%TZ > "$W/last-$( [ $fail = 0 ] && echo ok || echo fail )"
 log "done fail=$fail"; exit $fail
