@@ -194,21 +194,25 @@ class Store:
                 last = getattr(self, "_last_sync", 0)
             if time.time() - last < ttl:
                 return None
-        return self.sync()
+        return self.sync(count=False)
 
-    def sync(self) -> dict:
+    def sync(self, count: bool = True) -> dict:
         """Pull only segments we do not have. One HEAD GET when nothing changed.
 
         Several processes share the catalog. Segments are downloaded and verified before the write lock is taken, and
         what is missing is decided again under the lock, so a process that waited for another's sync (or its full
-        rebuild after a compaction) applies only what is still missing, usually nothing."""
+        rebuild after a compaction) applies only what is still missing, usually nothing.
+
+        count=False leaves out "entries": a COUNT(*) over ~1M catalog rows took 63-436 s cold on a loaded host (read
+        callers timed out), and every read command (get/ls/locate/plan) paid it via
+        sync_if_stale and threw the number away."""
         self._last_sync = time.time()
         with self._lock:
             ids = self._segment_ids()
             plan = self._missing(ids)
             if plan is None:
                 self._touch_stamp()
-                return {"segments": len(ids), "new": 0, "entries": self.count()}
+                return {"segments": len(ids), "new": 0, **({"entries": self.count()} if count else {})}
             blobs = self._fetch_segments(plan[1])
             self.db.begin_write()
             try:
@@ -266,7 +270,7 @@ class Store:
                 self.db.rollback()
                 raise
             self._touch_stamp()
-            return {"segments": len(ids), "new": len(new), "entries": self.count()}
+            return {"segments": len(ids), "new": len(new), **({"entries": self.count()} if count else {})}
 
     def _missing(self, ids: list) -> "Optional[tuple[bool, list]]":
         """(rebuild?, segment ids to apply) against the catalog as it is now, or None when it is current."""
