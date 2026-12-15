@@ -263,6 +263,20 @@ def test_cold_prefix_left_out_of_default_search(tmp_path):
     assert build_index(st, st, jobs=1, work=work)["cold_gens"] == 1
 
 
+def test_replace_tail_cli(monkeypatch, tmp_path, capsys):
+    import importlib
+    package = IndexSet.__module__.rsplit(".", 1)[0]
+    cli = importlib.import_module(package + ".cli")
+    st, work = mk(tmp_path)
+    monkeypatch.setattr(importlib.import_module(package + ".store"), "open_store", lambda path: st)
+    build_index(st, jobs=1, work=work)
+    capsys.readouterr()
+    for i in range(3):
+        st.put([(f"repos/{i}.md", b"sparrow", {})])
+        assert cli.main(["--store", "local", "index", "update", "--small", "2", "--work", work]) == 0
+        assert json.loads(capsys.readouterr().out)["gens"] == min(i + 2, 3)
+
+
 def test_replace_tail_before_publish(tmp_path, monkeypatch):
     import inspect
     import sys
