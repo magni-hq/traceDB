@@ -85,3 +85,75 @@ def test_the_command_never_reads_the_callers_stdin(tmp_path, monkeypatch):
         os.close(saved)
         os.close(r)
         os.close(w)
+
+
+def test_rank_overlap_preserves_scores_and_timings(monkeypatch):
+    from types import SimpleNamespace
+    from threading import get_ident
+    owner = get_ident()
+
+    class Onto(HintOnlyOnto):
+        def find(self, q, limit):
+            assert (q, limit) == ("pelican", 10)
+            return [{"id": "forest"}, {"id": None, "kind": "hint"}]
+
+    class Index:
+        def search(self, text, **options):
+            assert text == "pelican"
+            assert options == dict(limit=15, per_file=1, snippets=True)
+            return [dict(path="forest/page", cmd="read", snippet="bird")]
+
+    expected = ask._rank("pelican", Onto(), Index(), 5, {})
+    assert expected[0][0]["via"] == ["ontology", "text"]
+    assert len(expected[0]) == 1
+    main = iter([10, 11.234])
+    worker = iter([34, 36.3456])
+    def clock():
+        return next(main if get_ident() == owner else worker)
+    timing = dict(find=3.0, search=4.0)
+    monkeypatch.setattr(ask, "time", SimpleNamespace(time=clock))
+    with ask.ThreadPoolExecutor(1) as pool:
+        assert ask._rank("pelican", Onto(), Index(), 5, timing, pool) == expected
+    assert timing == {"find": 5.35, "search": 5.23}
+
+
+def test_rank_overlap_in_ask(monkeypatch):
+    import importlib
+    import threading
+    from types import SimpleNamespace
+    index = importlib.import_module(ask.__package__ + ".index")
+    started, release = threading.Event(), threading.Event()
+    class Onto(HintOnlyOnto):
+        def find(self, q, limit):
+            started.set()
+            assert release.wait(5)
+            return [{"id": "forest"}]
+
+    class Index:
+        skipped = set()
+        def search(self, *args, **kwargs):
+            assert started.wait(5)
+            release.set()
+            raise ValueError("unavailable")
+
+    monkeypatch.setattr(index.IndexSet, "open", lambda *args: Index())
+    monkeypatch.setattr(ask, "_load_onto", Onto)
+    monkeypatch.setattr(ask, "also", lambda q: None)
+    monkeypatch.setattr(ask, "facts_numbers", lambda *args: None)
+    monkeypatch.setattr(ask, "facts_claims", lambda *args, **kwargs: None)
+    result = ask.ask(SimpleNamespace(sync_if_stale=lambda ttl: None), "pelican", page=False, limit=5)
+    assert result["query"] == "pelican"
+    assert [hit["id"] for hit in result["hits"]] == ["forest"]
+    assert result["timing"]["search_error"] == "ValueError('unavailable')"
+
+
+def test_rank_overlap_missing_sources():
+    class NoSubmit:
+        def submit(self, fn):
+            raise AssertionError("a lone lookup needs no extra worker")
+    class Index:
+        def search(self, *args, **kwargs):
+            return [dict(path="forest/page", cmd="read", snippet="bird")]
+    assert ask._rank("pelican", HintOnlyOnto(), None, 5, {}, NoSubmit()) == ([], "pelican")
+    ranked, _ = ask._rank("pelican", None, Index(), 5, {}, NoSubmit())
+    assert ranked[0]["via"] == ["text"]
