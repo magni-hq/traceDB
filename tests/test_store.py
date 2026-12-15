@@ -355,9 +355,57 @@ def test_a_never_synced_reader_waits_for_the_lock_instead_of_answering_empty(tmp
     other = sqlite3.connect(str(tmp_path / "cb" / "b" / "catalog.sqlite"), timeout=0)
     other.execute("BEGIN IMMEDIATE")
     with pytest.raises(sqlite3.OperationalError, match="locked"):
-        b.sync_if_stale()
+        b.sync_if_stale()  # held past the full busy timeout (0.3 s): it fails loud, never answers empty
     other.rollback(); other.close()
     assert b.sync_if_stale()["entries"] == 1
+
+
+def test_a_never_synced_reader_gets_the_rows_when_the_lock_frees_after_its_read_wait(tmp_path, monkeypatch):
+    """A fresh cache must wait the full busy timeout, not raise after the short read wait."""
+    import sqlite3
+    import threading
+    monkeypatch.setenv(ENV + "READ_LOCK_WAIT", "0.2")
+    monkeypatch.setenv(ENV + "LOCK_WAIT", "5")
+    be = LocalBackend(tmp_path / "b")
+    Store(be, cache_dir=str(tmp_path / "ca"), name="a").put([("one", b"1" * 1000, None)])
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b", workers=2)
+    other = sqlite3.connect(str(tmp_path / "cb" / "b" / "catalog.sqlite"), timeout=0, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    t = threading.Timer(1.0, lambda: (other.rollback(), other.close()))
+    t.start()
+    t0 = time.time()
+    try:
+        r = b.sync_if_stale()
+    finally:
+        t.join()
+    assert time.time() - t0 >= 0.9
+    assert r == {"segments": 1, "new": 1, "entries": 1}
+    assert b.read("one") == b"1" * 1000
+
+
+def test_a_reader_waits_5_s_for_the_lock_by_default(tmp_path, monkeypatch):
+    """Pin the default read wait the reader hands begin_write."""
+    st = sys.modules[Store.__module__]
+    monkeypatch.delenv(ENV + "READ_LOCK_WAIT", raising=False)
+    monkeypatch.delenv(ENV + "SYNC_TTL", raising=False)
+    be = LocalBackend(tmp_path / "b")
+    Store(be, cache_dir=str(tmp_path / "ca"), name="a").put([("one", b"1", None)])
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b", workers=2)
+    seen, real = [], b.db.begin_write
+    monkeypatch.setattr(b.db, "begin_write", lambda w=None: (seen.append(w), real(w))[1])
+    assert b.sync_if_stale()["entries"] == 1
+    assert seen == [5.0] and st.READ_LOCK_WAIT_S == 5.0
+
+
+@pytest.mark.parametrize("raw,want", [("7", 7.0), ("0", 0.0), ("0.001", 0.001), ("-0.001", 5.0), ("-1", 5.0),
+                                      ("", 5.0), ("x", 5.0), ("nan", 5.0), (None, 5.0)])
+def test_read_lock_wait_falls_back_to_the_default_on_a_bad_env(monkeypatch, raw, want):
+    st = sys.modules[Store.__module__]
+    if raw is None:
+        monkeypatch.delenv(ENV + "READ_LOCK_WAIT", raising=False)
+    else:
+        monkeypatch.setenv(ENV + "READ_LOCK_WAIT", raw)
+    assert st.read_lock_wait() == want
 
 
 def test_begin_write_with_a_wait_gives_up_after_it_and_restores_the_busy_timeout(tmp_path, monkeypatch):
