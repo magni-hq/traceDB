@@ -166,6 +166,9 @@ class Store:
             self.db.executescript("DROP TABLE entries; DROP TABLE segs;")
         self.db.executescript(SCHEMA)
         self.db.execute("PRAGMA journal_mode=WAL")
+        # A rebuild after a compaction writes ~1M rows in one transaction; the WAL file kept that size (300 MB) after
+        # every later checkpoint. Truncate it back to 64 MiB once a checkpoint has copied it.
+        self.db.execute("PRAGMA journal_size_limit=67108864")
         self.db.execute("PRAGMA synchronous=OFF")  # catalog is a rebuildable cache of immutable segments
         self.db.execute("PRAGMA mmap_size=268435456")
         self._pool = ThreadPoolExecutor(workers)
@@ -194,21 +197,32 @@ class Store:
                 last = getattr(self, "_last_sync", 0)
             if time.time() - last < ttl:
                 return None
-        return self.sync()
+        return self.sync(count=False)
 
-    def sync(self) -> dict:
-        """Pull only segments we do not have. One HEAD GET when nothing changed.
+    def sync(self, count: bool = True) -> dict:
+        """Pull only segments we do not have. One HEAD GET when nothing changed. Returns {"segments", "new"} and, when
+        count, "entries".
+
+        The full COUNT(*) runs after the write lock is released, and only when asked for: on a ~2M-row catalog under IO
+        pressure it took minutes cold, and every put paid it under the lock (put -> _append_segment -> sync) only to
+        drop the result. Internal callers pass count=False.
 
         Several processes share the catalog. Segments are downloaded and verified before the write lock is taken, and
         what is missing is decided again under the lock, so a process that waited for another's sync (or its full
         rebuild after a compaction) applies only what is still missing, usually nothing."""
+        res = self._sync_locked()
+        if count:
+            res["entries"] = self.count()
+        return res
+
+    def _sync_locked(self) -> dict:
         self._last_sync = time.time()
         with self._lock:
             ids = self._segment_ids()
             plan = self._missing(ids)
             if plan is None:
                 self._touch_stamp()
-                return {"segments": len(ids), "new": 0, "entries": self.count()}
+                return {"segments": len(ids), "new": 0}
             blobs = self._fetch_segments(plan[1])
             self.db.begin_write()
             try:
@@ -266,7 +280,7 @@ class Store:
                 self.db.rollback()
                 raise
             self._touch_stamp()
-            return {"segments": len(ids), "new": len(new), "entries": self.count()}
+            return {"segments": len(ids), "new": len(new)}
 
     def _missing(self, ids: list) -> "Optional[tuple[bool, list]]":
         """(rebuild?, segment ids to apply) against the catalog as it is now, or None when it is current."""
@@ -344,7 +358,7 @@ class Store:
         red = self.redactor()
         rstat = {"items": 0, "terms": 0, "binary_kept": 0}
         extra = {"redact": rstat} if red else {}
-        self.sync()
+        self.sync(count=False)
         known = {}
         todo = []
         for path, data, meta in items:
@@ -435,7 +449,7 @@ class Store:
             except CASConflict:
                 _cas_backoff(attempt, t0, retries)
                 attempt += 1
-        self.sync()
+        self.sync(count=False)
         return sid, segs
 
     def delete(self, paths: Iterable[str], compact: bool = True, retries: int = 20) -> dict:
@@ -443,7 +457,7 @@ class Store:
         names the deleted paths. Their bytes and the old segments stay in the bucket as orphans until gc.
         A tombstone is a valid empty flat row plus "d": a reader from before this change applies it as an empty
         entry instead of failing, and drops it once it runs this code."""
-        self.sync()
+        self.sync(count=False)
         want = sorted(set(paths))
         have = [p for p in want if self.db.execute("SELECT 1 FROM entries WHERE path=?", (p,)).fetchone()]
         if not have:
@@ -480,7 +494,7 @@ class Store:
         t0, attempt = time.monotonic(), 0
         while True:
             with self._lock:
-                self.sync()
+                self.sync(count=False)
                 etag, snap = self._head_etag, list(self._head_ids)
                 rows = []
                 for r in self.db.execute("SELECT path,sha,size,meta,exts FROM entries ORDER BY path"):
@@ -503,7 +517,7 @@ class Store:
             if tail is not None:
                 break
         self._adopt_merge(sid, snap, tail)
-        self.sync()
+        self.sync(count=False)
         return {"entries": len(rows), "segment": sid, "spliced": len(tail)}
 
     def _adopt_merge(self, sid: str, snap: list, tail: list) -> bool:
@@ -827,7 +841,7 @@ class Store:
     # ---------------------------------------------------------------- verify
     def verify(self, deep: bool = False) -> dict:
         """Every catalog entry's pack exists and is large enough; deep also re-hashes content."""
-        self.sync()
+        self.sync(count=False)
         packs = {}
         for (ex,) in self.db.execute("SELECT exts FROM entries"):
             for x in json.loads(ex):
