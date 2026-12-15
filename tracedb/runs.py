@@ -82,7 +82,12 @@ ARGS_LINE = re.compile(r"non-default args|server_args=|ServerArgs\(|args=Namespa
 COMPILE_S = re.compile(r"torch\.compile takes ([\d.]+) ?s in total|Compiling a graph for dynamic shape takes ([\d.]+) s|"
                        r"Graph capturing finished in ([\d.]+) secs|Capture cuda graph end\. Time elapsed: ([\d.]+) ?s|"
                        r"Compil\w+ .{0,40}(?:took|in) ([\d.]+) ?s")
-BOOT_S = re.compile(r"init engine \(profile, create kv cache, warmup model\) took ([\d.]+) seconds")
+BOOT_S = re.compile(r"init engine \(profile, create kv cache, warmup model\) took (\d+(?:\.\d+)?) s(?:econds)?\b"
+                    r"(?: \(compilation: (\d+(?:\.\d+)?) s\))?")
+
+
+def _longest_boot(server):
+    return max(BOOT_S.finditer(server), key=lambda m: float(m[1]), default=None)
 
 
 # ------------------------------------------------------------------ listing
@@ -559,11 +564,15 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
     for m in COMPILE_S.finditer(server):
         i = next(i for i, g in enumerate(m.groups()) if g)
         comp[i] = max(comp.get(i, 0.0), float(m.group(i + 1)))
-    if comp:
+    # Keep the compilation total paired with the slowest engine. Phase logs
+    # (including graph capture) are a fallback, never added to that total.
+    boot = _longest_boot(server)
+    if boot:
+        put("log.boot_s", boot[1], "s")
+    if boot and boot[2] is not None:
+        put("log.compile_s", boot[2], "s")
+    elif comp:
         put("log.compile_s", sum(comp.values()), "s")
-    boots = [float(next(g for g in m.groups() if g)) for m in BOOT_S.finditer(server)]
-    if boots:
-        put("log.boot_s", max(boots), "s")
     row["metrics"] = json.dumps(metrics, sort_keys=True)
 
     head = None
@@ -698,7 +707,9 @@ def classify(alllog: str, server: str, served: bool, ready: bool, metrics: dict,
     comp = (metrics.get("log.compile_s") or {}).get("value")
     boot = max([(metrics.get(k) or {}).get("value") or 0 for k in ("log.boot_s", "boot_s", "done.boot_s")])
     if comp and comp >= 60 and (comp >= 0.5 * boot if boot else comp >= 120):
-        m = COMPILE_S.search(server)
+        m = _longest_boot(server)
+        if not m or m[2] is None:
+            m = COMPILE_S.search(server)
         return "compile", (f"compile {comp:.0f}s of boot {boot:.0f}s; " if boot else f"compile {comp:.0f}s; ") + \
             (_line(server, m)[:220] if m else "")
     return "none_found", None

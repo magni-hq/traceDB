@@ -134,3 +134,31 @@ def test_error_after_shutdown_of_a_served_run_is_not_its_bottleneck():
 def test_error_after_shutdown_of_an_unserved_run_is_a_crash():
     r = row({"server.log": "Application startup complete.\n" + FATAL_AFTER_STOP})
     assert r["bottleneck"] == "crash"
+
+
+def test_reported_boot_pairs_engine_total_with_longest_worker():
+    prefix = "init engine (profile, create kv cache, warmup model) took "
+    log = ("Graph capturing finished in 12 secs\n" + prefix + "95 s (compilation: 93 s)\n"
+           + prefix + "120.25 s (compilation: 72.5 s)\n" + prefix + "40 s (compilation: 5 s)")
+    assert runs._longest_boot(log)[1] == "120.25"
+    r = served(log)
+    metrics = json.loads(r["metrics"])
+    assert metrics["log.boot_s"] == {"value": 120.25, "unit": "s"}
+    assert metrics["log.compile_s"] == {"value": 72.5, "unit": "s"}
+    assert r["bottleneck"] == "compile"
+    assert "compilation: 72.5 s" in r["bottleneck_evidence"]
+
+
+def test_reported_boot_zero_and_legacy_fallback():
+    prefix = "init engine (profile, create kv cache, warmup model) took "
+    phase = "INFO torch.compile takes 90.0 s in total\n"
+    for suffix in ["seconds", "s"]:
+        r = served(phase + prefix + "125 " + suffix)
+        assert "torch.compile takes" in r["bottleneck_evidence"]
+        assert json.loads(r["metrics"])["log.boot_s"]["value"] == 125
+    assert runs._longest_boot(prefix + "100 steps") is None
+    r = served(phase + prefix + "125 s (compilation: 0 s)")
+    assert json.loads(r["metrics"])["log.compile_s"]["value"] == 0
+    assert r["bottleneck"] == "none_found"
+    assert "torch.compile takes" in served("torch.compile takes 125 s in total")["bottleneck_evidence"]
+    assert "log.compile_s" not in json.loads(served(prefix + "125 s")["metrics"])
