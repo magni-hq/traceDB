@@ -271,6 +271,34 @@ def test_cli_index_store_never_uses_the_server(server, monkeypatch, capsys):
     capsys.readouterr()
 
 
+def test_depth_pairs():
+    def row(depth, context="C8", unit="tok/s", model="Demo", kind="measure"):
+        return dict(kind=kind, text=f"{model} X1 MTP k={depth} {context} = 10.5 {unit}", src=f"record-{depth}")
+
+    q = "demo x1 mtp depth 4 versus 1"
+    a, b, c, d = row(4), row(1), row(4, "C2"), row(1, "C2")
+    data = dict(required=["demo", "x1"], rows=[b, a, row(9), d, c])
+    assert A.depth_pairs(q, data) == [a, b, c, d]
+    assert A.depth_pairs("MTP 1 vs 4", data) == [b, a, d, c]
+    assert A.depth_pairs("MTP 4 vs 4", data) == []
+    assert A.depth_pairs("4 vs 1", data) == []
+    assert not A.depth_pairs(q, dict(data, rows=[a]))
+    assert not A.depth_pairs(q, dict(data, rows=[b]))
+    assert not A.depth_pairs(q, dict(data, rows=[a, dict(b, text=b["text"].replace("X1", "X1 rev"))]))
+    assert A.depth_pairs(q, {"error": "offline"}) == []
+    for other in [d, row(1, unit="ms"), row(1, kind="run"), row(8), dict(b, text="Demo X1 MTP k=1")]:
+        assert not A.depth_pairs(q, dict(data, rows=[a, other]))
+    assert not A.depth_pairs(q, dict(data, required=["demo", "x2"]))
+    assert not A.depth_pairs(q, dict(data, rows=[a, b], required=["demo", "x1", "extra"]))
+    assert not A.depth_pairs(q, dict(data, rows=[a, row(1, model="Demo v2")]))
+    result = dict(question=q, query=q, claims=data, hits=[], timing={},
+                  page=dict(id="guide", path="guide.md", text="guide"))
+    rendered = A.render(result)
+    expected = "\n".join(["## Measured draft depths"] + [f"- {r['text']}  ({r['src']})" for r in [a, b, c, d]])
+    assert "\n\n" + expected + "\n\n## best page" in rendered
+    assert "Measured draft depths" not in A.render(dict(result, question="MTP"))
+
+
 def test_cli_keeps_budget_exceeded_importable():
     from tracedb.cli import BudgetExceeded
     import tracedb.store as store_mod
