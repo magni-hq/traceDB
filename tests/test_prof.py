@@ -816,3 +816,35 @@ def test_split_replay_preserves_ordinary_duplicate_owner(split_sample):
     reasons = {r["path"]: r["reason"] for r in rows}
     assert reasons["traces/d/requests.jsonl"] == "duplicate of traces/a/requests.jsonl"
     assert reasons["traces/e/requests.jsonl"] == "duplicate of traces/c/requests.jsonl"
+
+
+def test_split_concat_keeps_other_rows_and_request_sources(tmp_path):
+    src = SPLIT_PREFIX + "00.json.gz"
+    for schema, fix, expected in [(prof.KERNEL_SCHEMA, prof._reclass, ["other"]),
+                                  (prof.REQUEST_SCHEMA, None, [src, "other"])]:
+        directory = tmp_path / ("kernel" if fix else "request")
+        directory.mkdir()
+        data = [{"src": p, "kernel": "add", "cat": "kernel"} for p in (src, "other")]
+        prof._write_part(str(directory / "chunk.parquet"), data, schema)
+        out = str(tmp_path / "out.parquet")
+        assert prof._concat(str(directory), out, schema, fix) == len(expected)
+        assert pq.read_table(out)["src"].to_pylist() == expected
+
+
+def test_split_duplicate_links_ignore_only_skipped_aliases(split_sample):
+    st, run, out = split_sample
+    payload = b'{"lat_s":2.5,"output_tokens":8}\n'
+    original = "traces/a/requests.jsonl"
+    alias = "traces/b/requests.jsonl"
+    st.put([(original, payload, None)])
+    rows, _ = run()
+    journal = out / "_parts/journal.jsonl"
+    # A journal from a later refresh lists aliases after the canonical row.
+    for status, expected, letter in [("skipped", original, "c"), ("error", alias, "d")]:
+        with journal.open("a") as stream:
+            stream.write(json.dumps(dict(rows[0], path=alias, status=status,
+                                         reason="duplicate of " + original)) + "\n")
+        path = f"traces/{letter}/requests.jsonl"
+        st.put([(path, payload, None)])
+        current, _ = run()
+        assert next(r for r in current if r["path"] == path)["reason"] == "duplicate of " + expected
