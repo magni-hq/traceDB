@@ -359,3 +359,34 @@ def test_relative_ontology_dirs_are_told_apart(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path / "b")
     A._load_onto()
     assert loads == [str(tmp_path / "a" / "onto"), str(tmp_path / "b" / "onto")]
+
+
+def test_excerpt_render_cites_quantity_before_page():
+    h = {"path": "code/test/run.sh", "snippet": "Blue [worker] [240] [items]/s", "id": "code/test", "via": ["text"], "cmd": "get"}
+    r = {"question": "worker blue 240 items/s", "query": "x", "timing": {}, "hits": [h],
+         "page": {"id": "ops/docs", "path": "ops/docs/README.md", "text": "overview"}}
+    out = A.render(r)
+    assert out.index("matching excerpt (code/test/run.sh)") < out.index(h["snippet"]) < out.index("best page")
+
+
+def test_excerpt_measurement_matches_all_requested_quantities_and_whole_terms():
+    q = "peak cache 24 GiB and 12.5 ms"
+    h = {"path": "results/file", "snippet": "CACHE peak 12.5 ms and [24] GiB"}
+    for value in ("124 GiB", "0.24 GiB", "x24 GiB", "24 GiBs", "24 GB"):
+        assert A.measurement_excerpt(q, [dict(h, snippet=h["snippet"].replace("24] GiB", value).replace("[", ""))]) is None
+    assert A.measurement_excerpt(q, [dict(h, snippet="24 GiB 12.5 ms cache")]) is None
+    assert A.measurement_excerpt(q, [dict(h, snippet="peak cache 24 GiB")]) is None
+    assert A.measurement_excerpt(q, [dict(h, path="traces/log"), {}, {"path": "code/a"}]) is None
+    assert A.measurement_excerpt("cache peak and data", [h]) is None
+    assert A.measurement_excerpt(q, [{}, h]) == ("results/file", h["snippet"])
+
+
+def test_excerpt_skip_lower_context_and_wrong_units():
+    q = "peak worker throughput 120 MB/s"
+    hit = {"path": "code/a", "snippet": "[120] [MB]/s worker throughput"}
+    assert A.measurement_excerpt(q, [hit]) is None
+    good = dict(hit, snippet="Worker peak throughput 120 MB/s")
+    assert A.measurement_excerpt(q, [hit, good]) == ("code/a", good["snippet"])
+    assert A.measurement_excerpt(q, [good, hit]) == ("code/a", good["snippet"])
+    assert A.measurement_excerpt(q, [dict(good, snippet="worker peak throughput 120 Mb/s")]) is None
+    assert A.measurement_excerpt(q, [dict(good, path="source/code/a")]) is None
