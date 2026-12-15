@@ -308,3 +308,24 @@ def test_put_without_compact_never_merges_past_the_threshold(tmp_path, monkeypat
     st.put([("x/5", b"v5", None)])                                  # default still compacts
     assert len(json.loads(st.b.get("HEAD"))["segments"]) == 1
     assert [st.read(f"x/{i}") for i in range(6)] == [f"v{i}".encode() for i in range(6)]
+
+
+def test_put_and_sync_skip_full_count_unless_asked(tmp_path, monkeypatch):
+    """A put (put -> _append_segment -> sync) never runs the full COUNT(*): on a ~2M-row catalog under IO pressure it
+    took minutes cold, under the write lock. `sync()` still reports entries; sync(count=False) does not."""
+    be = LocalBackend(tmp_path / "b")
+    a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b")
+    calls = []
+    monkeypatch.setattr(Store, "count", lambda self: calls.append(1) or 7)
+    a.put([("one", b"1" * 1000, None)])
+    a.put([("two", b"2" * 1000, None)])
+    assert b.sync(count=False) == {"segments": 2, "new": 2}
+    assert b.sync_if_stale() == {"segments": 2, "new": 0}
+    assert calls == []
+    assert b.sync()["entries"] == 7 and calls == [1]
+
+
+def test_catalog_wal_has_a_size_limit(tmp_path):
+    st = Store(LocalBackend(tmp_path / "b"), cache_dir=str(tmp_path / "c"), name="a")
+    assert st.db.execute("PRAGMA journal_size_limit").fetchone()[0] == 67108864
