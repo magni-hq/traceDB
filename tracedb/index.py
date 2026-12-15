@@ -778,7 +778,9 @@ class IndexSet:
             lo, hi, flo, fhi = (r[0] or 1), (r[1] or 0), r[2], r[3]
         out = []
         try:
-            rows = c.execute("SELECT rowid, rank FROM chunks WHERE chunks MATCH ? AND rowid BETWEEN ? AND ? ORDER BY rank LIMIT ?",
+            # Unary + preserves the FTS score but lets SQLite use its bounded LIMIT
+            # sorter instead of asking FTS5 to sort every match before the cutoff.
+            rows = c.execute("SELECT rowid, rank FROM chunks WHERE chunks MATCH ? AND rowid BETWEEN ? AND ? ORDER BY +rank LIMIT ?",
                              (q, lo, hi, n)).fetchall() if hi >= lo else []
             if rows:
                 meta = {}
@@ -789,7 +791,7 @@ class IndexSet:
                 out = [(sc, *meta[rid]) for rid, sc in rows if rid in meta]
             # identical chunks: files holding a copy of an indexed chunk score like the indexed one (restricted to the prefix's files)
             drows = rows if not prefix else c.execute(  # prefix: the indexed copy may live outside it
-                "SELECT rowid, rank FROM chunks WHERE chunks MATCH ? ORDER BY rank LIMIT ?", (q, n * _DUP_POOL_MULT)).fetchall()
+                "SELECT rowid, rank FROM chunks WHERE chunks MATCH ? ORDER BY +rank LIMIT ?", (q, n * _DUP_POOL_MULT)).fetchall()
         except Exception:
             return out
         if drows:
