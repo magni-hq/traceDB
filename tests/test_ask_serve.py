@@ -373,6 +373,7 @@ def test_complete_page_matches_whole_terms_and_preserves_other_ranks():
     assert [h["id"] for h in hits] == [names[2], names[0], names[1], names[3]]
     store.read_many.assert_called_once_with(keys[:3], max_bytes=-1)
     assert run("alpha beta.2")["id"] == names[2]
+    assert run("Alpha BETA.2")["id"] == names[2]
     assert run("alpha beta")["id"] == names[2]
     assert run("alpha beta.20") is None
     assert run("alp beta.2") is None
