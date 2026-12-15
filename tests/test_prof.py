@@ -589,3 +589,10 @@ def test_compressed_profile_names(store, tmp_path):
     src = pq.read_table(out / "sources.parquet").to_pylist()
     assert sorted(row["path"] for row in src) == sorted(prefix + name for name in names)
     assert all(row["kind"] == "torch" and row["status"] == "ok" and row["rows_out"] > 0 for row in src)
+
+
+def test_compressed_profile_names_keep_existing_candidates(store):
+    prefix = "traces/legacy/"
+    names = ["kernel.csv", "requests.jsonl", "report.nsys-rep", "per_req.json.gz", "prof.json.gz"]
+    store.put([(prefix + name, b"sample", None) for name in names])
+    assert [p for p, _, _ in prof.candidates(store.db, prefix, [])] == sorted(prefix + name for name in names)

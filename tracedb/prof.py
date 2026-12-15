@@ -713,7 +713,7 @@ def candidates(db, prefix: str, exclude: Iterable[str]) -> list[tuple[str, str, 
     ex = tuple(exclude)
     return sorted((p, s, z) for p, s, z, known in rows
                   if (known or re.search("trace|prof", os.path.basename(p), re.I))
-                  and not (ex and p.startswith(ex)))
+                  and not p.startswith(ex))
 
 
 def _read_journal(path: str) -> list[dict]:
