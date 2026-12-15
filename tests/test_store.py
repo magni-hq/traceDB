@@ -344,3 +344,42 @@ def test_put_and_sync_skip_full_count_unless_asked(tmp_path, monkeypatch):
 def test_catalog_wal_has_a_size_limit(tmp_path):
     st = Store(LocalBackend(tmp_path / "b"), cache_dir=str(tmp_path / "c"), name="a")
     assert st.db.execute("PRAGMA journal_size_limit").fetchone()[0] == 67108864
+
+
+def test_sync_counts_only_when_asked_and_after_the_lock(st, monkeypatch):
+    st.put([("one", b"1" * 100, None), ("two", b"2" * 100, None)])
+    seen = []
+    real = Store.count
+
+    def counting(self):
+        seen.append(self._lock._is_owned())
+        return real(self)
+    monkeypatch.setattr(Store, "count", counting)
+    assert st.sync() == {"segments": 1, "new": 0, "entries": 2}
+    assert seen == [False]                                  # counted once, with the sync lock released
+    assert st.sync(count=False) == {"segments": 1, "new": 0}
+    assert st.sync_if_stale(0) == {"segments": 1, "new": 0}
+    st.put([("three", b"3" * 100, None)])
+    assert seen == [False]                                  # neither put nor the stale sync paid the full count
+
+
+def test_sync_that_applies_a_segment_omits_entries_unless_asked(tmp_path):
+    be = LocalBackend(tmp_path / "b")
+    a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b")
+    a.put([("one", b"1" * 100, None)])
+    assert b.sync(count=False) == {"segments": 1, "new": 1}
+
+
+def test_catalog_caps_the_wal_at_64_mib(st):
+    assert st.db.execute("PRAGMA journal_size_limit").fetchone()[0] == 64 * 1024 * 1024
+
+
+def test_close_releases_the_catalog_and_the_fetch_pool(st):
+    import sqlite3
+    st.put([("one", b"1" * 100, None)])
+    st.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        st.db.execute("SELECT 1")
+    with pytest.raises(RuntimeError):
+        st._pool.submit(int)
