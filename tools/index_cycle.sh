@@ -12,6 +12,8 @@ W=${INDEX_CYCLE_DIR:-$TW/index-cycle}; mkdir -p "$W"; cd "$W" || exit 1
 exec 9>"$W/lock"; flock -n 9 || { echo "another index cycle is running"; exit 0; }
 log() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
 fail=0
+# This host runs periodic prefetch, which also prunes superseded generations.
+export INDEX_CYCLE_CACHE=1
 log "index update"
 $T sync && nice -n 10 $T index update --small "${MERGE_SMALL:-20000}" --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
 LASTO=$W/last-ontology; NOW=$(date +%s)

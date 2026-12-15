@@ -179,11 +179,15 @@ def test_prefetch_downloads_current_and_prunes_stale(tmp_path):
     assert prefetch(st)["downloaded"] == 0                      # idempotent
 
 
-def test_query_skips_big_uncached_generation_then_prefetch_fills_it(tmp_path, monkeypatch):
-    st, work = mk(tmp_path)
-    build_index(st, st, jobs=1, work=work); st.sync()
+@pytest.fixture
+def offline_index(monkeypatch):
     monkeypatch.setenv("TRACEDB_INDEX_LAZY", "0")
     monkeypatch.setenv("TRACEDB_INDEX_INLINE_MAX", "1")         # every generation counts as too big to fetch inline
+
+
+def test_query_skips_big_uncached_generation_then_prefetch_fills_it(tmp_path, offline_index):
+    st, work = mk(tmp_path)
+    build_index(st, st, jobs=1, work=work); st.sync()
     ix = IndexSet.open(st)
     assert ix.search("vllm oom") == [] and ix.skipped              # the query returns at once instead of downloading
     prefetch(st)
@@ -426,3 +430,89 @@ def test_bounded_rank_limit():
         queries = [s for s in sql if s.startswith("SELECT rowid, rank FROM chunks")]
         assert len(queries) == 3
         assert all("ORDER BY +rank LIMIT" in s for s in queries)
+
+
+@pytest.mark.parametrize("enabled,downloads", [("1", 0), ("0", 1), ("2", 1)])
+def test_seed_cache_base_delta(tmp_path, monkeypatch, offline_index, enabled, downloads):
+    import hashlib
+    from pathlib import Path
+    monkeypatch.setenv("INDEX_CYCLE_CACHE", enabled)
+    st, work = mk(tmp_path)
+    try:
+        build_index(st, jobs=1, work=work)
+        for term in ("nccl", "sparrow"):
+            if term == "sparrow":
+                st.put([("repos/news.md", b"sparrow migration", {})])
+                update_index(st, jobs=1, work=work, small=1)
+            ix = IndexSet.open(st)
+            key = ix.man["gens"][-1]["key"]
+            digest = st.locate(key)["sha"]
+            assert key.endswith("-" + digest[:12] + ".sqlite")
+            local = Path(st.dir) / ("idx-" + digest[:16] + ".sqlite")
+            assert local.exists() == (downloads == 0)
+            assert not list(Path(work).glob("*.sqlite"))
+            assert bool(ix.search(term)) == (downloads == 0)
+            assert bool(ix.skipped) == bool(downloads)
+            assert prefetch(st)["downloaded"] == downloads
+            assert hashlib.sha256(local.read_bytes()).hexdigest() == digest
+    finally:
+        st.close()
+
+
+@pytest.mark.parametrize("fault", ["missing", "digest", "modified", "symlink", "unset"])
+def test_seed_cache_rejects_stale_or_missing(tmp_path, monkeypatch, fault):
+    from pathlib import Path
+    st, work = mk(tmp_path)
+    put, locate = st.put, st.locate
+    monkeypatch.delenv("INDEX_CYCLE_CACHE", raising=False)
+    if fault != "unset":
+        monkeypatch.setenv("INDEX_CYCLE_CACHE", "1")
+
+    def publish(items):
+        result = put(items)
+        key, path, meta = items[0]
+        if meta.get("kind") == "index-gen":
+            stage = Path(path)
+            if fault == "modified":
+                stage.write_bytes(b"changed")
+            elif fault == "symlink":
+                target = stage.rename(tmp_path / "target")
+                stage.symlink_to(target)
+            elif fault in ("missing", "digest"):
+                entry = locate(key)
+                bad = None if fault == "missing" else dict(entry, sha=entry["sha"][:16] + "0"*48)
+                patch.setattr(st, "locate", lambda k: bad if k == key else locate(k))
+        return result
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(st, "put", publish)
+            build_index(st, jobs=1, work=work)
+        assert not list(Path(st.dir).glob("idx-*.sqlite"))
+        assert prefetch(st)["downloaded"] == 1
+    finally:
+        st.close()
+
+
+def test_seed_cache_cross_device(tmp_path, monkeypatch):
+    import errno
+    monkeypatch.setenv("INDEX_CYCLE_CACHE", "1")
+    st, work = mk(tmp_path)
+    replace = os.replace
+    attempts = []
+
+    def cross_device(src, dst):
+        if os.path.basename(dst).startswith("idx-"):
+            attempts.append(dst)
+            raise OSError(errno.EXDEV, "cross device")
+        return replace(src, dst)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", cross_device)
+            build_index(st, jobs=1, work=work)
+        assert len(attempts) == 1 and not os.path.exists(attempts[0])
+        assert prefetch(st)["downloaded"] == 1
+        assert IndexSet.open(st).search("nccl")
+    finally:
+        st.close()
