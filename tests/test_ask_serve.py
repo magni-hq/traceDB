@@ -279,6 +279,9 @@ def test_depth_pairs():
     a, b, c, d = row(4), row(1), row(4, "C2"), row(1, "C2")
     data = dict(required=["demo", "x1"], rows=[b, a, row(9), d, c])
     assert A.depth_pairs(q, data) == [a, b, c, d]
+    assert A.depth_pairs("demo x1 mtp depth 4 on 1 GPU", data) == []
+    both = [row(depth, unit="tok/s on 2 GPUs") for depth in (4, 1)]
+    assert A.depth_pairs(q, dict(data, rows=both)) == []
     later = dict(a, src="record-later", text=a["text"].replace("10.5", "12.0"))
     assert A.depth_pairs(q, dict(data, rows=[a, later, b])) == [a, b]
     assert A.depth_pairs(q, dict(data, rows=[later, a, b])) == [later, b]
