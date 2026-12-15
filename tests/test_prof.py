@@ -302,18 +302,32 @@ def test_request_alias_units_and_priority():
     assert prof.norm_request({"visible_ttft_dispatch_ms": 17, "wall_s": 9}) is None
 
 
+def test_request_alias_precedence():
+    # Each earlier field wins even when the lower-priority key was inserted first.
+    for column, fields in {
+        "ttft_ms": ("ttft_ms", "ttft_s", "ttft_us", "ttft_dispatch_ms", "ttft"),
+        "e2e_ms": ("e2e_ms", "latency_ms", "elapsed_ms", "lat_ms", "e2e_s", "latency_s",
+                   "lat_s", "elapsed_seconds", "elapsed_s", "e2e", "lat", "latency"),
+        "tpot_ms": ("tpot_ms", "itl_ms", "tpot_s", "itl_s", "mean_itl_ms"),
+    }.items():
+        for first, other in zip(fields, fields[1:]):
+            expected = prof.norm_request({first: 25.75})[column]
+            assert prof.norm_request({other: 8, first: 25.75})[column] == expected, (first, other)
+
+
 def test_request_alias_replay(store, tmp_path):
     prefix = "traces/alias/"
     raw = b'{"lat_s":1.25,"prompt_tokens":3}\n'
     store.put([(prefix + name + "/requests.jsonl", data, None) for name, data in [
         ("a", raw), ("b", raw), ("c", b'{"phase":"no latency"}\n'),
         ("d", b'{"phase":"unrelated"}\n'), ("e", b'{"phase":"changed"}\n'),
-        ("f", b'{"phase":"exception"}\n')]])
+        ("f", b'{"phase":"exception"}\n'), ("g", b'{"phase":"partial reason"}\n'),
+        ("h", b'{"phase":"nested reason"}\n')]])
     out = tmp_path / "replay"
     journal = out / "_parts" / "journal.jsonl"
     journal.parent.mkdir(parents=True)
     items = prof.candidates(store.db, prefix, [])
-    assert len(items) == 6
+    assert len(items) == 8
     reason = "no request lines with a latency metric (1 lines, 0 not JSON)"
     with journal.open("w") as stream:
         for i, (path, sha, _) in enumerate(items):
@@ -326,14 +340,18 @@ def test_request_alias_replay(store, tmp_path):
                 rec["sha"] = "previous"
             if i == 5:
                 rec["status"] = "error"
+            if i == 6:
+                rec["reason"] = "no request lines with a latency metric outside range"
+            if i == 7:
+                rec["reason"] = "unrelated: " + reason
             print(json.dumps(rec), file=stream)
 
     for _ in range(2):
         result = prof.run(store, str(out), prefix=prefix, jobs=1)
-        assert (result["requests"], result["sources"]) == (1, 6)
+        assert (result["requests"], result["sources"]) == (1, 8)
         entries = prof._read_journal(str(journal))
-        assert len(entries) == 8
-        by_path = {r["path"]: r for r in entries[6:]}
+        assert len(entries) == 10
+        by_path = {r["path"]: r for r in entries[8:]}
         assert by_path[items[0][0]]["status"] == "ok"
         assert by_path[items[2][0]]["request_aliases"] is True
         table = pq.read_table(out / "requests.parquet")
