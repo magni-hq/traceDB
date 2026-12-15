@@ -170,6 +170,7 @@ def live_summary(store) -> dict:
     R = got.get("registry")
     if R and R.get("rows"):
         rows = [x for x in R["rows"] if x.get("status") == "active"]
+        rows.sort(key=lambda x: (x.get("priority", float("inf")), x["lane"]))
         out["registry"] = {"source": src["registry"], "age": _age((R.get("meta") or {}).get("snapshot", "")),
                            "active": len(rows), "total": len(R["rows"]),
                            "lanes": [f"{x['lane']}: P{x.get('priority')} rsi={x.get('rsi')} {len(x.get('live') or [])}/"
@@ -177,7 +178,10 @@ def live_summary(store) -> dict:
                                      + (f", status {x['status_age_h']} h old{' STALE' if x.get('stale') else ''}"
                                         if x.get("status_age_h") is not None else ", no status line")
                                      + (f": {' '.join(str(x['status_head']).split())[:140]}" if x.get("status_head") else "")
-                                     for x in sorted(rows, key=lambda x: (x.get("priority", 9), x["lane"]))[:REGISTRY_ROWS]]}
+                                     for x in rows[:REGISTRY_ROWS]]}
+        # Bound the verbose status excerpts without dropping lower-priority active lanes.
+        out["registry"]["lanes"].extend(
+            f"{x['lane']}: P{x.get('priority', '?')} rsi={x.get('rsi', '?')}" for x in rows[REGISTRY_ROWS:])
     L = got.get("lanes")
     if L and "registry" not in out:
         out["lanes"] = {"source": src["lanes"], "age": _age(L.get("generated", "")),
