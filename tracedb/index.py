@@ -19,6 +19,7 @@ Index covers every catalog entry: text files by content (head+tail capped), ever
 Stdlib only; apsw is optional.
 """
 from __future__ import annotations
+import tempfile
 import hashlib, json, os, re, sqlite3, threading, time, uuid, zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
@@ -191,8 +192,15 @@ class GenWriter:
         self.c.execute("COMMIT")
         self.c.execute("INSERT INTO chunks(chunks) VALUES('optimize')")
         self.c.execute("INSERT INTO paths(paths) VALUES('optimize')")
-        self.c.execute("VACUUM")
-        self.c.close()
+        # Plain VACUUM copies the compacted database back over the original.
+        # A shard is private until publish, so move the finished copy instead.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(self.path))) as stage:
+            compact = os.path.join(stage, "compact.sqlite")
+            try:
+                self.c.execute("VACUUM INTO ?", (compact,))
+            finally:
+                self.c.close()
+            os.replace(compact, self.path)
 
 
 def catalog_rows(st: Store, prefixes=("",)) -> list[tuple]:
