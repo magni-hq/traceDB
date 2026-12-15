@@ -485,14 +485,16 @@ def test_tiered_parallel_fold_survives_updates(tmp_path, monkeypatch, flag):
     monkeypatch.setattr(module, "SHARD_MIN", 1)
     monkeypatch.setenv("MERGE_PARALLEL", flag)
     st, work = mk(tmp_path)
-    build_index(st, jobs=1, work=work)
+    bases = 2 if flag == "1" else 1
+    assert build_index(st, jobs=1, hot_gens=bases, work=work)["gens"] == bases
     for i in range(5):
         st.put([(f"repos/{i}.md", f"falconmarker{i} text".encode(), {})])
         update_index(st, jobs=1, work=work)
     count = 2 if flag == "1" else 1
-    assert merge_deltas(st, jobs=2, work=work, small=2)["gens_after"] == 1 + count
+    assert merge_deltas(st, jobs=2, work=work, small=2)["gens_after"] == bases + count
     st.sync()
-    first = IndexSet.open(st).man["gens"][1:]
+    first = IndexSet.open(st).man["gens"][bases:]
+    assert module._first_fold_size(first) == count
     assert all(g["key"].startswith(module.PREFIX_KEY + "g-mt") == (flag == "1") for g in first)
     assert merge_deltas(st, jobs=2, work=work, small=2)["mode"] == "noop"
     monkeypatch.delenv("MERGE_PARALLEL")
@@ -502,8 +504,8 @@ def test_tiered_parallel_fold_survives_updates(tmp_path, monkeypatch, flag):
         assert merge_deltas(st, jobs=2, work=work, small=2)["mode"] == "noop"
         st.sync()
         ix = IndexSet.open(st)
-        assert ix.man["gens"][1:-1] == first
-        assert len(ix.man["gens"]) == 2 + count
+        assert ix.man["gens"][bases:-1] == first
+        assert len(ix.man["gens"]) == bases + 1 + count
         assert ix.search(f"merlinmarker{key}")[0]["path"] == f"repos/{key}.md"
         assert not ix.search(f"falconmarker{key}")
         assert ix.search("falconmarker2")[0]["path"] == "repos/2.md"
