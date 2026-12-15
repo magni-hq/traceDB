@@ -159,3 +159,47 @@ def test_rank_overlap_missing_sources():
     assert ask._rank("pelican", HintOnlyOnto(), None, 5, {}, NoSubmit()) == ([], "pelican")
     ranked, _ = ask._rank("pelican", None, Index(), 5, {}, NoSubmit())
     assert ranked[0]["via"] == ["text"]
+
+
+def test_claims_single_builder(tmp_path, monkeypatch):
+    import fcntl
+    import importlib
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import ModuleType
+    import pytest
+
+    facts = importlib.import_module(ask.__package__ + ".facts")
+    # Use synthetic claim rows so this test also runs without Parquet support.
+    arrow = ModuleType("pyarrow")
+    arrow.parquet = ModuleType("pyarrow.parquet")
+    monkeypatch.setitem(sys.modules, "pyarrow", arrow)
+    monkeypatch.setitem(sys.modules, "pyarrow.parquet", arrow.parquet)
+    started, release = Event(), Event()
+    builds = []
+
+    def rows(root):
+        builds.append(root)
+        started.set()
+        assert release.wait(5)
+        yield "example", "kind", "source", ["name"]
+
+    monkeypatch.setattr(facts, "_claim_rows", rows)
+    db = tmp_path / ".claims.sqlite"
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(facts.claims_db, str(tmp_path))
+        try:
+            assert started.wait(5)
+            with (tmp_path / ".claims.lock").open() as lock, pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            second = pool.submit(facts.claims_db, tmp_path)
+        finally:
+            release.set()
+        assert first.result() == second.result() == db
+    assert builds == [tmp_path]
+    with (tmp_path / ".claims.lock").open() as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    (tmp_path / ".shas.json").write_text('{"levers/test": "changed"}')
+    assert facts.claims_db(tmp_path) == db
+    assert builds == [tmp_path, tmp_path]
