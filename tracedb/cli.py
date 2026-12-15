@@ -323,6 +323,8 @@ def main(argv=None):
         print(f"BUDGET: {e}", file=sys.stderr); print(json.dumps(e.plan.as_dict()), file=sys.stderr); return 3
     except NotFound as e:
         print(f"not found: {e}", file=sys.stderr); return 4
+    finally:
+        st.close()  # the catalog connection and the fetch pool: an embedding caller (tests, tools) would leak them
     return 0
 
 
