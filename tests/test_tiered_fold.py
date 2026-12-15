@@ -71,3 +71,37 @@ def test_worker_closes_catalog_even_on_failure(monkeypatch, fail):
     opener.assert_called_once_with("test", cache_dir="cache")
     worker.assert_called_once_with(store, ["row"], "out")
     store.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("cold", [[], ["traces/archive-x/"]])
+def test_manifest_clock_tracks_catalog_changes(monkeypatch, tmp_path, cold):
+    from inspect import getmodule
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    ix = getmodule(merge_deltas)
+    dest = Mock()
+    clock = Mock(side_effect=[100.25, 220.5, 370, 450.5])
+    monkeypatch.setattr(ix, "time", SimpleNamespace(time=clock))
+
+    shard = tmp_path / "chunk.sqlite"
+    shard.write_bytes(b"data")
+    parts = [dict(file=str(shard), lo="x", hi="x", files=1, chunks=1, bytes=4)]
+
+    def publish(previous, digest, expected, fold=False):
+        kind = "base" if previous is None else "delta"
+        result = ix._publish(dest, parts if fold else [], {"x": "abc"} if fold else {},
+                             "batch", kind, ["old"] if fold else [], previous, [""], digest,
+                             cold=cold if previous is None else None)
+        key, body, _ = dest.put.call_args.args[0][0]
+        assert key == ix.MANIFEST
+        assert json.loads(body) == result
+        assert result.get("cold", []) == cold
+        assert result["built"] == expected
+        assert result["catalog_digest"] == digest
+        return result
+
+    digest = "a" * 64
+    base = publish(None, digest, 100.25)
+    first = publish(base, digest, 100.25, fold=True)
+    second = publish(first, digest, 100.25)
+    publish(second, digest[:-1] + "b", 450.5)
