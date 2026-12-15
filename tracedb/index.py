@@ -195,22 +195,45 @@ class GenWriter:
         self.c.close()
 
 
+def _included(path):
+    return not path.startswith((PREFIX_KEY, "index/fts"))
+
+
 def catalog_rows(st: Store, prefixes=("",)) -> list[tuple]:
     """(path, sha, size, meta_json) of every entry under the prefixes, sorted by path, excluding the index itself."""
     out = {}
     for pf in prefixes:
         hi = pf + "\U0010ffff"
         for p, h, n, m in st.db.execute("SELECT path,sha,size,meta FROM entries WHERE path>=? AND path<? ORDER BY path", (pf, hi)):
-            if not p.startswith(PREFIX_KEY) and not p.startswith("index/fts"):
+            if _included(p):
                 out[p] = (p, h, n, m)
     return [out[k] for k in sorted(out)]
 
 
-def digest(rows) -> str:
+def _digest_count(rows):
     h = hashlib.sha256()
-    for p, sha, *_ in rows:
+    count = 0
+    for count, (p, sha, *_) in enumerate(rows, 1):
         h.update(p.encode() + b"\0" + sha.encode() + b"\n")
-    return h.hexdigest()
+    return h.hexdigest(), count
+
+
+def digest(rows) -> str:
+    value, _ = _digest_count(rows)
+    return value
+
+
+def catalog_digest(st: Store, prefixes=("",)) -> tuple[str, int]:
+    """Digest and entry count from one read-only snapshot. Keep overlapping scopes deduplicated."""
+    from contextlib import closing
+    from pathlib import Path
+    scope = tuple(prefixes)
+    if scope != ("",):
+        return _digest_count(catalog_rows(st, scope))
+    uri = (Path(st.dir) / "catalog.sqlite").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        rows = db.execute("SELECT path,sha FROM entries WHERE path>=? AND path<? ORDER BY path", ("", chr(0x10ffff)))
+        return _digest_count((p, sha) for p, sha in rows if _included(p))
 
 
 def _caps(path: str, size: int, head_cap: int, tail_cap: int):
@@ -428,10 +451,13 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
     man = _load_manifest(dest)
     if man is None:
         return build_index(src, dest, prefixes, jobs, work)
-    rows = catalog_rows(src, man["scope"] or prefixes)
+    scope = tuple(man["scope"] or prefixes)
+    current, count = catalog_digest(src, scope)
+    if current == man["catalog_digest"]:
+        return {"mode": "noop", "entries": count, "gens": len(man["gens"])}
+    # A writer can commit between reads. Publish the digest of the rows actually used.
+    rows = catalog_rows(src, scope)
     cd = digest(rows)
-    if cd == man["catalog_digest"]:
-        return {"mode": "noop", "entries": len(rows), "gens": len(man["gens"])}
     state: dict = {}
     for g in man["gens"]:  # oldest first: a gen's tombstones remove older entries, then its own files are added
         for p in g.get("dead", ()):
