@@ -1,18 +1,62 @@
+import os
+import re
+import shutil
+import subprocess
+import time
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parent.parent / "tools" / "index_cycle.sh"
+TEXT = SCRIPT.read_text()
+WORK_VAR = re.search(r"\$\{(\w+_WORK):-", TEXT).group(1)
+STORE_VAR = re.search(r"\$\{(\w+_STORE)%", TEXT).group(1)
+CLI = re.search(r"T=\$TW/venv/bin/(\w+)", TEXT).group(1)
 
 
-def _line_of(lines, needle):
-    hits = [i for i, l in enumerate(lines) if needle in l and not l.lstrip().startswith("#")]
-    assert len(hits) == 1, (needle, hits)
-    return hits[0]
+def _stub(path: Path, body: str) -> None:
+    path.write_text("#!/usr/bin/env bash\n" + body + "\n")
+    path.chmod(0o755)
 
 
-def test_the_merge_runs_after_the_update_and_the_ontology_rebuild():
-    lines = SCRIPT.read_text().splitlines()
-    update = _line_of(lines, " index update ")
-    onto = _line_of(lines, "rebuild_ontology.sh")
-    merge = _line_of(lines, " index merge ")
-    status = _line_of(lines, 'rm -f "$W/last-ok"')
-    assert update < onto < merge < status
+def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0):
+    tools, work, home = tmp_path / "tools", tmp_path / "work", tmp_path / "home"
+    (work / "venv" / "bin").mkdir(parents=True)
+    tools.mkdir()
+    home.mkdir()
+    shutil.copy(SCRIPT, tools / "index_cycle.sh")
+    calls = tmp_path / "calls"
+    log = f'echo "$*" >> "{calls}"'
+    _stub(work / "venv" / "bin" / CLI,
+          log + f'\n[ "$1 $2" = "index merge" ] && exit {merge_rc}\nexit 0')
+    _stub(work / "venv" / "bin" / "python", "exit 0")
+    _stub(tools / "rebuild_ontology.sh", f'echo ontology >> "{calls}"')
+    cyc = work / "index-cycle"
+    cyc.mkdir()
+    if not onto_due:
+        (cyc / "last-ontology").write_text(str(int(time.time())))
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), WORK_VAR: str(work), STORE_VAR: "s3://example/store",
+           "ONTOLOGY_EVERY_S": "3600"}
+    r = subprocess.run(["bash", str(tools / "index_cycle.sh")], env=env,
+                       capture_output=True, text=True, timeout=60)
+    lines = calls.read_text().splitlines()
+    merges = [l for l in lines if l.startswith("index merge")]
+    assert merges == ["index merge --min-deltas 3 --small 20000"]
+    steps = [" ".join(l.split()[:2]) for l in lines]
+    return r.returncode, steps, cyc
+
+
+@pytest.mark.parametrize("onto_due, expected", [
+    (True, ["sync", "index update", "ontology", "index merge"]),
+    (False, ["sync", "index update", "index merge"]),
+])
+def test_the_merge_runs_last_whether_or_not_the_ontology_is_due(tmp_path, onto_due, expected):
+    rc, steps, cyc = _run(tmp_path, onto_due=onto_due)
+    assert (rc, steps) == (0, expected)
+    assert (cyc / "last-ok").exists() and not (cyc / "last-fail").exists()
+
+
+def test_a_failed_merge_marks_the_cycle_failed(tmp_path):
+    rc, steps, cyc = _run(tmp_path, onto_due=False, merge_rc=3)
+    assert (rc, steps) == (1, ["sync", "index update", "index merge"])
+    assert (cyc / "last-fail").exists() and not (cyc / "last-ok").exists()
