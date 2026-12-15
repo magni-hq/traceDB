@@ -263,6 +263,33 @@ def test_cold_prefix_left_out_of_default_search(tmp_path):
     assert build_index(st, st, jobs=1, work=work)["cold_gens"] == 1
 
 
+def test_replace_tail_after_sharded_merge(tmp_path, monkeypatch):
+    import sys
+    module = sys.modules[IndexSet.__module__]
+    monkeypatch.setattr(module, "SHARD_MIN", 1)
+    st, work = mk(tmp_path)
+    build_index(st, jobs=1, work=work)
+    paths = [f"repos/{i}.md" for i in range(4)]
+    for i, path in enumerate(paths):
+        st.put([(path, f"finchmarker{i} sample".encode(), {})])
+        update_index(st, jobs=1, work=work)
+    assert merge_deltas(st, jobs=2, work=work)["gens_after"] == 3
+    st.sync()
+    first = IndexSet.open(st).man["gens"][1]
+    assert set(module._load_state(st, first)) == set(paths)
+    st.put([("repos/new.md", b"sparrow", {})])
+    update_index(st, jobs=2, work=work, small=2)
+    st.sync()
+    ix = IndexSet.open(st)
+    assert ix.man["gens"][1] == first
+    expected = {p for p in paths if p > first["hi"]} | {"repos/new.md"}
+    assert set(module._load_state(st, ix.man["gens"][2])) == expected
+    assert ix.search("sparrow")[0]["path"] == "repos/new.md"
+    for i, path in enumerate(paths):
+        assert ix.search(f"finchmarker{i}")[0]["path"] == path
+    assert update_index(st, jobs=2, work=work, small=2)["mode"] == "noop"
+
+
 def test_replace_tail_cli(monkeypatch, tmp_path, capsys):
     import importlib
     package = IndexSet.__module__.rsplit(".", 1)[0]

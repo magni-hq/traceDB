@@ -445,7 +445,9 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
     for g in man["gens"]:  # oldest first: a gen's tombstones remove older entries, then its own files are added
         for p in g.get("dead", ()):
             state.pop(p, None)
-        state.update(_load_state(dest, g))
+        # A sharded delta repeats the whole batch in every state file.
+        # A retained shard only covers its own inclusive path range.
+        state.update((p, sha) for p, sha in _load_state(dest, g).items() if g["lo"] <= p <= g["hi"])
     cur = {p: s for p, s, *_ in rows}
     gone = {p for p in state if p not in cur}
     changed = {p for p in cur if p in state and state[p] != cur[p]}
