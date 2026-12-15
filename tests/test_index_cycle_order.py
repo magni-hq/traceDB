@@ -43,8 +43,9 @@ def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, small: str | None
     r = subprocess.run(["bash", str(tools / "index_cycle.sh")], env=env,
                        capture_output=True, text=True, timeout=60)
     lines = calls.read_text().splitlines()
+    assert f"index update --small {small or 20000} --jobs 8" in lines
     merges = [l for l in lines if l.startswith("index merge")]
-    assert merges == [f"index merge --min-deltas 3 --small {small or 20000}"]
+    assert merges == [f"index merge --min-deltas 2 --small {small or 20000}"]
     steps = [" ".join(l.split()[:2]) for l in lines]
     return r.returncode, steps, cyc
 
