@@ -452,6 +452,11 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         except Exception as e:
             ix, timing["search_error"] = None, repr(e)[:200]
         parts = split_parts(question)
+        # Historical decisions can mention state words without requesting a live report.
+        decision = len(parts) == 1 and re.fullmatch(
+            r"what did (?:we|you) decide (?:about|on) (.+)", question.strip(), re.I)
+        if decision:
+            parts = [decision.group(1)]
         lists, queries = [], []
         for part in parts:
             r, q = _rank(part, onto, ix, limit, timing)
@@ -481,7 +486,7 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         out["claims"] = claims
     if ix is not None and ix.skipped:
         timing["index_skipped_gens"] = len(ix.skipped)
-    if {w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS:
+    if not decision and {w.lower() for w in re.findall(r"[A-Za-z]+", question)} & LIVE_WORDS:
         t = time.time()
         try:  # live state is an extra: a drifted status file must never cost the answer
             out["live"] = live_summary(store)
