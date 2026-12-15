@@ -308,3 +308,53 @@ def test_put_without_compact_never_merges_past_the_threshold(tmp_path, monkeypat
     st.put([("x/5", b"v5", None)])                                  # default still compacts
     assert len(json.loads(st.b.get("HEAD"))["segments"]) == 1
     assert [st.read(f"x/{i}") for i in range(6)] == [f"v{i}".encode() for i in range(6)]
+
+
+ENV = Store.__module__.split(".")[0].upper() + "_"
+
+
+def test_a_reader_answers_from_its_catalog_while_another_process_holds_the_write_lock(tmp_path, monkeypatch):
+    """Replay of 2026-12-15: every get/ls synced and queued on the catalog write lock behind a compaction rebuild, so
+    reads hung for minutes. A reader gives up the lock after its read lock wait and answers from what it holds;
+    a writer (plain sync) still waits, and the next reader sync once the lock is free applies what it missed."""
+    import sqlite3
+    monkeypatch.setenv(ENV + "READ_LOCK_WAIT", "0.2")
+    monkeypatch.setenv(ENV + "LOCK_WAIT", "0.5")
+    monkeypatch.delenv(ENV + "SYNC_TTL", raising=False)
+    be = LocalBackend(tmp_path / "b")
+    a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b", workers=2)
+    a.put([("one", b"1" * 1000, None)])
+    assert b.sync()["new"] == 1
+    a.put([("two", b"2" * 1000, None)])
+    other = sqlite3.connect(str(tmp_path / "cb" / "b" / "catalog.sqlite"), timeout=0)
+    other.execute("BEGIN IMMEDIATE")
+    t0 = time.time()
+    r = b.sync_if_stale()
+    assert time.time() - t0 < 5
+    assert r == {"segments": 2, "new": 0, "entries": 1, "behind": 1}
+    assert b.read("one") == b"1" * 1000
+    assert b.locate("two") is None
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        b.sync()  # a writer (put, summary) still waits its full busy timeout and fails loud, never a silent skip
+    (prev,), = b.db.execute("PRAGMA busy_timeout")
+    assert prev == 500  # the reader's short wait does not leak into the connection's busy timeout
+    other.rollback(); other.close()
+    r = b.sync_if_stale()
+    assert r["new"] == 1 and r["entries"] == 2 and "behind" not in r
+    assert b.read("two") == b"2" * 1000
+
+
+def test_a_never_synced_reader_waits_for_the_lock_instead_of_answering_empty(tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setenv(ENV + "READ_LOCK_WAIT", "0.1")
+    monkeypatch.setenv(ENV + "LOCK_WAIT", "0.3")
+    be = LocalBackend(tmp_path / "b")
+    Store(be, cache_dir=str(tmp_path / "ca"), name="a").put([("one", b"1" * 1000, None)])
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b", workers=2)
+    other = sqlite3.connect(str(tmp_path / "cb" / "b" / "catalog.sqlite"), timeout=0)
+    other.execute("BEGIN IMMEDIATE")
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        b.sync_if_stale()
+    other.rollback(); other.close()
+    assert b.sync_if_stale()["entries"] == 1
