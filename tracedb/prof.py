@@ -310,6 +310,8 @@ def parse_torch(local: str, facts: dict) -> tuple[list[dict], dict]:
             cat = _cat(str(raw))
             if cat is None or not isinstance(dur, (int, float)):
                 continue
+            if cat == "cuda_runtime" and (_num(dur) is None or dur < 0):
+                continue
             if cat != "cuda_runtime" and not 0 <= dur * 1e3 <= MAX_KERNEL_NS:
                 dropped += 1
                 continue
@@ -317,7 +319,7 @@ def parse_torch(local: str, facts: dict) -> tuple[list[dict], dict]:
     except Skip:
         raise
     except Exception as e:  # ijson / json errors: truncated or not a trace
-        if not agg.d:
+        if not any(c != "cuda_runtime" for c, _ in agg.d):
             raise Skip("unparseable JSON: %s" % type(e).__name__)
         facts = dict(facts, note="truncated after %d events" % n)
     if not any(c != "cuda_runtime" for c, _ in agg.d):
@@ -412,11 +414,9 @@ def parse_nsys_sqlite(local: str, facts: dict) -> tuple[list[dict], dict]:
 def _num(v) -> Optional[float]:
     if isinstance(v, bool) or v is None:
         return None
-    if isinstance(v, (int, float)):
-        return float(v) if v == v and v not in (float("inf"), float("-inf")) else None
     try:
-        f = float(str(v).strip().replace(",", ""))
-    except ValueError:
+        f = float(v) if isinstance(v, (int, float)) else float(str(v).strip().replace(",", ""))
+    except (ValueError, OverflowError):
         return None
     return f if f == f and f not in (float("inf"), float("-inf")) else None
 
