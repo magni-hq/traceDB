@@ -297,3 +297,29 @@ def test_big_logs_index_head_and_tail_only(tmp_path, monkeypatch):
     build_index(st, st, jobs=1, work=str(tmp_path / "w")); st.sync(); ix = IndexSet.open(st)
     assert ix.search("startmarker", limit=5) and ix.search("endmarker", limit=5)
     assert [h["path"] for h in ix.search("middlemarker", limit=5)] == ["traces/r/notes.md"]   # .log: head+tail only
+
+
+@pytest.mark.parametrize("argv", [["ask", "where", "--no-page", "--index-store", "{i}"],
+                                  ["search", "where", "--index-store", "{i}"],
+                                  ["index", "stats", "--dest-store", "{i}"]])
+def test_cli_closes_the_index_and_dest_store_it_opened(tmp_path, monkeypatch, argv):
+    import importlib, sys
+    pkg = open_store.__module__.split(".")[0]
+    S, main = sys.modules[open_store.__module__], importlib.import_module(pkg + ".cli").main
+    opened, real = [], S.open_store
+
+    def track(path):
+        s = real(path); opened.append(s)
+        close = s.close
+        def counted():
+            s.closed = True; close()
+        s.closed, s.close = False, counted
+        return s
+
+    monkeypatch.setattr(S, "open_store", track)
+    monkeypatch.delenv(pkg.upper() + "_ASK_HOST", raising=False)
+    try:
+        main(["--store", str(tmp_path / "s")] + [x.format(i=tmp_path / "i") for x in argv])
+    except (SystemExit, Exception):
+        pass
+    assert len(opened) == 2 and [s.closed for s in opened] == [True, True]
