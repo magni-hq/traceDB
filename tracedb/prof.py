@@ -735,15 +735,19 @@ def _reclass(t: pa.Table) -> pa.Table:
     return t.set_column(t.schema.get_field_index("kernel_class"), "kernel_class", pa.array(cls, pa.string()))
 
 
-def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None) -> int:
+def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=()) -> int:
     files = sorted(os.path.join(parts_dir, f) for f in os.listdir(parts_dir) if f.endswith(".parquet")) \
         if os.path.isdir(parts_dir) else []
+    files.extend(extra)
     n = 0
     tmp = out + ".tmp"
     with pq.ParquetWriter(tmp, schema, compression="zstd", compression_level=6) as w:
         buf, rows = [], 0
         for f in files:
             t = pq.read_table(f, schema=schema)
+            # Older builds sometimes indexed a truncated first member alone.
+            if fix is _reclass and f not in extra and t.num_rows and _SPLIT.fullmatch(t["src"][0].as_py()):
+                continue
             buf.append(fix(t) if fix else t)
             rows += t.num_rows
             if rows >= 500000:
@@ -787,6 +791,77 @@ def _requests(parts_dir: str, out: str) -> int:
     return count
 
 
+_SPLIT = re.compile(r"(.+\.trace\.part)([0-9]{2,6})\.json\.gz", re.I)
+
+
+def _split_profiles(store, manifest, done, parts, tmp, record, limit):
+    """Reassemble independently compressed byte ranges before parsing the JSON document."""
+    groups = {}
+    ordinary = []
+    for path, sha, size in manifest:
+        m = _SPLIT.fullmatch(path)
+        if m:
+            groups.setdefault(m[1], []).append((int(m[2]), path, sha, size))
+        else:
+            ordinary.append((path, sha, size))
+    active = []
+    current = set()
+    for members in groups.values():
+        members.sort()
+        first = members[0][1]
+        current.update(p for _, p, _, _ in members)
+        token = hashlib.sha256(json.dumps(members).encode()).hexdigest()
+        target = _part(parts, "split", token)
+        previous = [done.get(p, {}) for _, p, _, _ in members]
+        if (all(r.get("split") == token for r in previous)
+                and previous[0].get("status") == "ok" and os.path.isfile(target)):
+            active.append(target)
+            continue
+        if limit is not None:
+            if limit < len(members):
+                continue
+            limit -= len(members)
+        start = time.time()
+        try:
+            if [i for i, *_ in members] != list(range(len(members))):
+                raise Skip("missing or repeated trace part")
+            with tempfile.TemporaryDirectory(dir=tmp) as work:
+                joined = os.path.join(work, "trace.json.gz")
+                piece = os.path.join(work, "piece")
+                with open(joined, "wb") as out:
+                    for _, path, sha, size in members:
+                        store.read_to_file(path, piece)
+                        digest = hashlib.sha256()
+                        with open(piece, "rb") as f:
+                            if f.read(2) != b"\x1f\x8b":
+                                raise Skip("expected gzip trace part")
+                            f.seek(0)
+                            for buf in iter(lambda: f.read(1 << 20), b""):
+                                digest.update(buf)
+                                out.write(buf)
+                        if digest.hexdigest() != sha or os.path.getsize(piece) != size:
+                            raise ValueError("trace part changed while reading")
+                rows, info = parse_torch(joined, path_facts(first))
+                if info["note"]:
+                    raise Skip("incomplete split trace")
+                _write_part(target, rows, KERNEL_SCHEMA)
+            active.append(target)
+            status, reason, count, dropped = "ok", None, len(rows), info["dropped"]
+        except Skip as exc:
+            status, reason, count, dropped = "skipped", str(exc), 0, exc.dropped
+        except Exception as exc:
+            status, reason, count, dropped = "error", type(exc).__name__, 0, 0
+        for _, path, sha, size in members:
+            row = dict(path=path, kind="torch", sha=sha, size=size, split=token,
+                       status=status, reason=reason, rows_out=count, rows_dropped=dropped,
+                       seconds=round(time.time() - start, 3))
+            if path != first and status == "ok":
+                row.update(status="skipped", reason="part of " + first, rows_out=0, rows_dropped=0)
+            if any(done.get(path, {}).get(k) != v for k, v in row.items() if k != "seconds"):
+                record(row)
+    return ordinary, active, limit, current
+
+
 def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterable[str] = (),
         spec: Optional[str] = None, cache_dir: Optional[str] = None, name: Optional[str] = None,
         nsys: Optional[str] = None, limit: Optional[int] = None, log=print) -> dict:
@@ -796,11 +871,18 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     os.makedirs(tmp, exist_ok=True)
     journal = os.path.join(parts, "journal.jsonl")
     done = {r["path"]: r for r in _read_journal(journal)}
-    seen_sha = {r["sha"]: r["path"] for r in done.values() if r.get("status") != "skipped"
-                or not str(r.get("reason", "")).startswith("duplicate of")}
-    todo = []
+    def record(r):
+        done[r["path"]] = r
+        with open(journal, "a") as f:
+            f.write(json.dumps(r) + "\n")
+
     t0 = time.time()
-    for path, sha, size in candidates(store.db, prefix, exclude):
+    manifest = candidates(store.db, prefix, exclude)
+    ordinary, split_files, limit, current = _split_profiles(store, manifest, done, parts, tmp, record, limit)
+    seen_sha = {r["sha"]: r["path"] for r in done.values() if "split" not in r and (
+                r.get("status") != "skipped" or not str(r.get("reason", "")).startswith("duplicate of"))}
+    todo = []
+    for path, sha, size in ordinary:
         prior = done.get(path)
         if prior:
             # Retry legacy no-latency skips once, preserving existing duplicate links.
@@ -818,15 +900,10 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
             continue
         seen_sha[sha] = path
         todo.append((path, sha, size, kind_of(path)))
-    if limit:
+    if limit is not None:
         todo = todo[:limit]
     todo.sort(key=lambda x: -x[2])  # biggest first so one huge file does not finish alone at the end
     log("prof: %d to process, %d already in the journal" % (len(todo), len(done)))
-
-    def record(r):
-        done[r["path"]] = r
-        with open(journal, "a") as f:
-            f.write(json.dumps(r) + "\n")
 
     k = 0
     if jobs <= 1:
@@ -846,9 +923,10 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
                     log("prof: %d/%d (%.0f s)" % (k, len(todo), time.time() - t0))
     shutil.rmtree(tmp, ignore_errors=True)
 
-    nk = _concat(os.path.join(parts, "kernels"), os.path.join(out, "kernels.parquet"), KERNEL_SCHEMA, _reclass)
+    nk = _concat(os.path.join(parts, "kernels"), os.path.join(out, "kernels.parquet"), KERNEL_SCHEMA, _reclass, extra=split_files)
     nr = _requests(os.path.join(parts, "requests"), os.path.join(out, "requests.parquet"))
-    src = sorted(done.values(), key=lambda r: r["path"])
+    src = sorted((r for r in done.values() if not _SPLIT.fullmatch(r["path"]) or r["path"] in current),
+                 key=lambda r: r["path"])
     pq.write_table(pa.Table.from_pylist([{f.name: r.get(f.name) for f in SOURCE_SCHEMA} for r in src],
                                         schema=SOURCE_SCHEMA), os.path.join(out, "sources.parquet"),
                    compression="zstd")
