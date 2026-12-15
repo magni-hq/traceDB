@@ -173,6 +173,35 @@ class IngestLock(unittest.TestCase):
         r = subprocess.run([sys.executable, "-c", code, self.lock], env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(json.loads(r.stdout), False, r.stderr)
 
+    def test_orphaned_lock_requires_granted_exclusive_flock_and_dead_pid(self):
+        import importlib
+        import io
+        from unittest.mock import patch
+        locks = importlib.import_module(PKG + ".ingest_lock")
+        Path(self.lock).touch()
+        target = os.stat(self.lock)
+        unrelated = os.stat(self.d)
+        record = b"lock: 1: FLOCK ADVISORY WRITE 123"
+        with patch.object(os, "listdir", return_value=["5", "6", "7"]), \
+                patch.object(os.path, "exists", side_effect=lambda p: p != "/proc/123"):
+            for line, expected in [
+                (record, True), (record + b"0", False), (record[:-4], False),
+                (record[:-3] + b"?", False), (b"", False),
+                (record.replace(b"lock:", b"note:"), False),
+                (record.replace(b"WRITE", b"READ"), False),
+                (record.replace(b"FLOCK", b"POSIX"), False),
+                (record.replace(b"ADVISORY", b"OTHER"), False),
+                (record.replace(b"1:", b"1: ->"), False),
+            ]:
+                with self.subTest(line=line), \
+                        patch.object(os, "fstat", side_effect=[OSError(), unrelated, target]) as stat, \
+                        patch("builtins.open", return_value=io.BytesIO(b"pos: 0\n" + line)) as info:
+                    self.assertIs(locks._orphaned_lock(self.lock), expected)
+                    self.assertEqual(stat.call_count, 3)
+                    info.assert_called_once_with("/proc/self/fdinfo/7", "rb")
+        with patch.object(os, "listdir", side_effect=OSError()):
+            self.assertIs(locks._orphaned_lock(self.lock), False)
+
     @unittest.skipUnless(sys.platform == "linux", "requires Linux fdinfo")
     def test_inherited_dead_writer_fails_closed(self):
         import importlib
