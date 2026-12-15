@@ -12,6 +12,7 @@ TEXT = SCRIPT.read_text()
 WORK_VAR = re.search(r"\$\{(\w+_WORK):-", TEXT).group(1)
 STORE_VAR = re.search(r"\$\{(\w+_STORE)%", TEXT).group(1)
 CLI = re.search(r"T=\$TW/venv/bin/(\w+)", TEXT).group(1)
+SMALL_VAR = re.search(r"--small \"\$\{(\w+):-", TEXT).group(1)
 
 
 def _stub(path: Path, body: str) -> None:
@@ -19,7 +20,7 @@ def _stub(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
-def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0):
+def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, small: str | None = None):
     tools, work, home = tmp_path / "tools", tmp_path / "work", tmp_path / "home"
     (work / "venv" / "bin").mkdir(parents=True)
     tools.mkdir()
@@ -37,11 +38,13 @@ def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0):
         (cyc / "last-ontology").write_text(str(int(time.time())))
     env = {"PATH": os.environ["PATH"], "HOME": str(home), WORK_VAR: str(work), STORE_VAR: "s3://example/store",
            "ONTOLOGY_EVERY_S": "3600"}
+    if small is not None:
+        env[SMALL_VAR] = small
     r = subprocess.run(["bash", str(tools / "index_cycle.sh")], env=env,
                        capture_output=True, text=True, timeout=60)
     lines = calls.read_text().splitlines()
     merges = [l for l in lines if l.startswith("index merge")]
-    assert merges == ["index merge --min-deltas 3 --small 20000"]
+    assert merges == [f"index merge --min-deltas 3 --small {small or 20000}"]
     steps = [" ".join(l.split()[:2]) for l in lines]
     return r.returncode, steps, cyc
 
@@ -60,3 +63,8 @@ def test_a_failed_merge_marks_the_cycle_failed(tmp_path):
     rc, steps, cyc = _run(tmp_path, onto_due=False, merge_rc=3)
     assert (rc, steps) == (1, ["sync", "index update", "index merge"])
     assert (cyc / "last-fail").exists() and not (cyc / "last-ok").exists()
+
+
+def test_the_small_tail_size_comes_from_the_env_when_set(tmp_path):
+    rc, steps, _ = _run(tmp_path, onto_due=False, small="500")
+    assert (rc, steps) == (0, ["sync", "index update", "index merge"])
