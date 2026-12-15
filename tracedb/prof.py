@@ -303,7 +303,7 @@ def parse_torch(local: str, facts: dict) -> tuple[list[dict], dict]:
                 us = _num(dur)
                 if us is not None and us >= 0:
                     if raw == "Trace":
-                        trace_max = max(trace_max or 0., us)
+                        trace_max = us if trace_max is None else max(trace_max, us)
                     else:
                         python_calls += 1
                 continue
