@@ -380,6 +380,10 @@ def test_historical_decision_routes_topic_and_keeps_live_queries(monkeypatch):
         result = A.ask(store, q)
         assert result["query"] == q
     assert live.call_count == 3
+    q = "show status what did we decide on labels"
+    result = A.ask(store, q)
+    assert result["query"] == q and result["live"] == {"active": True}
+    assert live.call_count == 4
     monkeypatch.setattr(A, "split_parts", lambda q: ["status colors", "current status"])
     result = A.ask(store, "what did we decide on status colors? current status?")
     assert result["query"] == "status colors | current status"
