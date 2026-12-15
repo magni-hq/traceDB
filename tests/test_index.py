@@ -172,7 +172,8 @@ def test_prefetch_downloads_current_and_prunes_stale(tmp_path):
     st, work = mk(tmp_path)
     build_index(st, st, jobs=2, work=work)
     stale = os.path.join(st.dir, "idx-00000000deadbeef.sqlite")
-    open(stale, "wb").write(b"old generation")
+    with open(stale, "wb") as stream:
+        stream.write(b"old generation")
     r = prefetch(st)
     assert r["downloaded"] == r["gens"] >= 1 and not os.path.exists(stale)
     assert prefetch(st)["downloaded"] == 0                      # idempotent
@@ -297,3 +298,35 @@ def test_big_logs_index_head_and_tail_only(tmp_path, monkeypatch):
     build_index(st, st, jobs=1, work=str(tmp_path / "w")); st.sync(); ix = IndexSet.open(st)
     assert ix.search("startmarker", limit=5) and ix.search("endmarker", limit=5)
     assert [h["path"] for h in ix.search("middlemarker", limit=5)] == ["traces/r/notes.md"]   # .log: head+tail only
+
+
+def test_bounded_rank_limit():
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as c:
+        c.executescript("""
+            CREATE VIRTUAL TABLE chunks USING fts5(text, content='');
+            CREATE TABLE files(id INTEGER PRIMARY KEY, path, first, last, note);
+            CREATE TABLE cm(id INTEGER PRIMARY KEY, fid, off, rl);
+            CREATE TABLE dups(orig, fid, off, rl);
+            INSERT INTO files VALUES (1,'a',1,99,''),(2,'b',100,100,'');
+            INSERT INTO dups VALUES (99,2,88,4);
+        """)
+        for i in range(1, 101):
+            text = "finch " * (5 if i == 99 else 1) + "ash"
+            c.execute("INSERT INTO chunks(rowid,text) VALUES (?,?)", (i, text))
+            c.execute("INSERT INTO cm VALUES (?,?,?,4)", (i, 1 if i < 100 else 2, i))
+        ix = IndexSet({}, None, None)
+        ix._conns["test"] = (c, None)
+        ref = c.execute("SELECT rowid,rank FROM chunks WHERE chunks MATCH 'finch' ORDER BY rank LIMIT 3").fetchall()
+        assert [i for i, _ in ref] == [99, 1, 2]
+        sql = []
+        c.set_trace_callback(sql.append)
+        hits = ix._gen_hits({"key": "test"}, "finch", "", 3)
+        assert hits == [(score, "a", i, 4, "") for i, score in ref] + [(ref[0][1], "b", 88, 4, "")]
+        hits = ix._gen_hits({"key": "test"}, "finch", "b", 1)
+        assert hits == [(ref[1][1], "b", 100, 4, ""), (ref[0][1], "b", 88, 4, "")]
+        queries = [s for s in sql if s.startswith("SELECT rowid, rank FROM chunks")]
+        assert len(queries) == 3
+        assert all("ORDER BY +rank LIMIT" in s for s in queries)
