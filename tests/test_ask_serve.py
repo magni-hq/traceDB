@@ -288,6 +288,7 @@ def test_depth_pairs():
     assert not A.depth_pairs(q, dict(data, rows=[a]))
     assert not A.depth_pairs(q, dict(data, rows=[b]))
     assert not A.depth_pairs(q, dict(data, rows=[a, dict(b, text=b["text"].replace("X1", "X1 rev"))]))
+    assert not A.depth_pairs(q, dict(data, rows=[a, dict(b, text=b["text"] + " on 2 GPUs")]))
     assert A.depth_pairs(q, {"error": "offline"}) == []
     statuses = ("candidate", "proven", "retired", "refuted", "?", "unknown")
     for kind in ["run", "unmeasured", ""] + ["lever:" + status for status in statuses]:
