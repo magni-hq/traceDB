@@ -300,6 +300,7 @@ def test_depth_pairs():
     assert "Measured draft depths" not in A.render(dict(result, claims=None))
     assert not A.depth_pairs(q, dict(data, required=["absent", "x1"]))
     assert A.depth_pairs(q, dict(data, rows=[row(4, model="Else"), a, b])) == [a, b]
+    assert A.depth_pairs(q, dict(data, rows=[row(4, kind="run"), a, b])) == [a, b]
     for query in ("smtp 4 vs 1", "mtps 4 vs 1", "mtp C4 vs 1", "mtp 4 vs 1x", "mtp 4  1"):
         assert not A.depth_pairs(query, data)
     for prefix in ("SMTP ", "", "mtp "):
