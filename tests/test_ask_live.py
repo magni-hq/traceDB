@@ -96,3 +96,20 @@ def test_memory_push_refuses_an_option_like_host(tmp_path):
         r = subprocess.run(["bash", str(sh)], env={"HOME": str(tmp_path), "TRACEDB_OPS_HOST": bad, "PATH": "/usr/bin:/bin"},
                            capture_output=True, text=True)
         assert r.returncode == 2 and "ssh host alias" in r.stderr
+
+
+def test_registry_keeps_compact_overflow_in_priority_order(monkeypatch):
+    monkeypatch.setattr(ask, "REGISTRY_ROWS", 1)
+    rows = [{"lane": "b", "status": "active", "priority": 2, "rsi": "beta", "status_head": "long"},
+            {"lane": "x", "status": "done", "priority": 0},
+            {"lane": "z", "status": "active", "priority": 0, "rsi": "alpha", "max_seats": 2},
+            {"lane": "q", "status": "active"},
+            {"lane": "a", "status": "active", "priority": 2, "rsi": "test"}]
+    monkeypatch.setattr(ask, "_live_fetch", lambda: ({"registry": {"rows": rows}}, "local"))
+    live = ask.live_summary(None)
+    reg = live["registry"]
+    assert reg["active"] == 4
+    assert reg["lanes"] == ["z: P0 rsi=alpha 0/2 seats live, no status line",
+                            "a: P2 rsi=test", "b: P2 rsi=beta", "q: P? rsi=?"]
+    output = ask.render({"question": "q", "query": "q", "timing": {}, "hits": [], "live": live})
+    assert "q: P? rsi=?" in output
