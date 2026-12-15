@@ -400,3 +400,22 @@ def test_excerpt_unit_and_context_boundaries():
                   "1warm cache 5 seconds"):
         assert A.measurement_excerpt(wrong, [h]) is None
         assert A.measurement_excerpt(q, [dict(h, snippet=wrong)]) is None
+
+
+@pytest.mark.parametrize("question", [
+    "Warm Cache 5 seconds", "warm cache 2.05 seconds", "warm cache 2.25 seconds",
+    "warm cache hit 5ms", "peak link speed 100 Gbit/s", "peak zone churn 50 zones/s",
+    "peak cache rate 50 accesses/s", "peak zone rate 50 Zops/s",
+    "peak link current 50 Amps/s", "peak cache size 24 GB",
+])
+def test_excerpt_retains_context_case_decimal_and_unit(question):
+    hit = {"path": "results/x", "snippet": question}
+    assert A.measurement_excerpt(question, [hit]) == ("results/x", question)
+
+
+def test_excerpt_three_matching_terms_and_unsupported_units():
+    for label in ("azure", "zebra"):
+        hit = {"path": "results/x", "snippet": f"{label} blue 5 seconds"}
+        assert A.measurement_excerpt(f"{label} blue cache 5 seconds", [hit]) == ("results/x", hit["snippet"])
+    for q in ("peak worker rate 52/s", "peak cache size 24 PiB"):
+        assert A.measurement_excerpt(q, [{"path": "results/x", "snippet": q}]) is None
