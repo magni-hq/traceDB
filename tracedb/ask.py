@@ -15,6 +15,9 @@ from __future__ import annotations
 import os, re, subprocess, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
+import hashlib
+from pathlib import Path
+
 # question words that only dilute an AND query ("where is the dashboard" -> "dashboard")
 STOP = set("""a an the is are was were be been being am of to in on at for and or nor not no do does did done how what
 which who whom whose where when why can could should would will shall may might must we i me my you your our ours it its
@@ -427,6 +430,81 @@ def facts_claims(store, question: str) -> dict | None:
         return {"error": f"{type(e).__name__}: {e}"[:300]}
 
 
+def passages(store, terms, budget):
+    root = Path.home() / f"{__package__}-work"
+    sources = (("ops", "OPS_DIR", root / "ops", "*/README.md"),
+               ("memory", "MEMORY_DIR", root / "memory/laptop", "*.md"))
+    remaining = 16 << 20
+    for kind, key, default, pattern in sources:
+        for path in sorted(Path(os.environ.get(key) or default).glob(pattern)):
+            topic = path.parent.name if kind == "ops" else path.stem
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", topic):
+                continue
+            name = f"{kind}/{topic}/README.md"
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                size = path.stat().st_size
+                if size > min(remaining, 1 << 20):
+                    continue
+                meta = store.locate(name)
+                if not meta or meta["size"] != size:
+                    continue
+                remaining -= size
+                with path.open("rb") as f:
+                    data = f.read(size + 1)
+                if hashlib.sha256(data).hexdigest() != meta["sha"]:
+                    continue
+            except OSError:
+                continue
+            # Prefer a single passage covering the query to scattered mentions.
+            lower = data.lower()
+            if not all(term in lower for term in terms):
+                continue
+            # A number inside a commit hash or mentions in separate reports are not evidence.
+            spans = []
+            for term in terms:
+                pattern = rb"(?<![a-z0-9_])" + re.escape(term) + rb"(?![a-z0-9_])"
+                spans.append({block for match in re.finditer(pattern, lower)
+                              for block in (match.start() // 512, match.start() // 512 - 1)
+                              if block >= 0 and match.end() <= block * 512 + 1024})
+            common = set.intersection(*spans)
+            if common:
+                start = min(common) * 512
+                offset = max(0, start - budget // 3)
+                yield name, offset, data[offset:offset + budget]
+
+
+def promote(store, words, ranked, budget):
+    """Keep the original winner on ties and for broad or weak matches."""
+    terms = {w.lower().strip(".-").encode() for w in words if len(w.strip(".-")) >= 3}
+    if not 2 <= len(terms) <= 20 or not ranked or not hasattr(store, "locate"):
+        return None
+    if not any(re.search(rb"[0-9_.-]", t) for t in terms):
+        return None
+    first = ranked[0]["id"]
+    slug = first.rsplit("/", 1)[-1].lower().encode()
+    if slug in terms or terms.intersection(slug.split(b"-")):
+        return None
+    if first.split("/")[0] not in ("ops", "memory"):
+        return None
+    ranks = {c["id"]: i for i, c in enumerate(ranked)}
+    winner = min(passages(store, terms, budget),
+                 key=lambda r: ranks.get(r[0].rsplit("/", 1)[0], len(ranks)), default=None)
+    if not winner:
+        return None
+    path, offset, data = winner
+    key = path.rsplit("/", 1)[0]
+    if key in ranks:
+        candidate = ranked.pop(ranks[key])
+        candidate["via"].append("passage")
+    else:
+        ranked.pop()
+        candidate = dict(id=key, readme=path, score=0.0, via=["passage"], cmd=f"{__package__} get {path}")
+    ranked.insert(0, candidate)
+    return dict(id=key, path=path, offset=offset, text=data.decode("utf8", "ignore"))
+
+
 def ask(store, question: str, limit: int = 8, page: bool = True, index_store=None) -> dict:
     from .index import IndexSet
     t0 = time.time()
@@ -488,7 +566,14 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         except Exception as e:
             out["live"] = {"error": f"{type(e).__name__}: {e}"}
         timing["live"] = round(time.time() - t, 2)
-    if page:
+    if page and len(parts) == 1:
+        try:
+            passage = promote(store, content_words(parts[0]), ranked, PAGE_BUDGET)
+        except OSError:
+            passage = None  # the local mirror is optional
+        if passage:
+            out["page"] = passage
+    if page and "page" not in out:
         for c in ranked[:3]:  # inline the best hit that has a page: the answer is usually on it
             if c.get("readme"):
                 try:
