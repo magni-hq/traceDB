@@ -927,8 +927,9 @@ def test_split_failure_aliases_and_later_group(split_sample, monkeypatch):
     assert kernels[0]["total_us"] == 15
     assert sorted(k["total_us"] for k in run()[1]) == [10, 15]
 
-@pytest.mark.parametrize("index", [0, -1])
-def test_split_identity_includes_both_ends(split_sample, index):
+
+@pytest.mark.parametrize("index", [0, 1, -1])
+def test_split_identity_includes_every_range(split_sample, index):
     st, run, _ = split_sample
     group = make_parts()
     other = [(p.replace("rank.", "worker."), data, None) for p, data, _ in group]
@@ -939,3 +940,24 @@ def test_split_identity_includes_both_ends(split_sample, index):
     rows, kernels = run()
     assert len(rows) == 6 and len(kernels) == 2
     assert {k["src"] for k in kernels} == {group[0][0], other[0][0]}
+
+
+def test_split_existing_owner_becomes_alias_then_recovers(split_sample):
+    st, run, _ = split_sample
+    group = make_parts()
+    copy = [(p.replace("rank.", "worker."), data, None) for p, data, _ in group]
+    st.put(group + copy)
+    # Both paths have independently cached successful outputs.
+    original = run(exclude=["traces/job/worker."])
+    alternate = run(exclude=["traces/job/rank."])
+    assert len(original[1]) == len(alternate[1]) == 1
+    for _ in range(2):
+        rows, kernels = run()
+        assert kernels == original[1] and len(rows) == 6
+        assert [r["reason"] for r in rows[3:]] == ["duplicate of " + p for p, _, _ in group]
+        assert all(r["status"] == "skipped" and r["rows_out"] == 0 for r in rows[3:])
+    # A cached file alone cannot validate a journal entry pointing to a
+    # different group when its owner leaves the catalog.
+    rows, kernels = run(exclude=["traces/job/rank."])
+    assert kernels == alternate[1] and rows[0]["status"] == "ok"
+    assert [r["reason"] for r in rows[1:]] == ["part of " + copy[0][0]] * 2
