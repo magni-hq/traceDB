@@ -358,3 +358,40 @@ def test_a_never_synced_reader_waits_for_the_lock_instead_of_answering_empty(tmp
         b.sync_if_stale()
     other.rollback(); other.close()
     assert b.sync_if_stale()["entries"] == 1
+
+
+def test_begin_write_with_a_wait_gives_up_after_it_and_restores_the_busy_timeout(tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setenv(ENV + "LOCK_WAIT", "2")
+    s = Store(LocalBackend(tmp_path / "b"), cache_dir=str(tmp_path / "c"), name="s")
+    s.put([("one", b"1", None)])
+    path = str(tmp_path / "c" / "s" / "catalog.sqlite")
+    other = sqlite3.connect(path, timeout=0)
+    other.execute("BEGIN IMMEDIATE")
+    t0 = time.time()
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        s.db.begin_write(0.1)
+    assert time.time() - t0 < 1.5  # the short wait, not the 2 s busy timeout
+    (prev,), = s.db.execute("PRAGMA busy_timeout")
+    assert prev == 2000
+    other.rollback()
+    s.db.begin_write(0.1)  # free: it takes the lock and holds it
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        other.execute("BEGIN IMMEDIATE")
+    s.db.rollback()
+    other.close()
+
+
+def test_a_reader_reraises_a_catalog_error_that_is_not_the_lock(tmp_path, monkeypatch):
+    import sqlite3
+    be = LocalBackend(tmp_path / "b")
+    a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b")
+    a.put([("one", b"1", None)])
+    b.sync()
+    a.put([("two", b"2", None)])
+    def boom(wait_s=None):
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(b.db, "begin_write", boom)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O"):
+        b.sync_if_stale(0)
