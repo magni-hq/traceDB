@@ -505,6 +505,8 @@ def test_any_s3_store_refuses_with_nothing_configured(tmp_path, monkeypatch):
     _bare(monkeypatch)
     for k in ("TRACEDB_STORE", "VAULT_STORE"):
         monkeypatch.delenv(k, raising=False)
+    for k in [k for k in __import__("os").environ if k.endswith("_PROFILE")]:  # a shell profile name is absent from the fake HOME
+        monkeypatch.delenv(k)
     monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
     for spec in ("s3://bkt/store", "s3://bkt/sibling", "s3://other-bucket", "s3://bkt//store/"):
         s = open_store(spec, cache_dir=str(tmp_path / "c"))
