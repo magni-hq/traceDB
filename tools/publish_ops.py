@@ -69,7 +69,8 @@ def put_mask():
     site = os.path.expanduser("~/.config/tracedb/put-mask")
     f = os.environ.get("TRACEDB_PUT_MASK")
     if not f and os.path.isfile(site):
-        f = open(site).read().strip()
+        with open(site) as h:
+            f = h.read().strip()
     if not f:
         if os.environ.get("TRACEDB_REQUIRE_PUT_MASK") == "1" or os.path.exists(site):
             sys.exit("the site requires a put mask (TRACEDB_REQUIRE_PUT_MASK or the site marker) but none is set; nothing put")
