@@ -3,7 +3,7 @@
     python -m tracedb.prof --out DIR [--jobs N] [--prefix traces/] [--exclude P ...] [--store SPEC] [--cache-dir D]
 
 Sources (picked by path pattern, then confirmed by content):
-  torch   *trace.json*                  Chrome/torch profiler JSON (plain or .gz), streamed with ijson when available
+  torch   *trace.json*, *trace*.json.gz, *prof*.json.gz   Chrome/torch profiler JSON (plain or .gz), streamed with ijson when available
   nsys    *.nsys-rep, *nsys*.sqlite     reports are exported to SQLite with `nsys export` (--nsys or $TRACEDB_NSYS)
   csv     *kern*.csv, *cuda_gpu_kern*   nsys kernel summaries, rocprof kernel stats, ncu raw exports, per-step tables
   requests *request*.jsonl, *per_req*   one row per request from serving / benchmark client logs
@@ -703,12 +703,17 @@ def process_one(item: tuple) -> dict:
 # --------------------------------------------------------------------------------------------- orchestration
 def candidates(db, prefix: str, exclude: Iterable[str]) -> list[tuple[str, str, int]]:
     like = " OR ".join("path LIKE ?" for _ in CANDIDATE_LIKE)
-    q = "SELECT path, sha, size FROM entries WHERE path LIKE ? AND (%s)" % like
+    # Match compressed profiles on the basename only. The directory name
+    # "traces/" would otherwise match every gzip JSON object in the store.
+    q = ("SELECT path, sha, size, (%s) AS known FROM entries WHERE path LIKE ? "
+         "AND (known OR path LIKE '%%.json.gz')") % like
     pat = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     q = q.replace("path LIKE ? AND", "path LIKE ? ESCAPE '\\' AND", 1)
-    rows = db.execute(q, [pat] + CANDIDATE_LIKE).fetchall()
+    rows = db.execute(q, CANDIDATE_LIKE + [pat]).fetchall()
     ex = tuple(exclude)
-    return sorted((p, s, z) for p, s, z in rows if not (ex and p.startswith(ex)))
+    return sorted((p, s, z) for p, s, z, known in rows
+                  if (known or re.search("trace|prof", os.path.basename(p), re.I))
+                  and not p.startswith(ex))
 
 
 def _read_journal(path: str) -> list[dict]:
