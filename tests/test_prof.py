@@ -154,13 +154,14 @@ def test_end_to_end(store, tmp_path):
     assert src["traces/laneC/deepseek-v3-b200/out/nsys-1.sqlite"]["rows_dropped"] == 1  # 90 000 s kernel record
 
 
-def test_resume_skips_journaled(store, tmp_path):
+def test_resume_skips_journaled_request_cache(store, tmp_path):
     out = str(tmp_path / "out")
     prof.run(store, out, jobs=1, exclude=["traces/cold/"], limit=2, log=lambda m: None)
     first = len(pq.read_table(os.path.join(out, "sources.parquet")))
     msgs = []
     r = prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=msgs.append)
     assert first < r["sources"] == 10
+    assert r["requests"] == pq.read_metadata(tmp_path / "out" / "requests.parquet").num_rows > 1
     assert "already in the journal" in msgs[0]
     request_file = tmp_path / "out" / "requests.parquet"
     previous = request_file.stat()
@@ -430,7 +431,7 @@ def test_request_cache(tmp_path, monkeypatch):
     files = [[name, identity(parts / name)] for name in ("a.parquet", "b.parquet")]
     digest = hashlib.sha256(prof.REQUEST_SCHEMA.serialize())
     digest.update(json.dumps([files, identity(out)]).encode())
-    assert stamp.read_text() == digest.hexdigest()
+    assert stamp.read_text() == prof._request_stamp(str(parts), str(out)) == digest.hexdigest()
     # A replacement with identical size and mtime is still a new file.
     a = parts / "a.parquet"
     before = a.stat()
