@@ -107,12 +107,19 @@ def test_ask_renders_claims(store, monkeypatch):
 
 
 def test_ask_has_claims_even_when_numbers_is_slow(store, monkeypatch):
-    import time
+    import threading
     from tracedb import ask, facts
     facts.claims_db(_root(store))                                                # warm, as the timer does
     monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "1")
-    monkeypatch.setattr(ask, "facts_numbers", lambda st, q: time.sleep(20) or None)
-    r = ask.ask(store, "zeta-9b q900 draft depth")
+    release = threading.Event()
+    monkeypatch.setattr(ask, "_load_onto", lambda: None)
+    monkeypatch.setattr(ask, "also", lambda question: [])
+    monkeypatch.setattr(ask, "_rank", lambda part, *_: ([], part))
+    monkeypatch.setattr(ask, "facts_numbers", lambda st, q: release.wait(20) and None)
+    try:
+        r = ask.ask(store, "zeta-9b q900 draft depth")
+    finally:
+        release.set()
     assert r["numbers"] == {"error": "timeout"}
     assert r["claims"]["rows"][0]["src"] == "levers/zeta.json"
     assert "## claims" in ask.render(r)
@@ -231,9 +238,17 @@ def test_ask_waits_for_claims_up_to_the_timeout(store, monkeypatch):
     import time
     from tracedb import ask
     rows = {"required": ["zeta-9b"], "match": '"zeta-9b"', "rows": [{"kind": "measure", "text": "t", "src": "s"}]}
-    waiting = threading.Event()  # set when ask reaches its facts wait, so the leg's 0.5 s counts from there
-    split = ask.split_parts  # runs on ask's own thread right before the wait
-    monkeypatch.setattr(ask, "split_parts", lambda q: (split(q), waiting.set())[0])
+    # split_parts runs before search. Release the claims worker at the end
+    # of ranking so a slow local ontology cannot consume the test delay.
+    waiting = threading.Event()
+
+    def ranked(part, *_):
+        waiting.set()
+        return [], part
+
+    monkeypatch.setattr(ask, "_load_onto", lambda: None)
+    monkeypatch.setattr(ask, "also", lambda question: [])
+    monkeypatch.setattr(ask, "_rank", ranked)
     monkeypatch.setattr(ask, "facts_numbers", lambda st, q: None)
     monkeypatch.setattr(ask, "facts_claims", lambda st, q: (waiting.wait(10), time.sleep(0.5), rows)[2])
     monkeypatch.setenv("TRACEDB_ASK_FACTS_TIMEOUT", "3")
