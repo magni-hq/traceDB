@@ -426,3 +426,19 @@ def test_complete_page_keeps_complete_leader_even_if_runner_up_has_better_slug()
     hits = [{"id": "ops/guide", "readme": "a"}, {"id": "ops/abc-xyz", "readme": "b"}]
     assert A.prefer_complete_page(store, hits, "abc xyz")["id"] == "ops/guide"
     assert hits[0]["id"] == "ops/guide"
+
+
+def test_complete_page_uses_returned_prefix_when_store_clips_at_eof():
+    from unittest.mock import Mock
+    store = Mock()
+    hits = [{"id": "ops/" + name, "readme": name} for name in ("intro", "empty", "guide")]
+    store.read_many.return_value = {
+        ("guide", 0, 11): b"alpha gamma",
+        ("empty", 0, 0): b"",
+        ("intro", 0, 5): b"alpha",
+    }
+    assert A.prefer_complete_page(store, hits, "alpha gamma") == {
+        "id": "ops/guide", "path": "guide", "text": "alpha gamma"}
+    assert [h["readme"] for h in hits] == ["guide", "intro", "empty"]
+    store.read_many.assert_called_once_with(
+        [("intro", 0, 6000), ("empty", 0, 6000), ("guide", 0, 6000)], max_bytes=-1)
