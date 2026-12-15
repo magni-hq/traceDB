@@ -434,3 +434,12 @@ def test_close_waits_for_a_fetch_in_flight(st):
     started.wait(5)
     st.close()
     assert done == [1]
+
+
+def test_put_of_what_another_writer_already_stored_is_a_no_op(tmp_path):
+    be = LocalBackend(tmp_path / "b")
+    a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b")
+    b.sync()
+    a.put([("x", b"x" * 100, None)])
+    assert b.put([("x", b"x" * 100, None)])["added"] == 0   # b catches up first, so it sees x already there
