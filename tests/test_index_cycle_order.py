@@ -20,7 +20,7 @@ def _stub(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
-def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, small: str | None = None):
+def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, update_rc: int = 0, small: str | None = None):
     tools, work, home = tmp_path / "tools", tmp_path / "work", tmp_path / "home"
     (work / "venv" / "bin").mkdir(parents=True)
     tools.mkdir()
@@ -29,7 +29,7 @@ def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, small: str | None
     calls = tmp_path / "calls"
     log = f'echo "$*" >> "{calls}"'
     _stub(work / "venv" / "bin" / CLI,
-          log + f'\n[ "$1 $2" = "index merge" ] && exit {merge_rc}\nexit 0')
+          log + f'\n[ "$1 $2" = "index update" ] && exit {update_rc}\n[ "$1 $2" = "index merge" ] && exit {merge_rc}\nexit 0')
     _stub(work / "venv" / "bin" / "python", "exit 0")
     _stub(tools / "rebuild_ontology.sh", f'echo ontology >> "{calls}"')
     cyc = work / "index-cycle"
@@ -50,8 +50,8 @@ def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, small: str | None
 
 
 @pytest.mark.parametrize("onto_due, expected", [
-    (True, ["sync", "index update", "ontology", "index merge"]),
-    (False, ["sync", "index update", "index merge"]),
+    (True, ["index update", "ontology", "index merge"]),
+    (False, ["index update", "index merge"]),
 ])
 def test_the_merge_runs_last_whether_or_not_the_ontology_is_due(tmp_path, onto_due, expected):
     rc, steps, cyc = _run(tmp_path, onto_due=onto_due)
@@ -61,10 +61,16 @@ def test_the_merge_runs_last_whether_or_not_the_ontology_is_due(tmp_path, onto_d
 
 def test_a_failed_merge_marks_the_cycle_failed(tmp_path):
     rc, steps, cyc = _run(tmp_path, onto_due=False, merge_rc=3)
-    assert (rc, steps) == (1, ["sync", "index update", "index merge"])
+    assert (rc, steps) == (1, ["index update", "index merge"])
     assert (cyc / "last-fail").exists() and not (cyc / "last-ok").exists()
 
 
 def test_the_small_tail_size_comes_from_the_env_when_set(tmp_path):
     rc, steps, _ = _run(tmp_path, onto_due=False, small="500")
-    assert (rc, steps) == (0, ["sync", "index update", "index merge"])
+    assert (rc, steps) == (0, ["index update", "index merge"])
+
+
+def test_update_error_keeps_failure_stamp_and_runs_due_ontology(tmp_path):
+    rc, steps, cyc = _run(tmp_path, onto_due=True, update_rc=7)
+    assert (rc, steps) == (1, ["index update", "ontology", "index merge"])
+    assert (cyc / "last-fail").exists() and not (cyc / "last-ok").exists()
