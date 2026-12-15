@@ -198,6 +198,115 @@ def test_nsys_rep_without_binary_is_skipped(tmp_path):
     assert (row["kind"], row["status"], row["reason"]) == ("nsys", "skipped", "nsys binary not available")
 
 
+def test_host_spans_skip_contract():
+    assert prof.Skip("empty").summary is None
+    assert prof.Skip("empty").dropped == 0
+    assert prof.Skip(reason="range", dropped=7).dropped == 7
+    with pytest.raises(TypeError):
+        prof.Skip("invalid", 0, {})
+
+
+def test_host_spans(tmp_path):
+    st = Store(LocalBackend(str(tmp_path / "b")), cache_dir=str(tmp_path / "c"), name="t")
+    events = [{"ph": "X", "cat": cat, "dur": duration} for cat, duration in (
+        ("Trace", 0), ("Trace", 1.5), ("Trace", 86.75), ("Trace", 10), ("Trace", -100),
+        ("python_function", 3), ("python_function", 0), ("python_function", None),
+        ("python_function", -1), ("python_function", True), ("python_function", "nan"),
+        ("cuda_runtime", 4), ("cuda_runtime", 2), ("cuda_driver", 3), ("cpu_op", 12))]
+    events.extend({"ph": "X", "cat": "cuda_runtime", "name": "launch", "dur": d}
+                  for d in (0, 3, -1, False, True))
+    events.append({"ph": "i", "cat": "Trace", "dur": 1000})
+    out = tmp_path / "out"
+    try:
+        st.put([("traces/a/trace.json.gz", gzip.compress(json.dumps(events).encode()), None),
+                ("traces/b/trace.json", json.dumps({"traceEvents": []}).encode(), None),
+                ("traces/c/trace.json", json.dumps(TORCH).encode(), None),
+                ("traces/d/trace.json", json.dumps(events[4:6]).encode(), None),
+                ("traces/e/trace.json", json.dumps(events[:1]).encode(), None)])
+        prof.run(st, str(out), jobs=1)
+        table = pq.read_table(out / "sources.parquet")
+        assert table.schema.field("python_calls").type == pa.int64()
+        assert table.schema.field("runtime_calls").type == pa.int64()
+        assert table.schema.field("trace_max_us").type == pa.float64()
+        a, b, c, d, e = table.to_pylist()
+        assert (a["status"], a["reason"], a["rows_out"]) == ("skipped", "no GPU kernel events", 0)
+        assert (a["trace_max_us"], a["python_calls"], a["runtime_calls"]) == (86.75, 2, 5)
+        assert b["reason"] == "no trace events"
+        assert c["status"] == "ok"
+        assert {r["src"] for r in pq.read_table(out / "kernels.parquet").to_pylist()} == {c["path"]}
+        for r in (b, c):
+            assert (r["trace_max_us"], r["python_calls"], r["runtime_calls"]) == (None, None, None)
+        assert (d["trace_max_us"], d["python_calls"], d["runtime_calls"]) == (None, 1, 0)
+        assert (e["trace_max_us"], e["python_calls"], e["runtime_calls"]) == (0, 0, 0)
+    finally:
+        st.close()
+
+
+def test_host_spans_huge_duration_preserves_kernel(tmp_path, monkeypatch):
+    monkeypatch.setattr(prof, "ijson", None)
+    p = tmp_path / "trace.json"
+    events = [{"ph": "X", "cat": cat, "dur": 10**400}
+              for cat in ("Trace", "python_function", "cuda_runtime")]
+    events.append({"ph": "X", "cat": "kernel", "name": "matrix", "dur": 7})
+    p.write_text(json.dumps(events))
+    rows, info = prof.parse_torch(str(p), prof.path_facts("traces/l/r/trace.json"))
+    assert [(r["kernel"], r["calls"], r["total_us"]) for r in rows] == [("matrix", 1, 7.)]
+    assert info == {"note": None, "dropped": 0}
+    assert prof._num(10**400) is None
+    assert prof._num("1,024.5") == 1024.5
+    assert prof._num("invalid") is None
+
+
+def test_host_spans_negative_gpu_duration_still_counts_as_dropped(tmp_path):
+    p = tmp_path / "trace.json"
+    p.write_text(json.dumps([{"ph": "X", "cat": cat, "dur": dur, "name": "sample"}
+                             for cat, dur in (("kernel", -2), ("cuda_runtime", -1), ("kernel", 6))]))
+    rows, info = prof.parse_torch(str(p), prof.path_facts("traces/l/r/trace.json"))
+    assert info == {"note": None, "dropped": 1}
+    assert [(r["cat"], r["calls"], r["total_us"]) for r in rows] == [("kernel", 1, 6.)]
+
+
+def test_host_spans_incomplete_runtime_stream(monkeypatch):
+    def events(local):
+        yield {"ph": "X", "cat": "Trace", "dur": 20}
+        yield {"ph": "X", "cat": "cuda_runtime", "dur": 1}
+        raise ValueError("incomplete JSON")
+
+    monkeypatch.setattr(prof, "_torch_events", events)
+    with pytest.raises(prof.Skip, match="unparseable JSON: ValueError") as caught:
+        prof.parse_torch("unused", {})
+    assert caught.value.summary is None
+
+
+def test_host_spans_backfill_once(tmp_path):
+    st = Store(LocalBackend(str(tmp_path / "b")), cache_dir=str(tmp_path / "c"), name="t")
+    out = tmp_path / "out"
+    journal = out / "_parts" / "journal.jsonl"
+    journal.parent.mkdir(parents=True)
+    try:
+        st.put([(f"traces/{i}/trace.json", json.dumps([{"cat": "Trace", "ph": "X", "dur": i}]).encode(), None)
+                for i in range(1, 7)])
+        rows = [dict(path=p, sha=h, kind="torch", status="skipped", reason="no GPU kernel events")
+                for p, h, _ in prof.candidates(st.db, "traces/", [])]
+        assert len(rows) == 6
+        rows[2]["sha"] = "previous"
+        rows[3]["status"] = "error"
+        rows[4]["reason"] = "duplicate of " + rows[1]["path"]
+        rows[5]["python_calls"] = 0
+        journal.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        for n in (1, 2, 2):
+            prof.run(st, str(out), jobs=1, limit=1)
+            added = prof._read_journal(str(journal))[6:]
+            assert len(added) == n
+            assert {r["path"] for r in added} <= {r["path"] for r in rows[:2]}
+            assert len({r["path"] for r in added}) == n
+            for r in added:
+                assert r["trace_max_us"] == int(r["path"].split("/")[1])
+                assert r["python_calls"] == r["runtime_calls"] == 0
+    finally:
+        st.close()
+
+
 def test_truncated_torch_trace_is_skipped(tmp_path):
     st = Store(LocalBackend(str(tmp_path / "b")), cache_dir=str(tmp_path / "c"), name="t")
     st.put([("traces/l/r/trace.json", b'{"traceEvents": [{"ph": "X", "cat": "cpu_op"', None)])
