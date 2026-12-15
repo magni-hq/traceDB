@@ -363,7 +363,8 @@ def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: lis
     gens = list((manifest or {}).get("gens", [])) if kind == "delta" else []
     first_new = len(gens)
     for r in res:
-        sha = hashlib.sha256(open(r["file"], "rb").read()).hexdigest()[:12]
+        with open(r["file"], "rb") as handle:
+            sha = hashlib.sha256(handle.read()).hexdigest()[:12]
         key = f"{PREFIX_KEY}g-{tag}-{sha}.sqlite"
         fkey = key[:-len(".sqlite")] + ".files"
         sub = ({p: s for p, s in state.items() if r["lo"] <= p <= r["hi"] and is_cold(p, cold) == bool(r.get("cold"))}
@@ -485,7 +486,10 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     t0 = time.time()
     work = _stage_dir(work)
     tag = "m%d" % int(time.time())
-    # one generation unless the fold is huge: the point of a merge is fewer generations per query
+    # A sharded first tier would count its second shard against the tail
+    # limit and trigger another full merge after even a tiny update.
+    if small:
+        jobs = 1
     res = _run_build(src.spec, os.path.dirname(src.dir), rows, jobs, work, tag, 4 * SHARD_MIN) if rows else []
     base_man = dict(man, gens=gens[:start])
     state = {q: sh for q, sh, *_ in rows}
