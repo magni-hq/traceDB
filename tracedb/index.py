@@ -422,7 +422,8 @@ def build_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int
 
 
 def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 2, work=None, small: int = 0) -> dict:
-    """Incremental: index only entries new/changed since the manifest, tombstone removed/changed ones. Falls back to full."""
+    """Index changes since the manifest, or since the first delta when replacing
+    a tiered tail (small > 0). Tombstone removed/changed entries. Fall back to full."""
     dest = dest or src
     src.sync()
     man = _load_manifest(dest)
@@ -437,10 +438,9 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
         # the same publish, including its tombstones, without exposing a
         # third delta. Counts are relative to the retained generations.
         jobs = 1
-        for i, g in enumerate(man["gens"]):
-            if g["kind"] == "delta":
-                man = dict(man, gens=man["gens"][:i + 1])
-                break
+        kinds = [g["kind"] for g in man["gens"]]
+        if "delta" in kinds:
+            man = dict(man, gens=man["gens"][:kinds.index("delta") + 1])
     state: dict = {}
     for g in man["gens"]:  # oldest first: a gen's tombstones remove older entries, then its own files are added
         for p in g.get("dead", ()):
