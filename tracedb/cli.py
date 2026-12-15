@@ -193,7 +193,7 @@ def main(argv=None):
     out = lambda o: print(json.dumps(o) if a.json or not isinstance(o, str) else o)
     try:
         if a.cmd == "sync":
-            out(st.sync())
+            out(st.sync(count=True))  # the only caller that shows entries
         elif a.cmd == "put":
             from . import ingest_lock as IL
             try:

@@ -99,7 +99,7 @@ def test_second_client_syncs_incrementally(tmp_path):
     a.put([("one", b"1" * 1000, None)])
     assert b.sync()["new"] == 1
     a.put([("two", b"2" * 1000, None)])
-    r = b.sync()
+    r = b.sync(count=True)
     assert r["new"] == 1 and r["entries"] == 2
     assert b.read("two") == b"2" * 1000
 
@@ -327,7 +327,7 @@ def test_put_without_compact_never_merges_past_the_threshold(tmp_path, monkeypat
 
 def test_put_and_sync_skip_full_count_unless_asked(tmp_path, monkeypatch):
     """A put (put -> _append_segment -> sync) never runs the full COUNT(*): on a ~2M-row catalog under IO pressure it
-    took minutes cold, under the write lock. `sync()` still reports entries; sync(count=False) does not."""
+    took minutes cold, under the write lock. Only sync(count=True) reports entries."""
     be = LocalBackend(tmp_path / "b")
     a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
     b = Store(be, cache_dir=str(tmp_path / "cb"), name="b")
@@ -335,10 +335,10 @@ def test_put_and_sync_skip_full_count_unless_asked(tmp_path, monkeypatch):
     monkeypatch.setattr(Store, "count", lambda self: calls.append(1) or 7)
     a.put([("one", b"1" * 1000, None)])
     a.put([("two", b"2" * 1000, None)])
-    assert b.sync(count=False) == {"segments": 2, "new": 2}
+    assert b.sync() == {"segments": 2, "new": 2}
     assert b.sync_if_stale() == {"segments": 2, "new": 0}
     assert calls == []
-    assert b.sync()["entries"] == 7 and calls == [1]
+    assert b.sync(count=True)["entries"] == 7 and calls == [1]
 
 
 def test_catalog_wal_has_a_size_limit(tmp_path):
@@ -355,9 +355,9 @@ def test_sync_counts_only_when_asked_and_after_the_lock(st, monkeypatch):
         seen.append(self._lock._is_owned())
         return real(self)
     monkeypatch.setattr(Store, "count", counting)
-    assert st.sync() == {"segments": 1, "new": 0, "entries": 2}
+    assert st.sync(count=True) == {"segments": 1, "new": 0, "entries": 2}
     assert seen == [False]                                  # counted once, with the sync lock released
-    assert st.sync(count=False) == {"segments": 1, "new": 0}
+    assert st.sync() == {"segments": 1, "new": 0}
     assert st.sync_if_stale(0) == {"segments": 1, "new": 0}
     st.put([("three", b"3" * 100, None)])
     assert seen == [False]                                  # neither put nor the stale sync paid the full count
@@ -368,7 +368,7 @@ def test_sync_that_applies_a_segment_omits_entries_unless_asked(tmp_path):
     a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
     b = Store(be, cache_dir=str(tmp_path / "cb"), name="b")
     a.put([("one", b"1" * 100, None)])
-    assert b.sync(count=False) == {"segments": 1, "new": 1}
+    assert b.sync() == {"segments": 1, "new": 1}
 
 
 def test_catalog_caps_the_wal_at_64_mib(st):
@@ -443,3 +443,42 @@ def test_put_of_what_another_writer_already_stored_is_a_no_op(tmp_path):
     b.sync()
     a.put([("x", b"x" * 100, None)])
     assert b.put([("x", b"x" * 100, None)])["added"] == 0   # b catches up first, so it sees x already there
+
+
+def test_cli_put_and_sync_count_only_where_shown(tmp_path, monkeypatch, capsys):
+    """The cli put syncs under the ingest lock: it must not pay the full COUNT(*); only the sync command prints entries."""
+    import importlib, json
+    main = importlib.import_module(Store.__module__.rpartition(".")[0] + ".cli").main
+    calls = []
+    real = Store.count
+    monkeypatch.setattr(Store, "count", lambda self: calls.append(1) or real(self))
+    f = tmp_path / "f.txt"
+    f.write_text("hello\n")
+    S = sys.modules[Store.__module__]
+    opened, real_open = [], S.open_store
+    monkeypatch.setattr(S, "open_store", lambda *a, **k: opened.append(real_open(*a, **k)) or opened[-1])
+    s = str(tmp_path / "s")
+    try:
+        assert main(["--store", s, "put", str(f), "--prefix", "p/"]) == 0
+        assert calls == []
+        capsys.readouterr()
+        assert main(["--store", s, "sync"]) == 0
+        assert calls == [1] and json.loads(capsys.readouterr().out)["entries"] == 1
+    finally:
+        for o in opened:
+            o.close()
+
+
+def test_sync_if_stale_skips_the_count(tmp_path, monkeypatch):
+    be = LocalBackend(tmp_path / "b")
+    a = Store(be, cache_dir=str(tmp_path / "ca"), name="a")
+    b = Store(be, cache_dir=str(tmp_path / "cb"), name="b")
+    a.put([("one", b"1" * 1000, None)])
+    calls = []
+    real = Store.count
+    monkeypatch.setattr(Store, "count", lambda self: calls.append(1) or real(self))
+    assert "entries" not in b.sync_if_stale(ttl=0)            # applies a new segment, no count
+    assert b.read("one") == b"1" * 1000
+    assert "entries" not in b.sync_if_stale(ttl=0)            # nothing new, no count
+    assert calls == []
+    assert b.sync(count=True)["entries"] == 1 and calls == [1]

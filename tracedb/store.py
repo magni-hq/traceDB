@@ -208,13 +208,13 @@ class Store:
                 return None
         return self.sync(count=False)
 
-    def sync(self, count: bool = True) -> dict:
+    def sync(self, count: bool = False) -> dict:
         """Pull only segments we do not have. One HEAD GET when nothing changed. Returns {"segments", "new"} and, when
         count, "entries".
 
         The full COUNT(*) runs after the write lock is released, and only when asked for: on a ~2M-row catalog under IO
         pressure it took minutes cold, and every put paid it under the lock (put -> _append_segment -> sync) only to
-        drop the result. Internal callers pass count=False.
+        drop the result. Default off: only the sync command, which prints it, asks.
 
         Several processes share the catalog. Segments are downloaded and verified before the write lock is taken, and
         what is missing is decided again under the lock, so a process that waited for another's sync (or its full
