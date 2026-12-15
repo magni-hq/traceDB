@@ -505,6 +505,9 @@ def render(r: dict) -> str:
     L = [f"# ask: {r['question']}   (query: {r['query']}; {r['timing'].get('total')} s)"]
     if r["timing"].get("index_skipped_gens"):
         L.append(f"(full text partial: {r['timing']['index_skipped_gens']} index generations not prefetched here yet)")
+    comparison = (r.get("claims") or {}).get("comparison")
+    if comparison:
+        L += ["", "## Reported comparison", f"{comparison['text']}  ({comparison['src']})"]
     lv = r.get("live")
     if lv:
         L += ["", "## live state (read from the ops host now when reachable, else its published snapshots; see ops/stallwatch)"]

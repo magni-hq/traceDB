@@ -289,6 +289,26 @@ def claims_db(root: Path) -> Path | None:
     return db
 
 
+def measured_comparison(c, question, limit):
+    """Look for direct, cited comparisons even when neither name is a model or chip."""
+    pair = re.search(r"\b([a-z][\w.-]*)\s+(?:vs\.?|versus)\s+([a-z][\w.-]*)", question.lower())
+    if not pair or limit < 1:
+        return None
+    words = _tok(question)
+    if "measured" not in words:
+        return None
+    generic = {"same", "model", "hardware", "on", "the", "measured", "vs", "versus"}
+    names = list(dict.fromkeys(t for t in words if t not in generic))
+    if not set(pair.groups()) <= set(names) or pair[1] == pair[2]:
+        return None
+    match = " AND ".join([f'"{t}"' for t in names] + ['("vs" OR "versus")'])
+    rows = [{"kind": "measure", "text": text, "src": src} for text, src in c.execute(
+        "SELECT text, src FROM claims WHERE claims MATCH ? AND kind='measure' ORDER BY bm25(claims) LIMIT ?",
+        (match, limit))]
+    if rows:
+        return {"required": names, "match": match, "rows": rows, "comparison": rows[0]}
+
+
 def claims(root: Path, question: str, stop=frozenset(), limit: int = 8) -> dict | None:
     """Lever cards and measurement claims for a question naming a model / chip / family the facts hold; else None."""
     db = claims_db(root)
@@ -299,6 +319,9 @@ def claims(root: Path, question: str, stop=frozenset(), limit: int = 8) -> dict 
     if not terms:
         return None
     with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as c:
+        direct = measured_comparison(c, question, limit)
+        if direct:
+            return direct
         ents = [t for t in terms if c.execute("SELECT 1 FROM ent WHERE term = ?", (t,)).fetchone()]
         if not ents:
             return None
