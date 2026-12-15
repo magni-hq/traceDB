@@ -3,7 +3,6 @@ import json
 import os
 import sqlite3
 
-import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -109,6 +108,7 @@ def test_end_to_end(store, tmp_path):
         assert st[p][0] == "ok", (p, st[p])
     assert r["sources"] == len(src) == 10
 
+    import duckdb
     k = duckdb.connect()
     kp = os.path.join(out, "kernels.parquet")
     rows = k.execute(f"SELECT src, kernel, kernel_class, cat, calls, total_us, share, chip, model, engine, lane, basis "
@@ -162,9 +162,12 @@ def test_resume_skips_journaled(store, tmp_path):
     r = prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=msgs.append)
     assert first < r["sources"] == 10
     assert "already in the journal" in msgs[0]
+    request_file = tmp_path / "out" / "requests.parquet"
+    previous = request_file.stat()
     again = []
     prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=again.append)
     assert again[0].startswith("prof: 0 to process")
+    assert request_file.stat() == previous
 
 
 def test_rerun_relabels_parts_from_an_older_classifier(store, tmp_path):
@@ -388,3 +391,62 @@ def test_parse_requests_closes_its_file(tmp_path):
         got = []
         assert prof.parse_requests(str(p), prof.path_facts("traces/l/r/requests.jsonl"), got.extend) == (3, 3)
         gc.collect()
+
+
+def test_request_cache(tmp_path, monkeypatch):
+    import hashlib
+    parts = tmp_path / "requests"
+    out = tmp_path / "requests.parquet"
+    stamp = tmp_path / "requests.parquet.stamp"
+    writes = []
+    concat = prof._concat
+    def counted(*args):
+        writes.append(args)
+        return concat(*args)
+    monkeypatch.setattr(prof, "_concat", counted)
+
+    def check(values, rebuild=True):
+        writes.clear()
+        assert prof._requests(str(parts), str(out)) == len(values)
+        assert writes == ([(str(parts), str(out), prof.REQUEST_SCHEMA)] if rebuild else [])
+        assert pq.read_table(out)["src"].to_pylist() == values
+        assert not (tmp_path / "requests.parquet.stamp.tmp").exists()
+
+    def put(name, value):
+        table = pa.Table.from_pylist([{"src": value}], schema=prof.REQUEST_SCHEMA)
+        pq.write_table(table, parts / name)
+
+    check([])
+    check([], False)
+    put("b.parquet", "two")
+    check(["two"])
+    put("a.parquet", "one")
+    check(["one", "two"])
+    (parts / "unfinished.tmp").write_bytes(b"partial")
+    check(["one", "two"], False)
+    def identity(path):
+        st = path.stat()
+        return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    files = [[name, identity(parts / name)] for name in ("a.parquet", "b.parquet")]
+    digest = hashlib.sha256(prof.REQUEST_SCHEMA.serialize())
+    digest.update(json.dumps([files, identity(out)]).encode())
+    assert stamp.read_text() == digest.hexdigest()
+    # A replacement with identical size and mtime is still a new file.
+    a = parts / "a.parquet"
+    before = a.stat()
+    put("replacement", "six")
+    os.utime(parts / "replacement", ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(parts / "replacement", a)
+    check(["six", "two"])
+    a.unlink()
+    check(["two"])
+    out.write_bytes(b"damaged")
+    check(["two"])
+    stamp.write_bytes(b"\xff")
+    check(["two"])
+    out.unlink()
+    check(["two"])
+    check(["two"], False)
+    monkeypatch.setattr(prof, "REQUEST_SCHEMA", prof.REQUEST_SCHEMA.append(pa.field("new", pa.string())))
+    check(["two"])
+    assert "new" in pq.read_schema(out).names
