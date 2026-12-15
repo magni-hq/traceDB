@@ -359,3 +359,52 @@ def test_relative_ontology_dirs_are_told_apart(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path / "b")
     A._load_onto()
     assert loads == [str(tmp_path / "a" / "onto"), str(tmp_path / "b" / "onto")]
+
+
+def test_exact_published_passage_only(tmp_path, monkeypatch):
+    import hashlib
+    monkeypatch.setenv("OPS_DIR", str(tmp_path))
+    monkeypatch.setenv("MEMORY_DIR", str(tmp_path / "empty"))
+    p = tmp_path / "devices" / "README.md"
+    p.parent.mkdir()
+    body = b"heading\n" * 900 + b"iris-3 serial 671"
+    p.write_bytes(body)
+    class Catalog:
+        def locate(self, name):
+            assert name == "ops/devices/README.md"
+            return {"sha": hashlib.sha256(body).hexdigest(), "size": len(body)}
+    words = ["iris-3", "serial", "671"]
+    hits = [{"id": "ops/help", "via": ["ontology"]}]
+    for query in [words[:1], ["iris-3", "67"], ["iris-3", "missing"], ["serial", "heading"]]:
+        assert A.promote(Catalog(), query, hits, 6000) is None
+    p.write_bytes(body.replace(b"heading", b"changed"))
+    assert A.promote(Catalog(), words, hits, 6000) is None
+    assert hits[0]["id"] == "ops/help"
+    p.write_bytes(body)
+    assert A.promote(Catalog(), words, [{"id": "ops/iris-3"}], 6000) is None
+    result = A.promote(Catalog(), words, hits, 6000)
+    assert result["id"] == hits[0]["id"] == "ops/devices"
+    assert result["offset"] > 0 and result["text"].endswith("iris-3 serial 671")
+    assert len(hits) == 1 and len(result["text"].encode()) <= 6000
+
+
+def test_passage_needs_whole_tokens_together_and_preserves_existing_hits(tmp_path, monkeypatch):
+    import hashlib
+    monkeypatch.setenv("MEMORY_DIR", str(tmp_path))
+    monkeypatch.setenv("OPS_DIR", str(tmp_path / "empty"))
+    path = tmp_path / "notes.md"
+
+    class Catalog:
+        def locate(self, name):
+            assert name == "memory/notes/README.md"
+            return {"sha": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
+
+    hits = [{"id": "ops/guide", "via": ["ontology"]}, {"id": "memory/notes", "via": ["text"]}]
+    for body in [b"serial abc671def", b"serial" + b" " * 2048 + b"671", b"serial " + b"x" * 505 + b"671"]:
+        path.write_bytes(body)
+        assert A.promote(Catalog(), ["serial", "671"], hits, 6000) is None
+    path.write_bytes(b"Serial: 671")
+    result = A.promote(Catalog(), ["serial", "671"], hits, 6000)
+    assert result["path"] == "memory/notes/README.md"
+    assert [h["id"] for h in hits] == ["memory/notes", "ops/guide"]
+    assert hits[0]["via"] == ["text", "passage"]
