@@ -297,6 +297,14 @@ def test_depth_pairs():
     expected = "\n".join(["## Measured draft depths"] + [f"- {r['text']}  ({r['src']})" for r in [a, b, c, d]])
     assert "\n\n" + expected + "\n\n## best page" in rendered
     assert "Measured draft depths" not in A.render(dict(result, question="MTP"))
+    assert "Measured draft depths" not in A.render(dict(result, claims=None))
+    assert not A.depth_pairs(q, dict(data, required=["absent", "x1"]))
+    assert A.depth_pairs(q, dict(data, rows=[row(4, model="Else"), a, b])) == [a, b]
+    for query in ("smtp 4 vs 1", "mtps 4 vs 1", "mtp C4 vs 1", "mtp 4 vs 1x", "mtp 4  1"):
+        assert not A.depth_pairs(query, data)
+    for prefix in ("SMTP ", "", "mtp "):
+        rows = [dict(x, text=x["text"].replace("MTP ", prefix)) for x in [a, b]]
+        assert A.depth_pairs(q, dict(data, rows=rows)) == (rows if prefix == "mtp " else [])
 
 
 def test_cli_keeps_budget_exceeded_importable():
