@@ -452,3 +452,29 @@ def test_complete_page_short_files(tmp_path, monkeypatch):
         assert miss["page"] == {"id": "ops/a", "path": "a", "text": "first"}
     finally:
         store.close()
+
+
+def test_busy_queue_refuses_before_starting_work(server, monkeypatch):
+    from io import StringIO
+    from unittest.mock import Mock
+    lock = Mock()
+    lock.acquire.return_value = False
+    log = StringIO()
+    monkeypatch.setattr(log, "flush", Mock(wraps=log.flush))
+    monkeypatch.setattr(server, "lock", lock)
+    monkeypatch.setattr(server, "log", log)
+    request = dict(store="mem://s", settings=server.settings, text="busy")
+    assert server.answer(request) == {"error": "busy"}
+    lock.acquire.assert_called_once_with(timeout=2.0)
+    lock.release.assert_not_called()
+    assert log.getvalue() == "ask-serve: queue timeout\n"
+    log.flush.assert_called_once_with()
+    assert S.ask_via_server("mem://s", "waiting", 8, True, True) is None
+    assert not server.calls
+    lock.acquire.return_value = True
+    with pytest.raises(RuntimeError):
+        server.answer(dict(request, text="boom"))
+    lock.release.assert_called_once_with()
+    assert "out" in server.answer(request)
+    assert lock.release.call_count == 2
+    assert [call[1] for call in server.calls] == ["boom", "busy"]
