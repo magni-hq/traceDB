@@ -418,3 +418,24 @@ def test_measured_comparison(store, ask_modules):
     # Disabled searches must skip the database entirely.
     assert direct(db, query, 0) is None
     assert "Reported comparison" not in ask.render(dict(question=query, query=query, timing={}, hits=[]))
+
+
+def test_measured_comparison_order_and_extra_terms(ask_modules):
+    import sqlite3
+    from contextlib import closing
+
+    _, facts = ask_modules
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE VIRTUAL TABLE claims USING fts5(text, kind UNINDEXED, src UNINDEXED)")
+        db.executemany("INSERT INTO claims VALUES (?, 'measure', ?)", [
+            ("fast vs steady latency " + "detail " * 40, "z"),
+            ("fast vs steady latency", "a"),
+            ("fast vs steady", "b"),
+            ("fast vs 9steady", "c"),
+        ])
+        direct = facts.measured_comparison
+        result = direct(db, "Steady vs. Fast measured on the same model latency", 3)
+        assert result["required"] == ["steady", "fast", "latency"]
+        assert [row["src"] for row in result["rows"]] == ["a", "z"]
+        assert result["comparison"]["src"] == "a"
+        assert direct(db, "fast vs 9steady measured", 3) is None
