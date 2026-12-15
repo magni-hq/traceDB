@@ -125,3 +125,19 @@ def test_failed_publication_still_merges_and_keeps_refresh_due(tmp_path):
     assert (rc, steps) == (1, ["sync", "index update", "ontology", "index merge"])
     assert not (cycle / "last-ontology").exists()
     assert (cycle / "last-fail").exists()
+
+
+@pytest.mark.parametrize("filename, args", [("lock", []), ("ontology.lock", ["--ontology-only"])])
+def test_lock_open_failure_stops_before_any_work(tmp_path, filename, args):
+    _, _, cycle = _run(tmp_path, onto_due=False)
+    (cycle / filename).unlink()
+    (cycle / filename).mkdir()
+    calls = tmp_path / "calls"
+    calls.write_text("")
+    (cycle / "last-ontology").unlink()
+    script = tmp_path / "tools" / SCRIPT.name
+    env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home"),
+           WORK_VAR: str(tmp_path / "work"), STORE_VAR: "s3://example/store"}
+    result = subprocess.run(["bash", str(script), *args], env=env, timeout=10)
+    assert result.returncode == 1
+    assert calls.read_text() == ""
