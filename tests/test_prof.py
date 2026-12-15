@@ -690,3 +690,39 @@ def test_split_supersedes_partial_kernel_cache(split_sample, monkeypatch):
         assert missing == []
         assert {r["reason"] for r in rows} == {"incomplete split trace"}
     assert run()[1][0]["total_us"] == 12
+
+
+@pytest.mark.parametrize("changed", ["sha", "size"])
+def test_split_profiles_catalog_mismatch(split_sample, tmp_path, monkeypatch, changed):
+    st, _, out = split_sample
+    st.put(make_parts())
+    manifest = prof.candidates(st.db, "traces/", [])
+    p, sha, size = manifest[0]
+    manifest[0] = (p, "0" * 64 if changed == "sha" else sha, size + (changed == "size"))
+    reads, recorded = [], []
+    read = st.read_to_file
+    def count(path, target):
+        reads.append(path)
+        read(path, target)
+    monkeypatch.setattr(st, "read_to_file", count)
+    ordinary, files, remaining, current = prof._split_profiles(
+        st, manifest, {}, str(out), str(tmp_path), recorded.append, 4)
+    assert not ordinary and not files and remaining == 1
+    assert current == {p for p, _, _ in manifest}
+    assert reads == [p]
+    assert len(recorded) == 3 and all(r["status"] == "error" for r in recorded)
+
+
+def test_split_profiles_multiple_groups(split_sample):
+    st, run, out = split_sample
+    group = make_parts()
+    other = [(p.replace("rank.", "worker."), b, None) for p, b, _ in make_parts(12)]
+    st.put(group + other)
+    rows, kernels = run(limit=3)
+    assert len(rows) == 3 and len(kernels) == 1
+    rows, kernels = run()
+    assert len(rows) == 6 and sorted(r["total_us"] for r in kernels) == [10, 15]
+    for part in (out / "_parts/split").glob("*.parquet"):
+        part.unlink()
+    assert run() == [rows, kernels]
+    assert run(exclude=["traces/job/rank."])[0] == rows[3:]
