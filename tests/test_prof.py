@@ -255,6 +255,15 @@ def test_host_spans_huge_duration_preserves_kernel(tmp_path, monkeypatch):
     assert prof._num("invalid") is None
 
 
+def test_host_spans_negative_gpu_duration_still_counts_as_dropped(tmp_path):
+    p = tmp_path / "trace.json"
+    p.write_text(json.dumps([{"ph": "X", "cat": cat, "dur": dur, "name": "sample"}
+                             for cat, dur in (("kernel", -2), ("cuda_runtime", -1), ("kernel", 6))]))
+    rows, info = prof.parse_torch(str(p), prof.path_facts("traces/l/r/trace.json"))
+    assert info == {"note": None, "dropped": 1}
+    assert [(r["cat"], r["calls"], r["total_us"]) for r in rows] == [("kernel", 1, 6.)]
+
+
 def test_host_spans_incomplete_runtime_stream(monkeypatch):
     def events(local):
         yield {"ph": "X", "cat": "Trace", "dur": 20}
