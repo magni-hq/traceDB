@@ -27,6 +27,8 @@ def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, update_rc: int = 
     home.mkdir()
     shutil.copy(SCRIPT, tools / "index_cycle.sh")
     calls = tmp_path / "calls"
+    priorities = tmp_path / "priorities"
+    _stub(tools / "nice", f'echo "$1 $2 $4 $5" >> "{priorities}"\nshift 2\nexec "$@"')
     log = f'echo "$*" >> "{calls}"'
     _stub(work / "venv" / "bin" / CLI,
           log + f'\n[ "$1 $2" = "index update" ] && exit {update_rc}\n[ "$1 $2" = "index merge" ] && exit {merge_rc}\nexit 0')
@@ -36,13 +38,15 @@ def _run(tmp_path: Path, *, onto_due: bool, merge_rc: int = 0, update_rc: int = 
     cyc.mkdir()
     if not onto_due:
         (cyc / "last-ontology").write_text(str(int(time.time())))
-    env = {"PATH": os.environ["PATH"], "HOME": str(home), WORK_VAR: str(work), STORE_VAR: "s3://example/store",
+    env = {"PATH": f"{tools}:{os.environ['PATH']}", "HOME": str(home), WORK_VAR: str(work), STORE_VAR: "s3://example/store",
            "ONTOLOGY_EVERY_S": "3600"}
     if small is not None:
         env[SMALL_VAR] = small
     r = subprocess.run(["bash", str(tools / "index_cycle.sh")], env=env,
                        capture_output=True, text=True, timeout=60)
     lines = calls.read_text().splitlines()
+    assert priorities.read_text().splitlines()[0] == "-n 10 index update"
+    assert lines[0] == "index update --jobs 8"
     merges = [l for l in lines if l.startswith("index merge")]
     assert merges == [f"index merge --min-deltas 3 --small {small or 20000}"]
     steps = [" ".join(l.split()[:2]) for l in lines]
