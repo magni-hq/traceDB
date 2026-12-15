@@ -547,6 +547,24 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
     return out
 
 
+def measurement_excerpt(question, hits):
+    """Find a cited code or result excerpt with the requested quantity and context."""
+    quantities = set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?\s*(?:[a-zA-Z]+/s|[kKMGT]i?B|ms|seconds)\b",
+                                question))
+    if not quantities:
+        return None
+    words = set(re.findall(r"\b[a-z]\w{2,}", question.lower()))
+    for hit in hits:
+        if not hit.get("path", "").startswith(("code/", "results/")):
+            continue
+        text = re.sub(r"\[(\w+)\]", r"\1", hit.get("snippet", ""))
+        lower = text.lower()
+        if all(re.search(r"(?<![\w.])" + re.escape(q) + r"\b", text) for q in quantities):
+            if len(words.intersection(re.findall(r"\b[a-z]\w{2,}", lower))) >= 3:
+                return hit["path"], hit["snippet"]
+    return None
+
+
 def render(r: dict) -> str:
     L = [f"# ask: {r['question']}   (query: {r['query']}; {r['timing'].get('total')} s)"]
     if r["timing"].get("index_skipped_gens"):
@@ -572,6 +590,10 @@ def render(r: dict) -> str:
         if "ec2" in lv:
             L.append(f"EC2 instances ({lv['ec2']['source']}, {lv['ec2']['age']}):")
             L += [f"  - {x}" for x in lv["ec2"]["instances"]]
+    evidence = measurement_excerpt(r["question"], r["hits"])
+    if evidence:
+        path, text = evidence
+        L += ["", f"## matching excerpt ({path})", "", text]
     p = r.get("page")
     if p:
         L += ["", f"## best page: {p['id']}   (tracedb get {p['path']})", "", p["text"].rstrip()]
