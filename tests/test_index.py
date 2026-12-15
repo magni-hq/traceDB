@@ -305,7 +305,9 @@ def test_catalog_digest_stream(tmp_path, monkeypatch):
     from types import SimpleNamespace
     import sqlite3
     ix = getmodule(update_index)
-    st = SimpleNamespace(dir=tmp_path / "catalog ?#")
+    monkeypatch.chdir(tmp_path)
+    from pathlib import Path
+    st = SimpleNamespace(dir=Path("catalog ?#"))
     st.dir.mkdir()
     path = st.dir / "catalog.sqlite"
     with pytest.raises(sqlite3.OperationalError):
@@ -325,7 +327,12 @@ def test_catalog_digest_stream(tmp_path, monkeypatch):
     assert [p for p, *_ in rows] == ["", "docs/a", "docs/b", chr(0x10fffe)]
     expected = ix.digest(rows)
     monkeypatch.setattr(ix, "catalog_rows", lambda *a: pytest.fail("metadata loaded on unchanged catalog"))
-    assert ix.catalog_digest(st) == (expected, 4)
+    reader = sqlite3.connect(path)
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", lambda *a, **kw: reader)
+        assert ix.catalog_digest(st) == (expected, 4)
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        reader.execute("SELECT 1")
     st.sync = lambda: None
     monkeypatch.setattr(ix, "_load_manifest", lambda dst: dict(scope=[""], catalog_digest=expected, gens=[{}]))
     assert update_index(st) == dict(mode="noop", entries=4, gens=1)
@@ -355,7 +362,7 @@ def test_catalog_digest_stream_changed_snapshot(tmp_path, monkeypatch):
     assert publish.call_args.args[-1] == ix.digest(rows)
 
 
-def test_catalog_digest_stream_publish_key(tmp_path):
+def test_catalog_digest_stream_publish_key(tmp_path, monkeypatch):
     from inspect import getmodule
     from unittest.mock import Mock
     import hashlib
@@ -363,9 +370,12 @@ def test_catalog_digest_stream_publish_key(tmp_path):
     shard = tmp_path / "chunk"
     shard.write_bytes(b"example")
     part = dict(file=str(shard), lo="", hi="", files=0, chunks=0, bytes=7)
+    source = shard.open("rb")
+    monkeypatch.setattr(ix, "open", lambda *a: source, raising=False)
     result = ix._publish(Mock(), [part], {}, "unit", "base", [], None, [""], "abc")
     expected = hashlib.sha256(b"example").hexdigest()[:12]
     assert result["gens"][0]["key"] == f"{ix.PREFIX_KEY}g-unit-{expected}.sqlite"
+    assert source.closed
     assert not shard.exists()
 
 
