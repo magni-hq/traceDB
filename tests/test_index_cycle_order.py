@@ -12,7 +12,7 @@ TEXT = SCRIPT.read_text()
 WORK_VAR = re.search(r"\$\{(\w+_WORK):-", TEXT).group(1)
 STORE_VAR = re.search(r"\$\{(\w+_STORE)%", TEXT).group(1)
 CLI = re.search(r"T=\$TW/venv/bin/(\w+)", TEXT).group(1)
-SMALL_VAR = re.search(r"--small \"\$\{(\w+):-", TEXT).group(1)
+SMALL_VAR = "MERGE_SMALL"  # the documented knob; a rename in the script must fail this test
 
 
 def _stub(path: Path, body: str) -> None:
