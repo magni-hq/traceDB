@@ -264,7 +264,9 @@ def test_cold_prefix_left_out_of_default_search(tmp_path):
 
 
 def test_replace_tail_before_publish(tmp_path, monkeypatch):
+    import inspect
     import sys
+    assert inspect.signature(update_index).parameters["jobs"].default == 2
     module = sys.modules[IndexSet.__module__]
     build = module._run_build
     def one(spec, cache, rows, jobs, *args):
@@ -287,7 +289,7 @@ def test_replace_tail_before_publish(tmp_path, monkeypatch):
     st.put([("repos/x/README.md", b"otter", {}), ("repos/second.md", b"orca", {})])
     ix = update()
     assert len(ix.man["gens"]) == 4 and ix.man["gens"][:3] == first
-    assert merge_deltas(st, work=work, small=2)["mode"] == "noop"
+    assert merge_deltas(st, work=work, small=2) == {"mode": "noop", "deltas": 2}
     st.delete(["repos/first.md", "repos/second.md"])
     st.put([("repos/third.md", b"finch", {})])
     ix = update()
@@ -302,6 +304,20 @@ def test_replace_tail_before_publish(tmp_path, monkeypatch):
     st.sync()
     assert len(IndexSet.open(st).man["gens"]) == 3
     assert update_index(st, work=work, small=2)["mode"] == "noop"
+def test_replace_tail_three_deltas_and_empty_tail(tmp_path):
+    st, work = mk(tmp_path)
+    build_index(st, jobs=1, work=work)
+    for word in ("river", "lake", "sea"):
+        st.put([("repos/water.md", word.encode(), {})])
+        update_index(st, jobs=1, work=work)
+    assert merge_deltas(st, work=work, small=2)["mode"] == "merged-tail"
+    st.delete(["repos/water.md"])
+    update_index(st, work=work, small=2)
+    st.sync()
+    assert IndexSet.open(st).man["gens"][-1]["files"] == 0
+    assert merge_deltas(st, jobs=1, work=work, small=0)["mode"] == "merged"
+
+
 def test_tiered_merge_folds_only_the_tail(tmp_path):
     st, work = mk(tmp_path)
     build_index(st, st, jobs=1, work=work)
