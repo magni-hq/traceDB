@@ -501,6 +501,25 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
     return out
 
 
+def depth_pairs(question, claims):
+    """Pair measured MTP depths only when context, metric and units match exactly."""
+    request = re.search(r"\bmtp\b.*?\b(\d+)\s+(?:vs\.?|versus)\s+(\d+)\b", question, re.I)
+    if not request or request[1] == request[2]:
+        return []
+    groups = {}
+    for row in claims.get("rows", []):
+        if row["kind"] != "measure":
+            continue
+        text = row["text"]
+        if not all(term in text.casefold() for term in claims["required"]):
+            continue
+        m = re.fullmatch(r"(.*\bMTP\s+k=)(\d+)( .+) = (\d+(?:\.\d+)?) (\S+)", text, re.I)
+        if m:
+            key = m[1], m[3], m[5]
+            groups.setdefault(key, {}).setdefault(m[2], row)
+    return [pair[k] for pair in groups.values() if pair.keys() >= set(request.groups()) for k in request.groups()]
+
+
 def render(r: dict) -> str:
     L = [f"# ask: {r['question']}   (query: {r['query']}; {r['timing'].get('total')} s)"]
     if r["timing"].get("index_skipped_gens"):
@@ -526,6 +545,10 @@ def render(r: dict) -> str:
         if "ec2" in lv:
             L.append(f"EC2 instances ({lv['ec2']['source']}, {lv['ec2']['age']}):")
             L += [f"  - {x}" for x in lv["ec2"]["instances"]]
+    pairs = depth_pairs(r["question"], r.get("claims") or {})
+    if pairs:
+        L += ["", "## Measured draft depths"]
+        L += [f"- {row['text']}  ({row['src']})" for row in pairs]
     p = r.get("page")
     if p:
         L += ["", f"## best page: {p['id']}   (tracedb get {p['path']})", "", p["text"].rstrip()]
