@@ -96,8 +96,8 @@ def held_by_ancestor(path: str, pid: int | None = None) -> bool:
     return any(h in anc and _has_fd_on(h, st) for h in holders(path))
 
 
-def _orphaned_lock(path: str) -> bool:
-    """An inherited open file description can keep a dead writer's flock alive.
+def _inherited_writer(path: str) -> int | None:
+    """A granted exclusive flock on an inherited description blocks its own recipient.
     Opening a second description and waiting on it would stall the entire queue.
     A missing procfs hint must never grant access.
     """
@@ -105,7 +105,7 @@ def _orphaned_lock(path: str) -> bool:
         target = os.stat(path)
         names = os.listdir("/proc/self/fd")
     except OSError:
-        return False
+        return None
     for name in names:
         try:
             if not os.path.samestat(target, os.fstat(int(name))):
@@ -115,11 +115,11 @@ def _orphaned_lock(path: str) -> bool:
                     fields = line.split()
                     if (len(fields) >= 6 and fields[0] == b"lock:"
                             and fields[2:5] == [b"FLOCK", b"ADVISORY", b"WRITE"]
-                            and fields[5].isdigit() and not os.path.exists(f"/proc/{int(fields[5])}")):
-                        return True
+                            and fields[5].isdigit()):
+                        return int(fields[5])
         except OSError:
             continue
-    return False
+    return None
 
 
 class _Expired(Exception):
@@ -162,8 +162,15 @@ def acquire(path: str | None = None, wait_s: float | None = None):
         return None
     if held_by_ancestor(path):
         return None
-    if _orphaned_lock(path):
-        raise LockTimeout(f"ingest lock {path} inherited from an exited writer")
+    writer = _inherited_writer(path)
+    if writer is not None:
+        if not os.path.exists(f"/proc/{writer}"):
+            raise LockTimeout(f"ingest lock {path} inherited from an exited writer")
+        # A transient table miss must not queue this process behind its parent.
+        # Only the full parent, inode and holder check can authorize re-entry.
+        if held_by_ancestor(path):
+            return None
+        raise LockTimeout(f"ingest lock {path} has an unverified inherited writer")
     wait_s = float(wait_s if wait_s is not None else os.environ.get("TRACEDB_INGEST_LOCK_WAIT", "900"))
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o664)
     if _blocking_wait(fd, wait_s, path):
