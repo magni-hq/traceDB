@@ -9,19 +9,31 @@ set -uo pipefail
 TW=${TRACEDB_WORK:-$HOME/tracedb-work}; T=$TW/venv/bin/tracedb; PY=$TW/venv/bin/python
 TL=$(cd "$(dirname "$0")" && pwd)
 W=${INDEX_CYCLE_DIR:-$TW/index-cycle}; mkdir -p "$W"; cd "$W" || exit 1
-exec 9>"$W/lock"; flock -n 9 || { echo "another index cycle is running"; exit 0; }
 log() { echo "[$(date -u +%H:%M:%SZ)] $*"; }
 fail=0
 # This host runs periodic prefetch, which also prunes superseded generations.
 export INDEX_CYCLE_CACHE=1
-log "index update"
-$T sync && nice -n 10 $T index update --small "${MERGE_SMALL:-20000}" --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
+# An independent timer can refresh the ontology while the index is folding.
+# Both callers serialize the shared build directory and due stamp.
+if [ "${1:-}" != --ontology-only ]; then
+  exec 9>"$W/lock" || exit 1
+  flock -n -E 75 9 || { rc=$?; [ "$rc" = 75 ] && exit 0; exit "$rc"; }
+  log "index update"
+  $T sync && nice -n 10 $T index update --small "${MERGE_SMALL:-20000}" --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
+fi
+(
+  exec 8>"$W/ontology.lock" || exit 1
+  flock -n -E 75 8 || { rc=$?; [ "$rc" = 75 ] && exit 0; exit "$rc"; }
+fail=0
 LASTO=$W/last-ontology; NOW=$(date +%s)
 if [ ! -f "$LASTO" ] || [ $((NOW - $(cat "$LASTO"))) -gt "${ONTOLOGY_EVERY_S:-3600}" ]; then
   log "ontology rebuild"
   $PY "$TL/tls13_client.py" get "${TRACEDB_STORE%/*}/setup/describe.json" describe.json 2>/dev/null || true
   if DESCRIBE=$W/describe.json nice -n 10 bash "$TL/rebuild_ontology.sh"; then echo "$NOW" > "$LASTO"; else log "ontology rc=$?"; fail=1; fi
 fi
+exit "$fail"
+) || fail=$?
+if [ "${1:-}" = --ontology-only ]; then exit "$fail"; fi
 # merge runs last: a long fold (an hour on a loaded host) must not hold back the ontology rebuild, and a
 # timeout that kills the fold then loses only the fold, which the next cycle redoes.
 # every search opens every generation: keep base + 2 deltas. Each update replaces the small tail of deltas (a few
