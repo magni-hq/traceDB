@@ -37,17 +37,32 @@ done
 # laptop chat transcripts (pushed by the laptop's memory-push.timer): redacting ingest of what changed since the last run
 T=~/tracedb-work/laptop/claude-projects
 if [ -d "$T" ]; then
-  stamp="$STATE/transcripts.stamp"; next="$STATE/transcripts.next"; touch "$next"
-  # A transcript ingest holds the team ingest lock for minutes, and an active chat changes every run, so it runs at
-  # most once per TRANSCRIPT_MIN_AGE seconds (default 1800); ops pages and memory keep their 10-min cadence.
-  age=$(( $(date +%s) - $(stat -c %Y "$stamp" 2>/dev/null || echo 0) ))
-  if [ "$age" -lt "${TRANSCRIPT_MIN_AGE:-1800}" ]; then echo "transcripts: deferred (${age}s since last)"
-  elif [ ! -f "$stamp" ] || [ -n "$(find "$T" -type f -newer "$stamp" -print -quit)" ]; then
+  stamp="$STATE/transcripts.stamp"
+  full="$STATE/transcripts.full"
+  now=$(date +%s)
+  age=$(( now - $(stat -c %Y "$stamp" 2>/dev/null || echo 0) ))
+  since="$stamp"
+  # Reconcile the entire source daily and when the redaction inputs change.
+  if [ ! -f "$stamp" ] || [ "$age" -lt 0 ] || [ ! -f "$full" ] ||
+     (( now - $(stat -c %Y "$full") >= 86400 )); then
+    since=-
+  fi
+  for config in "$TL/ingest.py" "${TRACEDB_REDACT_TERMS:-}" "${TRACEDB_REDACT_PATTERNS:-}"; do
+    if [ -n "$config" ] && [ "$config" -nt "$stamp" ]; then since=-; fi
+  done
+  if [ "$age" -ge 0 ] && [ "$age" -lt "${TRANSCRIPT_MIN_AGE:-1800}" ]; then echo "transcripts: deferred (${age}s since last)"
+  elif [ "$since" = - ] || [ -n "$(find "$T" -type f \( -newer "$stamp" -o -cnewer "$stamp" \) -print -quit)" ]; then
+    next=$(mktemp "$STATE/transcripts.next.XXXXXXXX") || exit 1
+    export TRACEDB_INGEST_SINCE="$since"
     if flock -w 3500 $HOME/pb-intel/.ingest.lock timeout -k 30 1800 $PY "$TL/ingest.py" "$T=traces/claude-code/wsl-jerry/" | tail -2; then
-      mv "$next" "$stamp"; echo "transcripts: ingested $(date -u +%FT%TZ)"
+      mv "$next" "$stamp" || exit 1
+      if [ "$since" = - ]; then touch -r "$stamp" "$full" || exit 1; fi
+      echo "transcripts: ingested $(date -u +%FT%TZ)"
     else
+      rm -f "$next"
       echo "transcripts: ingest failed"; rc=1
     fi
+    unset TRACEDB_INGEST_SINCE
   else echo "transcripts: unchanged"; fi
 fi
 exit $rc
