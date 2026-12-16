@@ -173,7 +173,7 @@ class IngestLock(unittest.TestCase):
         r = subprocess.run([sys.executable, "-c", code, self.lock], env=self.env, capture_output=True, text=True, timeout=30)
         self.assertEqual(json.loads(r.stdout), False, r.stderr)
 
-    def test_orphaned_lock_requires_granted_exclusive_flock_and_dead_pid(self):
+    def test_inherited_writer_requires_granted_exclusive_flock(self):
         import importlib
         import io
         from unittest.mock import patch
@@ -182,32 +182,31 @@ class IngestLock(unittest.TestCase):
         target = os.stat(self.lock)
         unrelated = os.stat(self.d)
         record = b"lock: 1: FLOCK ADVISORY WRITE 123"
-        with patch.object(os, "listdir", return_value=["5", "6", "7"]), \
-                patch.object(os.path, "exists", side_effect=lambda p: p not in ("/proc/123", "/proc/0")):
+        with patch.object(os, "listdir", return_value=["5", "6", "7"]):
             for line, expected in [
-                (record, True), (record[:-3] + b"0", True), (record + b"0", False), (record[:-4], False),
-                (record[:-3] + b"?", False), (b"", False),
-                (record.replace(b"lock:", b"note:"), False),
-                (record.replace(b"WRITE", b"READ"), False),
-                (record.replace(b"FLOCK", b"POSIX"), False),
-                (record.replace(b"ADVISORY", b"OTHER"), False),
-                (record.replace(b"1:", b"1: ->"), False),
+                (record, 123), (record[:-3] + b"0", 0), (record + b"0", 1230), (record[:-4], None),
+                (record[:-3] + b"?", None), (b"", None),
+                (record.replace(b"lock:", b"note:"), None),
+                (record.replace(b"WRITE", b"READ"), None),
+                (record.replace(b"FLOCK", b"POSIX"), None),
+                (record.replace(b"ADVISORY", b"OTHER"), None),
+                (record.replace(b"1:", b"1: ->"), None),
             ]:
                 with self.subTest(line=line), \
                         patch.object(os, "fstat", side_effect=[OSError(), unrelated, target]) as stat, \
                         patch("builtins.open", return_value=io.BytesIO(b"pos: 0\n" + line)) as info:
-                    self.assertIs(locks._orphaned_lock(self.lock), expected)
+                    self.assertEqual(locks._inherited_writer(self.lock), expected)
                     self.assertEqual(stat.call_count, 3)
                     info.assert_called_once_with("/proc/self/fdinfo/7", "rb")
         with patch.object(os, "listdir", side_effect=OSError()):
-            self.assertIs(locks._orphaned_lock(self.lock), False)
+            self.assertEqual(locks._inherited_writer(self.lock), None)
 
     def test_orphan_rejected_before_open_or_wait(self):
         import importlib
         from unittest.mock import patch
         locks = importlib.import_module(PKG + ".ingest_lock")
         with patch.object(locks, "held_by_ancestor", return_value=False), \
-                patch.object(locks, "_orphaned_lock", return_value=True), \
+                patch.object(locks, "_inherited_writer", return_value=0), \
                 patch.object(os, "open", side_effect=AssertionError("opened a second descriptor")), \
                 patch.object(locks, "_blocking_wait", side_effect=AssertionError("entered wait")):
             for delay in (0, 3, None):
@@ -246,6 +245,37 @@ class IngestLock(unittest.TestCase):
     def test_8_no_machine_path_in_the_module(self):  # this repository holds no machine path
         src = (ROOT / "tracedb" / "ingest_lock.py").read_text()
         self.assertIsNone(re.search(r"[\"'](?:/home/|/Users/|/root/|~/)", src))     # no absolute / home path literal
+
+
+class LiveInheritance(unittest.TestCase):
+    def test_verified_retry_or_closed_without_a_second_open(self):
+        import importlib
+        from unittest.mock import patch
+        locks = importlib.import_module(PKG + ".ingest_lock")
+        with tempfile.NamedTemporaryFile() as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            with patch.object(os, "open", side_effect=AssertionError("second open")), \
+                    patch.object(locks, "held_by_ancestor", side_effect=[False, False]) as check:
+                with self.assertRaisesRegex(locks.LockTimeout, "unverified inherited"):
+                    locks.acquire(file.name, wait_s=0)
+                self.assertEqual(check.call_count, 2)
+
+    def test_parent_disappears_from_first_table_read(self):
+        code = """
+import sys
+from unittest.mock import patch
+import importlib
+lock = importlib.import_module(sys.argv[2] + ".ingest_lock")
+path = sys.argv[1]
+original = lock.holders
+with patch.object(lock, 'holders', side_effect=[[], original(path)]) as lookups:
+    if lock.acquire(path, wait_s=0) is not None or lookups.call_count != 2:
+        sys.exit(2)
+"""
+        with tempfile.NamedTemporaryFile() as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            subprocess.run([sys.executable, "-B", "-c", code, file.name, PKG], check=True,
+                           cwd=ROOT, pass_fds=[file.fileno()], timeout=20)
 
 
 if __name__ == "__main__":
