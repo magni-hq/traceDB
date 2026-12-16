@@ -236,7 +236,11 @@ def main(argv=None):
         elif a.cmd == "plan":
             st.sync_if_stale(); out(st.plan(a.paths).as_dict())
         elif a.cmd == "get":
-            st.sync_if_stale()
+            sync = st.sync_if_stale()
+            # The facts manifest is a publication marker. If a concurrent catalog
+            # rebuild blocked the reader, wait for sync before reporting its bytes.
+            if a.path == "facts/_manifest.json" and sync and sync.get("behind"):
+                st.sync()
             if a.head: d = st.head(a.path, a.head)
             elif a.tail: d = st.tail(a.path, a.tail)
             else: d = st.read(a.path, a.start, a.end, a.max_bytes)
