@@ -491,9 +491,22 @@ def _first_fold_size(deltas):
     return count
 
 
+def _retained_size(deltas, small):
+    """Optionally keep one oversized tail until its successor also fills.
+
+    No manifest changes. Both writers recompute the same boundary, so
+    switching back to two tiers simply rebuilds the original tail.
+    """
+    keep = _first_fold_size(deltas)
+    if os.getenv("MERGE_RETAIN_TAIL") == "1" and keep < len(deltas) and deltas[keep]["files"] > small:
+        return keep + 1
+    return keep
+
+
 def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 2, work=None, small: int = 0) -> dict:
     """Index changes since the manifest, or since the first delta when replacing
-    a tiered tail (small > 0). Tombstone removed/changed entries. Fall back to full."""
+    a tiered tail (small > 0). MERGE_RETAIN_TAIL=1 also retains one oversized
+    tail after the first fold. Tombstone removed/changed entries. Fall back to full."""
     dest = dest or src
     src.sync()
     man = _load_manifest(dest)
@@ -509,14 +522,14 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
     if cd == man["catalog_digest"]:
         return {"mode": "noop", "entries": len(rows), "gens": len(man["gens"])}
     if small:
-        # Diff against the bases and first delta. This replaces the tail in
+        # Diff against the bases and retained deltas. This replaces the tail in
         # the same publish, including its tombstones, without exposing a
-        # third delta. Counts are relative to the retained generations.
+        # partial tail. Counts are relative to the retained generations.
         jobs = 1
         kinds = [g["kind"] for g in man["gens"]]
         if "delta" in kinds:
             first = kinds.index("delta")
-            keep = _first_fold_size(man["gens"][first:])
+            keep = _retained_size(man["gens"][first:], small)
             man = dict(man, gens=man["gens"][:first + keep])
     state: dict = {}
     for g in man["gens"]:  # oldest first: a gen's tombstones remove older entries, then its own files are added
@@ -552,7 +565,9 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     next update finds those files missing from the manifest's state and indexes them again.
     small > 0 (tiered): while the deltas after the first merged batch hold <= `small` files together, fold only those into one
     generation and keep all shards of the first fold: each cycle then re-indexes a few thousand files, not every delta file,
-    and the index stays at base + the first fold + a tail. Folding a tail is safe: its tombstones only hide older copies."""
+    and the index stays at base + the first fold + a tail. With MERGE_RETAIN_TAIL=1 keep one additional
+    oversized tail until the next tail exceeds the same limit. Each query then opens at most one extra generation.
+    Folding a tail is safe: its tombstones only hide older copies."""
     dest = dest or src
     src.sync()
     man = _load_manifest(dest)
@@ -567,7 +582,7 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
         return {"mode": "noop", "deltas": len(deltas)}
     start = nb
     if small:
-        keep = _first_fold_size(deltas)
+        keep = _retained_size(deltas, small)
         tail = deltas[keep:]
         if sum(g["files"] for g in tail) <= small:
             if len(tail) < 2:
