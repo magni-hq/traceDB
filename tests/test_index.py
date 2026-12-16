@@ -494,3 +494,75 @@ def test_bounded_rank_limit():
         queries = [s for s in sql if s.startswith("SELECT rowid, rank FROM chunks")]
         assert len(queries) == 3
         assert all("ORDER BY +rank LIMIT" in s for s in queries)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_compact_shard_replaces_once_without_copyback(tmp_path, monkeypatch, fail):
+    import sqlite3
+    from pathlib import Path
+
+    st, _ = mk(tmp_path)
+    work = tmp_path / "author's work"
+    real_connect, real_replace = sqlite3.connect, os.replace
+    commands, moves, writers = [], [], []
+
+    def connect(*args, **kwargs):
+        db = real_connect(*args, **kwargs)
+        def trace(sql):
+            if sql.upper().startswith("VACUUM"):
+                commands.append(sql)
+                writers.append(db)
+        db.set_trace_callback(trace)
+        return db
+
+    def replace(src, dst):
+        if Path(dst).parent == work and Path(dst).suffix == ".sqlite":
+            assert Path(src).parent.parent == work
+            assert Path(src).is_file() and Path(dst).is_file()
+            assert len(writers) == 1
+            with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                writers[0].execute("SELECT 1")
+            moves.append(Path(src))
+            if fail:
+                raise OSError("simulated rename failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    monkeypatch.setattr(os, "replace", replace)
+    if fail:
+        with pytest.raises(OSError, match="simulated rename failure"):
+            build_index(st, st, jobs=1, work=str(work))
+        assert not st.locate("index/v3/MANIFEST.json")
+    else:
+        build_index(st, st, jobs=1, work=str(work))
+        st.sync()
+        assert IndexSet.open(st).search("nccl")[0]["path"] == "traces/codex/b.jsonl"
+    assert len(commands) == 1 and commands[0].startswith("VACUUM INTO ")
+    assert len(moves) == 1 and not moves[0].parent.exists()
+    with pytest.raises(sqlite3.ProgrammingError):
+        writers[0].execute("SELECT 1")
+
+
+def test_compact_shard_closes_writer_on_vacuum_failure(tmp_path):
+    import sqlite3
+    from inspect import getmodule
+
+    work = tmp_path / "build"
+    work.mkdir()
+    path = work / "shard.sqlite"
+    writer = getmodule(merge_deltas).GenWriter(str(path))
+    denied = []
+
+    def authorize(action, target, *args):
+        if action == sqlite3.SQLITE_ATTACH:
+            denied.append(target)
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    writer.c.set_authorizer(authorize)
+    with pytest.raises(sqlite3.DatabaseError):
+        writer.close({})
+    assert len(denied) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        writer.c.execute("SELECT 1")
+    assert list(work.iterdir()) == [path]
