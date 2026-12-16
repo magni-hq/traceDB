@@ -363,7 +363,17 @@ def _rank(part: str, onto, ix, limit: int, timing: dict, pool=None) -> tuple[lis
         if "cmd" not in c:
             c["cmd"] = f"tracedb get {c['readme']}" if c.get("readme") else f"tracedb ls {c['id']}/ --limit 50"
         c["score"] = round(c["score"], 4)
-    return collapse_series(sorted(cand.values(), key=lambda c: -c["score"]))[:limit], q
+    ranked = collapse_series(sorted(cand.values(), key=lambda c: -c["score"]))
+    # Keep the best matching measurement visible even when many pages
+    # discuss the subject without giving the requested quantity.
+    visible = ranked[:limit]
+    if 0 < limit < len(ranked):
+        evidence = measurement_excerpt(part, ranked)
+        if evidence:
+            hit = next(c for c in ranked if (c.get("path"), c.get("snippet")) == evidence)
+            if hit not in visible:
+                visible[-1] = hit
+    return visible, q
 
 
 DATED = re.compile(r"20\d\d-?[01]\d-?[0-3]\d(?:T?\d{4,6}Z?)?")
