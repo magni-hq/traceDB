@@ -958,7 +958,7 @@ def test_split_concat_keeps_other_rows_and_request_sources(tmp_path):
         assert pq.read_table(out)["src"].to_pylist() == expected
 
 
-def test_split_duplicate_links_ignore_only_skipped_aliases(split_sample):
+def test_split_duplicate_links_ignore_aliases_and_errors(split_sample):
     st, run, out = split_sample
     payload = b'{"lat_s":2.5,"output_tokens":8}\n'
     original = "traces/a/requests.jsonl"
@@ -967,7 +967,7 @@ def test_split_duplicate_links_ignore_only_skipped_aliases(split_sample):
     rows, _ = run()
     journal = out / "_parts/journal.jsonl"
     # A journal from a later refresh lists aliases after the canonical row.
-    for status, expected, letter in [("skipped", original, "c"), ("error", alias, "d")]:
+    for status, expected, letter in [("skipped", original, "c"), ("error", original, "d")]:
         with journal.open("a") as stream:
             stream.write(json.dumps(dict(rows[0], path=alias, status=status,
                                          reason="duplicate of " + original)) + "\n")
@@ -1301,3 +1301,43 @@ def test_request_revision_preserves_terminated_lines(tmp_path):
     journal.write_bytes(raw)
     assert prof._read_journal(journal, repair=True) == [{"path": "ok"}]
     assert journal.read_bytes() == raw
+
+
+@pytest.mark.parametrize("mode", ["revised", "legacy", "simultaneous"])
+def test_request_revision_read_error_is_not_an_owner(split_sample, monkeypatch, mode):
+    st, run, out = split_sample
+    a, b = (f"traces/{name}/requests.jsonl" for name in "ab")
+    data = b'{"lat_s":1,"output_tokens":8}\n'
+    st.put([(a, data, None), (b, b'{"lat_s":2,"output_tokens":8}\n' if mode == "revised" else data, None)])
+    read = st.read_to_file
+    calls = []
+
+    def fail_one(path, target):
+        calls.append(path)
+        if path == a:
+            raise OSError("unavailable")
+        return read(path, target)
+
+    monkeypatch.setattr(st, "read_to_file", fail_one)
+    rows, _ = run()
+    assert [r["status"] for r in rows] == (["error", "ok"] if mode == "revised" else ["error"])
+    if mode == "legacy":
+        with (out / "_parts/journal.jsonl").open("a") as stream:
+            print(json.dumps(dict(rows[0], path=b, status="skipped", reason="duplicate of " + a)), file=stream)
+    if mode == "revised":
+        st.put([(b, data, None)])
+    calls.clear()
+    for limit in (1, 0):
+        rows, _ = run(exclude=[] if mode == "simultaneous" else [a], limit=limit)
+        assert [(r["path"], r["status"]) for r in rows] == [(a, "error"), (b, "ok")]
+        assert pq.read_table(out / "requests.parquet")["src"].to_pylist() == [b]
+        assert calls == [b]
+
+
+@pytest.mark.parametrize("status,reason,owns", [
+    ("error", "OSError", False), ("error", "duplicate of a", False),
+    ("skipped", "duplicate of a", False), ("skipped", "empty", True),
+    ("skipped", None, True), ("ok", "duplicate of a", True),
+])
+def test_request_revision_content_owner(status, reason, owns):
+    assert prof._owns_content(dict(status=status, reason=reason)) is owns
