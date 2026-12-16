@@ -1196,3 +1196,34 @@ def test_request_revision_excluded_owner_and_rollback(split_sample):
     assert sources(limit=0) == ([], [])
     st.put([(a, payload, None)])
     assert sources() == ([a, b], [a])
+
+
+def test_request_revision_invalidates_changed_errors_only(tmp_path):
+    journal = tmp_path / "journal.jsonl"
+    done = {}
+    for path, kind, status in [("changed", "requests", "error"), ("missing", "requests", "error"),
+                               ("same", "requests", "error"), ("kernel", "torch", "ok")]:
+        done[path] = dict(path=path, kind=kind, status=status, sha="old")
+    # Keep diagnostic entries for unavailable failures. Retry a new version even
+    # after an error, without modifying the independent kernel journal.
+    manifest = [("changed", "new", 32), ("same", "old", 32), ("kernel", "new", 32)]
+    prof._invalidate_requests(done, manifest, journal)
+    assert set(done) == {"missing", "same", "kernel"}
+    assert json.loads(journal.read_bytes()) == dict(path="changed", kind="requests", status="retired", sha="old")
+
+
+def test_request_revision_empty_part_is_not_active(split_sample):
+    st, run, out = split_sample
+    path = "traces/example/requests.jsonl"
+    st.put([(path, b'{"ttft_ms":12,"tokens":5}\n', None)])
+    rows, _ = run()
+    parts = out / "_parts"
+    files = prof._parts_in(parts / "requests")
+    assert len(files) == 1
+    assert prof._parts_in(parts / "absent") == []
+    # An older zero-output journal entry must not expose an orphan part.
+    with (parts / "journal.jsonl").open("a") as stream:
+        print(json.dumps(dict(rows[0], rows_out=0)), file=stream)
+    run()
+    assert pq.read_metadata(out / "requests.parquet").num_rows == 0
+    assert prof._parts_in(parts / "requests") == files
