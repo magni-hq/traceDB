@@ -241,6 +241,9 @@ def main(argv=None):
             # rebuild blocked the reader, wait for sync before reporting its bytes.
             if a.path == "facts/_manifest.json" and sync and sync.get("behind"):
                 st.sync()
+                # Sync samples HEAD before waiting on SQLite. Sample once more
+                # after that wait to catch publications made during the rebuild.
+                st.sync()
             if a.head: d = st.head(a.path, a.head)
             elif a.tail: d = st.tail(a.path, a.tail)
             else: d = st.read(a.path, a.start, a.end, a.max_bytes)
