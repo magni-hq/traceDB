@@ -164,3 +164,26 @@ def test_marker_failure_rolls_back_before_flip(tmp_path, monkeypatch):
     assert not p.db._c.in_transaction
     assert p.b.get("HEAD") == head
     p.close()
+
+
+def test_remote_merge_prefetched_before_write_lock(tmp_path, monkeypatch):
+    bucket = str(tmp_path / "bucket")
+    p, q = [Store(LocalBackend(bucket), cache_dir=str(tmp_path / k), name="test") for k in ("p", "q")]
+    for name in ("a", "b"):
+        p.put([(name, b"old", None)], compact=False)
+    q.sync()
+    p.put([("a", b"new", None)], compact=False)
+    p.delete(["b"], compact=False)
+    merged = p.compact()["segment"]
+    fetch = q._fetch_segments
+    calls = []
+    def track(ids):
+        if ids:
+            calls.append((ids, q.db._c.in_transaction))
+        return fetch(ids)
+    monkeypatch.setattr(q, "_fetch_segments", track)
+    assert q.sync() == {"segments": 1, "new": 1}
+    assert calls == [([merged], False)]
+    assert q.read("a") == b"new" and q.locate("b") is None
+    p.close()
+    q.close()
