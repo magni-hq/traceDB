@@ -1,4 +1,4 @@
-"""Time advances only inside the stub merge. No real index or network."""
+"""Time advances only inside the stub build and merge. No real index or network."""
 import os
 from pathlib import Path
 import re
@@ -10,12 +10,13 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "tools/index_cycle.sh"
 
 
-@pytest.mark.parametrize("delay, failure", [
-    (1199, ""), (1200, ""), (1201, "merge"), (3600, "sync"), (3600, "update"),
-    (3600, "start-clock"), (3600, "end-clock"),
+@pytest.mark.parametrize("delay, build, failure", [
+    (1199, 0, ""), (1200, 0, ""), (1201, 0, "merge"), (3600, 0, "sync"), (3600, 0, "update"),
+    (3600, 0, "start-clock"), (3600, 0, "end-clock"),
+    (810, 389, ""), (810, 390, ""), (810, 390, "build"), (0, 1200, ""),
 ])
 @pytest.mark.parametrize("custom", [True, False])
-def test_slow_cycle(tmp_path, delay, failure, custom):
+def test_slow_cycle(tmp_path, delay, build, failure, custom):
     script = tmp_path / SCRIPT.name
     shutil.copy(SCRIPT, script)
     source = script.read_text()
@@ -26,17 +27,23 @@ def test_slow_cycle(tmp_path, delay, failure, custom):
     work_var = re.search(r"\$\{(\w+_WORK):-", source).group(1)
     cycle = work / "index-cycle"
     cycle.mkdir()
-    (cycle / "last-ontology").write_text("100000")
     env = {"HOME": str(tmp_path), "PATH": str(tools) + ":" + os.environ["PATH"],
            work_var: str(work), "DELAY": str(delay), "FAIL": failure}
+    if build:
+        env[re.search(r"\$\{(\w+_STORE)%", source).group(1)] = "s3://example/store"
+        (tmp_path / "rebuild_ontology.sh").write_text(
+            f'echo {100000 + build} > clock\n[ "$FAIL" != build ]\n')
+    else:
+        (cycle / "last-ontology").write_text("100000")
     if custom:
         env.update(MERGE_SMALL="456", INDEX_JOBS="3")
     for name, body in {
+        "python": "exit 0",
         "date": """
 if [ "$1" != +%s ]; then exec /bin/date "$@"; fi
 if [ -f merged ]; then
     [ "$FAIL" != end-clock ] || { cat clock; exit 2; }
-elif [ -f tick ]; then
+elif [ ! -f tick ]; then
     [ "$FAIL" != start-clock ] || { cat clock; exit 2; }
 fi
 touch tick
@@ -46,7 +53,7 @@ cat clock
         cli: """
 echo "$*" >> calls
 if [ "$2" = merge ]; then
-    echo $((100000 + DELAY)) > clock
+    echo $(($(cat clock) + DELAY)) > clock
     touch merged
     if [ "$FAIL" = merge ]; then exit 7; fi
 elif [ -n "$FAIL" ] && [ -f merged ] && { [ "$1" = "$FAIL" ] || [ "$2" = "$FAIL" ]; }; then
@@ -61,7 +68,7 @@ fi
     result = subprocess.run(["bash", str(script)], env=env, timeout=10)
     update = f"index update --small {456 if custom else 20000} --jobs {3 if custom else 8}"
     expected = ["sync", update, f"index merge --min-deltas 2 --small {456 if custom else 20000}"]
-    if delay >= 1200 and not failure.endswith("-clock"):
+    if build + delay >= 1200 and not failure.endswith("-clock"):
         expected += ["sync"] if failure == "sync" else ["sync", update]
     assert (cycle / "calls").read_text().splitlines() == expected
     assert result.returncode == int(bool(failure))
