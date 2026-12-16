@@ -484,8 +484,10 @@ def test_request_alias_replay(store, tmp_path, bad_reason):
         result = prof.run(store, str(out), prefix=prefix, jobs=1)
         assert (result["requests"], result["sources"]) == (1, 8)
         entries = prof._read_journal(str(journal))
-        assert len(entries) == 10
-        by_path = {r["path"]: r for r in entries[8:]}
+        assert len(entries) == 12
+        assert entries[8]["status"] == "retired"
+        by_path = {r["path"]: r for r in entries[9:]}
+        assert by_path[items[4][0]]["sha"] == items[4][1]
         assert by_path[items[0][0]]["status"] == "ok"
         assert by_path[items[2][0]]["request_aliases"] is True
         table = pq.read_table(out / "requests.parquet")
@@ -956,7 +958,7 @@ def test_split_concat_keeps_other_rows_and_request_sources(tmp_path):
         assert pq.read_table(out)["src"].to_pylist() == expected
 
 
-def test_split_duplicate_links_ignore_only_skipped_aliases(split_sample):
+def test_split_duplicate_links_ignore_aliases_and_errors(split_sample):
     st, run, out = split_sample
     payload = b'{"lat_s":2.5,"output_tokens":8}\n'
     original = "traces/a/requests.jsonl"
@@ -965,7 +967,7 @@ def test_split_duplicate_links_ignore_only_skipped_aliases(split_sample):
     rows, _ = run()
     journal = out / "_parts/journal.jsonl"
     # A journal from a later refresh lists aliases after the canonical row.
-    for status, expected, letter in [("skipped", original, "c"), ("error", alias, "d")]:
+    for status, expected, letter in [("skipped", original, "c"), ("error", original, "d")]:
         with journal.open("a") as stream:
             stream.write(json.dumps(dict(rows[0], path=alias, status=status,
                                          reason="duplicate of " + original)) + "\n")
@@ -1131,3 +1133,211 @@ def test_request_wall_replay(store, tmp_path):
         assert len(entries) == 4
         assert next(rec for rec in entries[2:] if rec["status"] == "skipped")["request_wall"] is True
         assert pq.read_table(out / "requests.parquet")["e2e_ms"].to_pylist() == [1500.]
+
+
+def test_request_revision_rebinds_alias_and_drops_orphan_parts(split_sample, monkeypatch):
+    st, run, out = split_sample
+    a, b, c = (f"traces/{name}/requests.jsonl" for name in "abc")
+    old, new, keep = (b'{"lat_s":%d,"output_tokens":8}\n' % n for n in (1, 2, 3))
+    st.put([(a, old, None), (b, old, None), (c, keep, None)])
+
+    def check(expected, **kwargs):
+        rows, _ = run(**kwargs)
+        data = pq.read_table(out / "requests.parquet").to_pylist()
+        assert sorted((r["src"], r["e2e_ms"]) for r in data) == sorted(expected.items())
+        return {r["path"]: r for r in rows}
+
+    assert check({a: 1000, c: 3000})[b]["reason"] == "duplicate of " + a
+    read = st.read_to_file
+    calls = []
+    def track(path, target):
+        calls.append(path)
+        return read(path, target)
+    monkeypatch.setattr(st, "read_to_file", track)
+    st.put([(a, new, None)])
+    journal = out / "_parts/journal.jsonl"
+    checkpoint = journal.read_bytes()
+    alias = next(r for r in prof._read_journal(str(journal)) if r["path"] == b)
+    assert alias == dict(path=b, kind="requests", status="skipped", reason="duplicate of " + a,
+                         sha=hashlib.sha256(old).hexdigest(), size=len(old), seconds=0.0,
+                         rows_out=0, rows_dropped=0)
+    assert set(check({c: 3000}, limit=0)) == {c}
+    assert journal.read_bytes().startswith(checkpoint)
+    retired = [json.loads(line) for line in journal.read_bytes()[len(checkpoint):].splitlines()]
+    assert [(r["path"], r["status"]) for r in retired] == [(b, "retired"), (a, "retired")]
+    rows = check({a: 2000, b: 1000, c: 3000})
+    assert sorted(calls) == [a, b]
+    assert rows[a]["sha"] == hashlib.sha256(new).hexdigest()
+    assert rows[b]["status"] == "ok"
+    calls.clear()
+    st.put([(b, new, None)])
+    assert check({a: 2000, c: 3000})[b]["reason"] == "duplicate of " + a
+    assert calls == []
+    st.put([(a, b'{"phase":"warmup"}\n', None)])
+    assert check({b: 2000, c: 3000})[a]["status"] == "skipped"
+    assert sorted(calls) == [a, b]
+    calls.clear()
+    checkpoint = journal.read_bytes()
+    check({b: 2000, c: 3000})
+    assert not calls
+    assert journal.read_bytes() == checkpoint
+
+
+def test_request_revision_excluded_owner_and_rollback(split_sample):
+    st, run, out = split_sample
+    a, b = "traces/a/requests.jsonl", "traces/b/requests.jsonl"
+    payload = b'{"ttft_ms":8,"output_tokens":2}\n'
+    st.put([(a, payload, None), (b, payload, None)])
+    def sources(**options):
+        rows, _ = run(**options)
+        return ([r["path"] for r in rows], pq.read_table(out / "requests.parquet")["src"].to_pylist())
+    assert sources() == ([a, b], [a])
+    assert sources(exclude=[a]) == ([b], [b])
+    assert sources() == ([a, b], [b])
+    assert sources(exclude=[a, b]) == ([], [])
+    assert sources() == ([a, b], [a])
+    st.put([(a, b'{"latency_ms":77}\n', None)])
+    assert sources(limit=0) == ([], [])
+    st.put([(a, payload, None)])
+    assert sources() == ([a, b], [a])
+
+
+def test_request_revision_invalidates_changed_errors_only(tmp_path):
+    journal = tmp_path / "journal.jsonl"
+    done = {}
+    for path, kind, status in [("changed", "requests", "error"), ("missing", "requests", "error"),
+                               ("same", "requests", "error"), ("kernel", "torch", "ok")]:
+        done[path] = dict(path=path, kind=kind, status=status, sha="old")
+    # Keep diagnostic entries for unavailable failures. Retry a new version even
+    # after an error, without modifying the independent kernel journal.
+    manifest = [("changed", "new", 32), ("same", "old", 32), ("kernel", "new", 32)]
+    prof._invalidate_requests(done, manifest, journal)
+    assert set(done) == {"missing", "same", "kernel"}
+    assert json.loads(journal.read_bytes()) == dict(path="changed", kind="requests", status="retired", sha="old")
+
+
+def test_request_revision_empty_part_is_not_active(split_sample):
+    st, run, out = split_sample
+    path = "traces/example/requests.jsonl"
+    st.put([(path, b'{"ttft_ms":12,"tokens":5}\n', None)])
+    rows, _ = run()
+    parts = out / "_parts"
+    files = prof._parts_in(parts / "requests")
+    assert len(files) == 1
+    assert prof._parts_in(parts / "absent") == []
+    # An older zero-output journal entry must not expose an orphan part.
+    with (parts / "journal.jsonl").open("a") as stream:
+        print(json.dumps(dict(rows[0], rows_out=0)), file=stream)
+    run()
+    assert pq.read_metadata(out / "requests.parquet").num_rows == 0
+    assert prof._parts_in(parts / "requests") == files
+
+
+@pytest.mark.parametrize("legacy", ["none", "absent", "changed"])
+def test_request_revision_deferred_alias(split_sample, legacy):
+    st, run, out = split_sample
+    first, owner, alias = (f"traces/{name}/requests.jsonl" for name in "abc")
+    old, new, other = (b'{"lat_s":%d,"output_tokens":8}\n' % n for n in (1, 2, 3))
+    st.put([(first, other, None), (owner, old, None), (alias, old, None)])
+    rows, _ = run(limit=1)
+    assert [r["path"] for r in rows] == [first]
+    st.put([(owner, new, None)])
+    if legacy != "none":
+        if legacy == "changed":
+            run(limit=1)
+        # A prior interrupted run left a link to a missing or replaced owner.
+        with (out / "_parts/journal.jsonl").open("a") as stream:
+            print(json.dumps(dict(path=alias, kind="requests", status="skipped",
+                                  reason="duplicate of " + owner, sha=hashlib.sha256(old).hexdigest())), file=stream)
+    for _ in range(2):
+        rows, _ = run()
+        assert [r["status"] for r in rows] == ["ok"] * 3
+        data = pq.read_table(out / "requests.parquet").to_pylist()
+        assert sorted((r["src"], r["e2e_ms"]) for r in data) == [(first, 3000), (owner, 2000), (alias, 1000)]
+
+
+def test_request_revision_orphan_scope(tmp_path):
+    journal = tmp_path / "journal.jsonl"
+    done = {p: dict(path=p, sha="abc", kind="requests", status="skipped", reason="duplicate of missing")
+            for p in ("orphan", "torch", "error", "skip", "alias", "owner")}
+    done["torch"]["kind"] = "torch"
+    done["error"]["status"] = "error"
+    done["unknown"] = dict(path="unknown", kind="requests", status="skipped", sha="abc")
+    done["null"] = dict(done["unknown"], path="null", reason=None)
+    done["skip"]["reason"] = "no metrics"
+    done["alias"]["reason"] = "duplicate of owner"
+    done["owner"].update(status="ok", reason=None)
+    live = [(p, "abc", 42) for p in done]
+    prof._invalidate_requests(done, live, journal)
+    assert set(done) == {"torch", "error", "skip", "owner", "alias", "unknown", "null"}
+    assert json.loads(journal.read_bytes())["path"] == "orphan"
+
+
+@pytest.mark.parametrize("tail", [b'{"path":"traces/a/requ', b'{"path":"\xe2\x82', b''])
+def test_request_revision_torn_retry(split_sample, tail):
+    st, run, out = split_sample
+    first, owner, alias = (f"traces/{name}/requests.jsonl" for name in "abc")
+    st.put([(first, b'{"lat_s":2,"output_tokens":8}', None)])
+    run()
+    journal = out / "_parts/journal.jsonl"
+    prefix = journal.read_bytes()
+    journal.write_bytes(prefix + tail if tail else prefix.rstrip(b"\n"))
+    original = journal.read_bytes()
+    assert len(prof._read_journal(journal)) == 1
+    assert journal.read_bytes() == original
+    st.put([(p, b'{"lat_s":1,"output_tokens":8}', None) for p in (owner, alias)])
+    for limit in (1, 0):
+        rows, _ = run(limit=limit)
+        assert [r["status"] for r in rows] == ["ok", "ok", "skipped"]
+        raw = journal.read_bytes()
+        assert raw.startswith(prefix) and raw.endswith(b"\n")
+        assert [json.loads(line)["path"] for line in raw.splitlines()] == [first, owner, alias]
+        assert sorted(pq.read_table(out / "requests.parquet")["src"].to_pylist()) == [first, owner]
+
+
+def test_request_revision_preserves_terminated_lines(tmp_path):
+    journal = tmp_path / "journal.jsonl"
+    raw = b'bad\n{"path":"ok"}\n'
+    journal.write_bytes(raw)
+    assert prof._read_journal(journal, repair=True) == [{"path": "ok"}]
+    assert journal.read_bytes() == raw
+
+
+@pytest.mark.parametrize("mode", ["revised", "legacy", "simultaneous"])
+def test_request_revision_read_error_is_not_an_owner(split_sample, monkeypatch, mode):
+    st, run, out = split_sample
+    a, b = (f"traces/{name}/requests.jsonl" for name in "ab")
+    data = b'{"lat_s":1,"output_tokens":8}\n'
+    st.put([(a, data, None), (b, b'{"lat_s":2,"output_tokens":8}\n' if mode == "revised" else data, None)])
+    read = st.read_to_file
+    calls = []
+
+    def fail_one(path, target):
+        calls.append(path)
+        if path == a:
+            raise OSError("unavailable")
+        return read(path, target)
+
+    monkeypatch.setattr(st, "read_to_file", fail_one)
+    rows, _ = run()
+    assert [r["status"] for r in rows] == (["error", "ok"] if mode == "revised" else ["error"])
+    if mode == "legacy":
+        with (out / "_parts/journal.jsonl").open("a") as stream:
+            print(json.dumps(dict(rows[0], path=b, status="skipped", reason="duplicate of " + a)), file=stream)
+    if mode == "revised":
+        st.put([(b, data, None)])
+    calls.clear()
+    for limit in (1, 0):
+        rows, _ = run(exclude=[] if mode == "simultaneous" else [a], limit=limit)
+        assert [(r["path"], r["status"]) for r in rows] == [(a, "error"), (b, "ok")]
+        assert pq.read_table(out / "requests.parquet")["src"].to_pylist() == [b]
+        assert calls == [b]
+
+
+@pytest.mark.parametrize("status,reason,owns", [
+    ("error", "OSError", False), ("error", "duplicate of a", False),
+    ("skipped", "duplicate of a", False), ("skipped", "empty", True),
+    ("skipped", None, True), ("ok", "duplicate of a", True),
+])
+def test_request_revision_content_owner(status, reason, owns):
+    assert prof._owns_content(dict(status=status, reason=reason)) is owns
