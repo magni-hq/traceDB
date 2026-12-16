@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Bulk, filtered, secret-redacting ingest into a tracedb store.
 
-usage: ingest.py [--dry] [--maxfile MB] SRC=PREFIX [SRC=PREFIX ...]
+usage: ingest.py [--dry] [--maxfile MB] [--since STAMP] SRC=PREFIX [SRC=PREFIX ...]
+--since - forces a full pass with strict file errors. Otherwise STAMP is the previous successful start marker.
 Files are read, secrets redacted in-memory, and put in ~256 MiB batches (Store.put holds a batch in RAM).
 Everything skipped or redacted is logged to logs/ingest-skips.jsonl so nothing silently vanishes.
 Never uploads: private keys, auth/credential files, .env, weights/checkpoints/binaries (see SKIP_*).
@@ -66,12 +67,26 @@ def walk(src):
 def main():
     args = sys.argv[1:]
     dry = "--dry" in args
+    marker = os.environ.get("TRACEDB_INGEST_SINCE")
+    if "--since" in args:
+        i = args.index("--since")
+        marker = args[i + 1]
+        del args[i:i + 2]
+    since = None if marker is None else (0 if marker == "-" else os.stat(marker).st_mtime_ns)
     maxfile = 128
     if "--maxfile" in args:
         i = args.index("--maxfile"); maxfile = int(args[i + 1]); del args[i:i + 2]
     args = [a for a in args if a != "--dry"]
     st = None if dry else open_store(os.environ["TRACEDB_STORE"])
-    skiplog = open(os.path.expanduser("~/tracedb-work/logs/ingest-skips.jsonl"), "a")
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        if st is not None:
+            stack.callback(st.close)
+        skiplog = stack.enter_context(open(os.path.expanduser("~/tracedb-work/logs/ingest-skips.jsonl"), "a"))
+        ingest(args, dry, maxfile, since, st, skiplog)
+
+
+def ingest(args, dry, maxfile, since, st, skiplog):
     for spec in args:
         src, prefix = spec.split("=", 1)
         src = os.path.expanduser(src)
@@ -102,8 +117,15 @@ def main():
                 reason = "tool-binary"
             if not reason:
                 try:
-                    sz = os.path.getsize(full)
+                    info = os.stat(full)
+                    # A copy can preserve mtime. Include inode changes and
+                    # ties at the start of the last successful pass.
+                    if since is not None and max(info.st_mtime_ns, info.st_ctime_ns) < since:
+                        continue
+                    sz = info.st_size
                 except OSError:
+                    if since is not None:
+                        raise
                     reason = "stat-error"; sz = 0
                 if not reason and sz > maxfile << 20:
                     reason = f"gt{maxfile}MB"
@@ -117,6 +139,8 @@ def main():
                 with open(full, "rb") as fh:
                     data = fh.read()
             except OSError as e:
+                if since is not None:
+                    raise
                 skiplog.write(json.dumps({"src": src, "path": rel, "reason": f"read-error {e}"}) + "\n"); nskip += 1
                 continue
             if b"\0" not in data[:4096] or ext in (".jsonl", ".json", ".md", ".txt", ".log"):
