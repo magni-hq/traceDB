@@ -59,12 +59,31 @@ gzip -c catalog.jsonl > out/catalog.jsonl.gz
 ONTOLOGY_DIR="$W/ontology" "$O" --dir ontology find arc b390 --limit 3 | head -c 600; echo
 
 if [ "${NO_PUBLISH:-0}" != 1 ]; then
+  mode=${ONTOLOGY_COPY_MODE-direct}
+  case "$mode" in
+    direct) ;;
+    service)
+      if [ -n "${ONTO_WORK-}" ]; then
+        echo "copy service requires the default work directory" >&2
+        exit 1
+      fi
+      ;;
+    *) echo "invalid ONTOLOGY_COPY_MODE" >&2; exit 1 ;;
+  esac
   step "5 publish (compare-and-swap; carries + re-applies every overlays/*.jsonl written by other tools)"
   # shellcheck disable=SC2086
   "$O" --dir ontology publish --to "$DESTS"
   for d in $DESTS; do for f in out/catalog.jsonl.gz extra/*; do [ -f "$f" ] && tls13c put "$f" "$d$(basename "$f")"; done; done
   # store copy = exactly what was published to canonical (incl. other writers' overlay nodes)
   rm -rf pub; mkdir -p pub; tls13c sync-down "$CANON" pub/ --exclude 'overlays/*'
-  "$T" put pub --prefix ontology/
+  # Opt in only after the local copy timer is armed. It reads this staging
+  # directory and owns verification, retries and the served-copy receipt.
+  if [ "$mode" = service ]; then
+    systemctl --user is-active --quiet ontology-copy.timer
+    systemctl --user start --no-block ontology-copy.service
+    step "store copy requested, verify the service receipt"
+  else
+    "$T" put pub --prefix ontology/
+  fi
 fi
 step "done ($W/out)"
