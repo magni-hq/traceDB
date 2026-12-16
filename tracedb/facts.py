@@ -60,8 +60,11 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
         for (path, _, _), data in got.items():
             dst = root / path[len(prefix):]
             dst.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dst.with_name(dst.name + ".tmp")
-            tmp.write_bytes(data)
+            if staged is not None:
+                tmp = stage / path[len(prefix):]
+            else:
+                tmp = dst.with_name(dst.name + ".tmp")
+                tmp.write_bytes(data)
             os.replace(tmp, dst)
         for k in gone:
             (root / k).unlink(missing_ok=True)
@@ -259,11 +262,12 @@ CLAIM_INPUTS = ("levers/", "measurements/", "run_summaries/runs.parquet")
 
 
 def _stage_claims(stage, root, want, changes):
-    """Share unchanged immutable parts. A failed build leaves the serving mirror alone."""
+    """Share unchanged claims inputs. Stage all changed files before taking
+    the reader lock so even a large unrelated table only needs a rename."""
     for key in want:
-        if not key.startswith(CLAIM_INPUTS):
+        if key not in changes and not key.startswith(CLAIM_INPUTS):
             continue
-        if ".." in key.split("/"):
+        if Path(key).is_absolute() or ".." in key.split("/"):
             raise ValueError("invalid claims input")
         dest = stage / key
         dest.parent.mkdir(parents=True, exist_ok=True)
