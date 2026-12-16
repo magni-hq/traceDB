@@ -35,9 +35,9 @@ def test_slow_cycle(tmp_path, delay, failure, custom):
         "date": """
 if [ "$1" != +%s ]; then exec /bin/date "$@"; fi
 if [ -f merged ]; then
-    [ "$FAIL" != end-clock ] || exit 2
+    [ "$FAIL" != end-clock ] || { cat clock; exit 2; }
 elif [ -f tick ]; then
-    [ "$FAIL" != start-clock ] || exit 2
+    [ "$FAIL" != start-clock ] || { cat clock; exit 2; }
 fi
 touch tick
 cat clock
