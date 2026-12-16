@@ -1271,3 +1271,33 @@ def test_request_revision_orphan_scope(tmp_path):
     prof._invalidate_requests(done, live, journal)
     assert set(done) == {"torch", "error", "skip", "owner", "alias", "unknown", "null"}
     assert json.loads(journal.read_bytes())["path"] == "orphan"
+
+
+@pytest.mark.parametrize("tail", [b'{"path":"traces/a/requ', b'{"path":"\xe2\x82', b''])
+def test_request_revision_torn_retry(split_sample, tail):
+    st, run, out = split_sample
+    first, owner, alias = (f"traces/{name}/requests.jsonl" for name in "abc")
+    st.put([(first, b'{"lat_s":2,"output_tokens":8}', None)])
+    run()
+    journal = out / "_parts/journal.jsonl"
+    prefix = journal.read_bytes()
+    journal.write_bytes(prefix + tail if tail else prefix.rstrip(b"\n"))
+    original = journal.read_bytes()
+    assert len(prof._read_journal(journal)) == 1
+    assert journal.read_bytes() == original
+    st.put([(p, b'{"lat_s":1,"output_tokens":8}', None) for p in (owner, alias)])
+    for limit in (1, 0):
+        rows, _ = run(limit=limit)
+        assert [r["status"] for r in rows] == ["ok", "ok", "skipped"]
+        raw = journal.read_bytes()
+        assert raw.startswith(prefix) and raw.endswith(b"\n")
+        assert [json.loads(line)["path"] for line in raw.splitlines()] == [first, owner, alias]
+        assert sorted(pq.read_table(out / "requests.parquet")["src"].to_pylist()) == [first, owner]
+
+
+def test_request_revision_preserves_terminated_lines(tmp_path):
+    journal = tmp_path / "journal.jsonl"
+    raw = b'bad\n{"path":"ok"}\n'
+    journal.write_bytes(raw)
+    assert prof._read_journal(journal, repair=True) == [{"path": "ok"}]
+    assert journal.read_bytes() == raw
