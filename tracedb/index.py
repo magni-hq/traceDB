@@ -260,6 +260,12 @@ def _cost(r) -> int:
     return min(r[2], h + t)
 
 
+def _gone(e) -> bool:
+    """The object itself does not exist (local file or S3 key): its entry stays path-only, a retry cannot help."""
+    code = getattr(e, "response", {}).get("Error", {}).get("Code")
+    return isinstance(e, (FileNotFoundError, KeyError)) or code in ("NoSuchKey", "404")
+
+
 def _read_text_parts(st: Store, rows: list, head_cap: int, tail_cap: int):
     """For text-ext rows: {path: (head, tail, tail_start, is_blob)}; reads only head+tail ranges. Blob pointers: the blob head."""
     reqs, kinds = [], {}
@@ -293,8 +299,9 @@ def _read_text_parts(st: Store, rows: list, head_cap: int, tail_cap: int):
             try:
                 from .blob import get_blob
                 out[p] = (get_blob(st, p, 0, min(size, BLOB_HEAD), max_bytes=-1), b"", 0, True)
-            except Exception:
-                pass
+            except Exception as e:
+                if not _gone(e):
+                    raise
     return out
 
 

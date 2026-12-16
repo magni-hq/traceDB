@@ -1,5 +1,5 @@
 import zlib
-import json, os
+import importlib, json, os
 import pytest
 from tracedb.store import open_store
 from tracedb.index import build_index, update_index, merge_deltas, prefetch, IndexSet, chunks_of, make_snippet, _have_apsw
@@ -747,3 +747,30 @@ def test_redo_restores_the_text_of_an_unchanged_file(tmp_path, monkeypatch):
     assert update_index(st, st, jobs=1, work=w)["mode"] == "noop"
     update_index(st, st, jobs=1, work=w, redo=["a/base.md", "gone.md"])
     assert found(st, "walrus") == ["a/base.md"]
+
+
+def test_blob_read_error_is_retried_but_a_missing_blob_is_not(tmp_path, monkeypatch):
+    B = importlib.import_module(".blob", INDEX["__package__"])
+    st, w = base_store(tmp_path)
+    build_index(st, st, jobs=1, work=w)
+    f = tmp_path / "big.txt"
+    f.write_bytes(b"narwhal text\n" * 50)
+    B.put_blob(st, "blobs/big.txt", str(f), {})
+    monkeypatch.setitem(INDEX, "READ_WAIT", 0)
+    err = [OSError("reset")]
+
+    def down(*a, **k):
+        raise err[0]
+    with monkeypatch.context() as m:
+        m.setattr(B, "get_blob", down)
+        update_index(st, st, jobs=1, work=w)
+        assert found(st, "narwhal") == []
+    update_index(st, st, jobs=1, work=w)
+    assert found(st, "narwhal") == ["blobs/big.txt"]
+    monkeypatch.setattr(B, "get_blob", down)
+    rows = [r for r in INDEX["catalog_rows"](st) if r[0] == "blobs/big.txt"]
+    no_key, throttled = OSError("s3"), OSError("s3")
+    no_key.response, throttled.response = {"Error": {"Code": "NoSuchKey"}}, {"Error": {"Code": "SlowDown"}}
+    for e, unread in ((FileNotFoundError("gone"), []), (no_key, []), (throttled, ["blobs/big.txt"])):
+        err[0] = e
+        assert INDEX["_read_batch"](st, rows) == ({}, unread)
