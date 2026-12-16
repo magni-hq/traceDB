@@ -272,9 +272,20 @@ def test_a_tmp_removed_by_another_build_after_glob_is_skipped(store, monkeypatch
     from tracedb import facts
     root = _root(store)
     gone = root / ".claims.997.1.tmp"
-    real = facts.Path.glob
-    monkeypatch.setattr(facts.Path, "glob", lambda self, pat: iter([gone]) if pat == ".claims.*.tmp" else real(self, pat))
-    assert facts.claims_db(root) is not None        # another process removed it after glob: build still runs
+    gone.touch()
+    stat = Path.stat
+    removed = []
+
+    def remove_before_stat(path, *args, **kwargs):
+        if path == gone and not removed:
+            path.unlink()
+            removed.append(path)
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", remove_before_stat)
+    assert facts.claims_db(root) is not None
+    assert removed == [gone]
+    assert facts.claims(root, "zeta-9b q900")["rows"]
 
 
 def test_a_leftover_tmp_with_our_own_name_is_replaced(store):
