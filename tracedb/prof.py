@@ -575,10 +575,15 @@ def norm_request(o) -> Optional[dict]:
             return None
         e2e = _num(wall * 1e3)
         predicted = _get(response, "timings.predicted_ms")
-        out = _num(response.get("tokens_predicted"))
-        if e2e is None or predicted is None or predicted < 0 or out is None or out < 0:
+        out = response.get("tokens_predicted")
+        inp = response.get("tokens_evaluated")
+        if e2e is None or predicted is None or predicted < 0 or out is None:
             return None
-        inp = _num(response.get("tokens_evaluated"))
+        # Counts must be exact in the floating-point output columns.
+        for count in (out, inp):
+            if count is not None and (type(count) not in (int, float)
+                                      or not 0 <= count < 2**53 or int(count) != count):
+                return None
 
     status = next((str(o[k]) for k in ("status", "http_status", "http", "job_state", "outcome")
                    if o.get(k) not in (None, "")), None)

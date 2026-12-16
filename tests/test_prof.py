@@ -1098,6 +1098,21 @@ def test_request_wall():
         assert prof.norm_request(dict(row, response=bad)) is None
 
 
+def test_request_wall_counts():
+    def parse(inp, out):
+        response = dict(timings={"predicted_ms": 0}, tokens_evaluated=inp, tokens_predicted=out)
+        return prof.norm_request(dict(wall_s=1, response=response))
+
+    for bad in (-1, 1.5, True, "1", float("nan"), float("inf"), 2**53, 2**53 + 1):
+        assert parse(bad, 3) is None
+        assert parse(12, bad) is None
+    assert parse(None, 3)["input_tokens"] is None
+    assert parse(0, None) is None
+    for good in (0, 2.0, 2**53 - 1):
+        row = parse(good, good)
+        assert row["input_tokens"] == row["output_tokens"] == good
+
+
 def test_request_wall_replay(store, tmp_path):
     prefix = "traces/wall/"
     data = dict(wall_s=1.5, response=dict(timings={"predicted_ms": 0}, tokens_predicted=0))
