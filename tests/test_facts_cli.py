@@ -214,7 +214,7 @@ def test_numeric_scan_isolated_and_bounded(tmp_path, monkeypatch):
 
     monkeypatch.setattr(duckdb, "connect", Recorder)
     for model, question, named in [(False, "chip-v2 ttft", False), (True, "family ttft", False),
-                                   (True, "ttft toy-7b", True)]:
+                                   (True, "toy-7b ttft", True)]:
         if model:
             part.write_bytes(_parquet([dict(row, model="org/toy-7b"), dict.fromkeys(row)]))
         calls.clear()
@@ -225,3 +225,12 @@ def test_numeric_scan_isolated_and_bounded(tmp_path, monkeypatch):
         assert dict(zip(result["columns"], result["rows"][0]))["median"] == 25
     pq.write_table(pa.Table.from_pylist([row]).slice(0, 0), part)
     assert facts.numbers(tmp_path, "ttft family") is None
+
+
+def test_connect_preserves_keyword_root(tmp_path):
+    import importlib
+    facts = importlib.import_module(main.__module__.rpartition(".")[0] + ".facts")
+    with facts.connect(root=tmp_path) as db:
+        assert db.execute("SHOW TABLES").fetchall() == []
+    with pytest.raises(TypeError):
+        facts.connect(tmp_path, True)
