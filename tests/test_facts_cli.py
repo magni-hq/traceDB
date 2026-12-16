@@ -183,3 +183,54 @@ def test_ask_model_key_edges(store):
     assert n["filters"]["model_key"] == ["qwen3-8b", "qwen3-8b-instruct", "qwen3-8b@fp8"]   # never qwen3-8bx
     got = {dict(zip(n["columns"], x))["model_key"]: dict(zip(n["columns"], x))["n"] for x in n["rows"]}
     assert got == {"qwen3-8b": 2, "qwen3-8b-instruct": 1, "qwen3-8b@fp8": 1}               # org and /models/ dropped
+
+
+def test_numeric_scan_isolated_and_bounded(tmp_path, monkeypatch):
+    import importlib
+    import duckdb
+    facts = importlib.import_module(main.__module__.rpartition(".")[0] + ".facts")
+
+    root = tmp_path / "measurements"
+    root.mkdir()
+    other = tmp_path / "unrelated"
+    other.mkdir()
+    (other / "bad.parquet").write_bytes(b"not parquet")
+    row = dict(metric="ttft_ms", chip_id="chip-v2", model_family="family", engine="e",
+               n_gpu=1, isl=128, osl=16, concurrency=1, value=25.0, ts="2026-01-01")
+    part = root / "p.parquet"
+    part.write_bytes(_parquet([row, dict.fromkeys(row)]))
+    calls = []
+    connect = duckdb.connect
+
+    class Recorder:
+        def __init__(self, **kwargs):
+            self.db = connect(**kwargs)
+            self.table = self.db.table
+            assert self.db.execute("SELECT current_setting('threads')").fetchone() == (2,)
+
+        def execute(self, sql):
+            calls.append(sql)
+            return self.db.execute(sql)
+
+    monkeypatch.setattr(duckdb, "connect", Recorder)
+    for model, question, named in [(False, "chip-v2 ttft", False), (True, "family ttft", False),
+                                   (True, "toy-7b ttft", True)]:
+        if model:
+            part.write_bytes(_parquet([dict(row, model="org/toy-7b"), dict.fromkeys(row)]))
+        calls.clear()
+        result = facts.numbers(tmp_path, question)
+        assert len(calls) == 3   # bind, vocabulary, grouped answer
+        assert (facts.MODEL_KEY in calls[1]) == named
+        assert ("model_key" in result["filters"]) == named
+        assert dict(zip(result["columns"], result["rows"][0]))["median"] == 25
+    pq.write_table(pa.Table.from_pylist([row]).slice(0, 0), part)
+    assert facts.numbers(tmp_path, "ttft family") is None
+
+
+def test_connect_preserves_keyword_root(tmp_path):
+    import importlib
+    facts = importlib.import_module(main.__module__.rpartition(".")[0] + ".facts")
+    with facts.connect(root=tmp_path) as db:
+        assert db.execute("SHOW TABLES").fetchall() == []
+    with pytest.raises(TypeError):
+        facts.connect(tmp_path, True)
