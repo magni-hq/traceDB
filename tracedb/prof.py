@@ -568,7 +568,17 @@ def norm_request(o) -> Optional[dict]:
         tpot, tpot_src = (e2e - ttft) / (out - 1), "derived"
 
     if ttft is None and e2e is None and tpot is None:
-        return None
+        # Only completion envelopes identify wall time as a single request.
+        wall = _num(o.get("wall_s"))
+        response = o.get("response")
+        if wall is None or wall < 0 or not isinstance(response, dict):
+            return None
+        e2e = _num(wall * 1e3)
+        predicted = _get(response, "timings.predicted_ms")
+        out = _num(response.get("tokens_predicted"))
+        if e2e is None or predicted is None or predicted < 0 or out is None or out < 0:
+            return None
+        inp = _num(response.get("tokens_evaluated"))
 
     status = next((str(o[k]) for k in ("status", "http_status", "http", "job_state", "outcome")
                    if o.get(k) not in (None, "")), None)
@@ -584,11 +594,16 @@ def norm_request(o) -> Optional[dict]:
                 ok = False
             elif any(w in _OK_WORDS for w in words) or any(c is not None for c in codes):
                 ok = True
-    extra = {k: _shrink(v) for k, v in o.items() if k not in _CONSUMED_SIMPLE and k != "usage"}
-    if isinstance(o.get("usage"), dict):
-        rest = {k: v for k, v in o["usage"].items() if k not in ("prompt_tokens", "completion_tokens")}
-        if rest:
-            extra["usage"] = _shrink(rest)
+    if "wall_s" in o and "response" in o:
+        # Keep the warmup flag without copying prompts or generated text.
+        warmup = o.get("discarded_warmup")
+        extra = {"discarded_warmup": warmup} if isinstance(warmup, bool) else {}
+    else:
+        extra = {k: _shrink(v) for k, v in o.items() if k not in _CONSUMED_SIMPLE and k != "usage"}
+        if isinstance(o.get("usage"), dict):
+            rest = {k: v for k, v in o["usage"].items() if k not in ("prompt_tokens", "completion_tokens")}
+            if rest:
+                extra["usage"] = _shrink(rest)
     ex = json.dumps(extra, default=str, separators=(",", ":")) if extra else None
     if ex and len(ex) > EXTRA_MAX:
         ex = json.dumps({"truncated": True, "keys": sorted(extra)[:200]})
@@ -712,6 +727,7 @@ def process_one(item: tuple) -> dict:
             res.update(e.summary)
         if kind == "requests":
             res["request_aliases"] = True
+            res["request_wall"] = True
         res.update(status="skipped", reason=str(e)[:300], rows_dropped=e.dropped)
     except subprocess.TimeoutExpired:
         res.update(status="error", reason="nsys export timed out")
@@ -946,7 +962,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
             # Retry legacy no-latency skips once, preserving existing duplicate links.
             if (prior["sha"] == sha and prior.get("status") == "skipped"
                     and _legacy_request_skip(prior.get("reason"))
-                    and not prior.get("request_aliases")):
+                    and not prior.get("request_wall")):
                 todo.append((path, sha, size, "requests"))
             elif (prior["sha"] == sha and prior.get("status") == "skipped"
                   and prior.get("reason") == "no GPU kernel events" and "python_calls" not in prior):

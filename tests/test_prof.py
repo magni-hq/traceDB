@@ -1070,3 +1070,44 @@ def test_split_existing_owner_becomes_alias_then_recovers(split_sample):
     rows, kernels = run(exclude=["traces/job/rank."])
     assert kernels == alternate[1] and rows[0]["status"] == "ok"
     assert [r["reason"] for r in rows[1:]] == ["part of " + copy[0][0]] * 2
+
+
+def test_request_wall():
+    response = dict(timings={"predicted_ms": 20}, tokens_predicted=3, tokens_evaluated=12,
+                    content="private", prompt="private")
+    row = dict(wall_s=0.125, response=response, discarded_warmup=True, prompt="private")
+    assert prof.norm_request(row) == dict(e2e_ms=125., input_tokens=12, output_tokens=3,
+                                          ttft_ms=None, tpot_ms=None, tpot_src=None, status=None,
+                                          t_start=None, ok=None, extra='{"discarded_warmup":true}')
+    explicit = prof.norm_request(dict(row, latency_ms=9))
+    assert explicit["e2e_ms"] == 9 and "private" not in explicit["extra"]
+    assert prof.norm_request(dict(response="unrelated", lat_s=1))["extra"] == '{"response":"unrelated"}'
+    assert prof.norm_request(dict(wall_s=1, lat_s=1))["extra"] == '{"wall_s":1}'
+    assert prof.norm_request(dict(row, discarded_warmup=False))["extra"] == '{"discarded_warmup":false}'
+    assert prof.norm_request(dict(row, discarded_warmup="private"))["extra"] is None
+    assert prof.norm_request(dict(row, error="failed"))["ok"] is False
+    assert prof.norm_request(dict(row, wall_s=0))["e2e_ms"] == 0
+    assert prof.norm_request(dict(wall_s=1)) is None
+    for bad in (None, True, -1, float("nan"), float("inf"), 1e308):
+        assert prof.norm_request(dict(row, wall_s=bad)) is None
+    for bad in ([], {}, dict(response, timings=None), dict(response, timings={"predicted_ms": -1}),
+                dict(response, tokens_predicted=-1), dict(response, tokens_predicted=None)):
+        assert prof.norm_request(dict(row, response=bad)) is None
+
+
+def test_request_wall_replay(store, tmp_path):
+    prefix = "traces/wall/"
+    data = dict(wall_s=1.5, response=dict(timings={"predicted_ms": 0}, tokens_predicted=0))
+    store.put([(prefix + "a/requests.jsonl", json.dumps(data).encode(), None),
+               (prefix + "b/requests.jsonl", b'{"wall_s":2}', None)])
+    out = tmp_path / "wall"
+    journal = out / "_parts" / "journal.jsonl"
+    journal.parent.mkdir(parents=True)
+    reason = "no request lines with a latency metric (1 lines, 0 not JSON)"
+    journal.write_text("".join(json.dumps(dict(path=p, sha=h, status="skipped", reason=reason,
+                                              kind="requests", request_aliases=True)) + "\n"
+                               for p, h, _ in prof.candidates(store.db, prefix, [])))
+    for _ in range(2):
+        assert prof.run(store, str(out), prefix=prefix, jobs=1)["requests"] == 1
+        assert len(prof._read_journal(str(journal))) == 4
+        assert pq.read_table(out / "requests.parquet")["e2e_ms"].to_pylist() == [1500.]
