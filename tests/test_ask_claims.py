@@ -488,3 +488,58 @@ def test_stage_claims_cli_uses_only_relevant_inputs(store, tmp_path, monkeypatch
     assert db.stat().st_ino != before
     assert (root / "_manifest.json").read_bytes() == b'{"version": 2}'
     assert _db_rows(db)[1] == 3
+
+
+def test_stage_claims_publish_lock_and_sorted_state(store, facts_module, monkeypatch):
+    import fcntl
+
+    facts = facts_module
+    root = _root(store)
+    db = facts.claims_db(root)
+    store.put([("facts/measurements/part.parquet", _parquet([_m(value=7)]), {})])
+    entries = sorted(store.ls("facts/"), key=lambda e: e["path"], reverse=True)
+    monkeypatch.setattr(store, "ls", lambda *args, **kwargs: entries)
+    replace = facts.os.replace
+    seen = []
+
+    def check(src, dst):
+        if dst == db:
+            with (root / ".claims.lock").open("a") as other, pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for directory in (src.parent, root):
+                state = json.loads((directory / ".shas.json").read_text())
+                assert list(state) == sorted(state)
+            seen.append(dst)
+        replace(src, dst)
+
+    monkeypatch.setattr(facts.os, "replace", check)
+    facts.sync(store, warm=True)
+    assert seen == [db]
+
+
+def test_stage_claims_initial_and_default_sync(store, facts_module, monkeypatch):
+    facts = facts_module
+    monkeypatch.setattr(facts, "_stage_claims", lambda *args: pytest.fail("unexpected staging"))
+    root = Path(facts.sync(store, warm=True)["root"])
+    db = facts.claims_db(root)
+    for key, data in [("levers", {"id": "new-card", "name": "new"}),
+                      ("measurements", _m(value=21))]:
+        old = db.stat().st_ino
+        store.put([(f"facts/{key}/part.parquet", _parquet([data]), {})])
+        facts.sync(store)
+        assert db.stat().st_ino == old
+        assert facts.claims_db(root).stat().st_ino != old
+
+
+def test_stage_claims_nested_parts_and_invalid_path(tmp_path, facts_module, monkeypatch):
+    stage = tmp_path / "stage"
+    parts = {"measurements/a/b/one.parquet": b"one", "measurements/a/b/two.parquet": b"two"}
+    monkeypatch.setattr(facts_module, "claims_db", lambda root: root)
+    want = dict.fromkeys(["other.json", *parts], "sha")
+    assert facts_module._stage_claims(stage, tmp_path, want, parts) == stage
+    assert not (stage / "other.json").exists()
+    for path, data in parts.items():
+        assert (stage / path).read_bytes() == data
+    bad = {"measurements/../bad.parquet": b"bad"}
+    with pytest.raises(ValueError, match="invalid claims input"):
+        facts_module._stage_claims(stage, tmp_path, {"measurements/../bad.parquet": "sha"}, bad)
