@@ -952,13 +952,15 @@ def _invalidate_requests(done, ordinary, journal):
     live = {path: sha for path, sha, _ in ordinary}
     stale = {path for path, row in done.items() if row["kind"] == "requests"
              and (path in live or row["status"] != "error") and live.get(path) != row["sha"]}
-    if not stale:
+    # Older bounded passes could journal an alias before processing its owner.
+    owners = {("duplicate of " + p, r["sha"]) for p, r in done.items() if p not in stale}
+    aliases = {p for p, r in done.items() if r["kind"] == "requests" and r["status"] == "skipped"
+               and (r.get("reason") or "").startswith("duplicate of ")
+               and (r["reason"], r["sha"]) not in owners}
+    if not (stale or aliases):
         return
-    # An alias must be parsed under its own path if its original owner changed.
-    links = {"duplicate of " + path for path in stale}
     # Retire links before owners so an interrupted pass can repeat the cleanup.
     # Keep the exact journal prefix for consumers with durable checkpoints.
-    aliases = {p for p, r in done.items() if r.get("reason") in links}
     with open(journal, "a") as stream:
         for path in sorted(aliases) + sorted(stale - aliases):
             row = done.pop(path)
@@ -987,7 +989,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     individual = (r for r in done.values() if "split" not in r)
     seen_sha = {r["sha"]: r["path"] for r in individual if r.get("status") != "skipped"
                 or not str(r.get("reason", "")).startswith("duplicate of")}
-    todo = []
+    todo, aliases = [], []
     for path, sha, size in ordinary:
         prior = done.get(path)
         if prior:
@@ -1001,11 +1003,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
                 todo.append((path, sha, size, "torch"))
             continue
         if sha in seen_sha:
-            done[path] = {"path": path, "kind": kind_of(path), "status": "skipped",
-                          "reason": "duplicate of " + seen_sha[sha], "rows_out": 0, "rows_dropped": 0,
-                          "sha": sha, "size": size, "seconds": 0.0}
-            with open(journal, "a") as f:
-                f.write(json.dumps(done[path]) + "\n")
+            aliases.append((path, sha, size, seen_sha[sha]))
             continue
         seen_sha[sha] = path
         todo.append((path, sha, size, kind_of(path)))
@@ -1029,6 +1027,13 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
                 k += 1
                 if k % 200 == 0:
                     log("prof: %d/%d (%.0f s)" % (k, len(todo), time.time() - t0))
+    # A bounded run may leave an owner for the next pass. Never commit a
+    # duplicate link until its owner has a durable journal entry.
+    for path, sha, size, owner in aliases:
+        if owner in done:
+            record({"path": path, "kind": kind_of(path), "status": "skipped",
+                    "reason": "duplicate of " + owner, "rows_out": 0, "rows_dropped": 0,
+                    "sha": sha, "size": size, "seconds": 0.0})
     shutil.rmtree(tmp, ignore_errors=True)
 
     nk = _concat(os.path.join(parts, "kernels"), os.path.join(out, "kernels.parquet"), KERNEL_SCHEMA, _reclass, extra=split_files)

@@ -1227,3 +1227,41 @@ def test_request_revision_empty_part_is_not_active(split_sample):
     run()
     assert pq.read_metadata(out / "requests.parquet").num_rows == 0
     assert prof._parts_in(parts / "requests") == files
+
+
+@pytest.mark.parametrize("legacy", ["none", "absent", "changed"])
+def test_request_revision_deferred_alias(split_sample, legacy):
+    st, run, out = split_sample
+    first, owner, alias = (f"traces/{name}/requests.jsonl" for name in "abc")
+    old, new, other = (b'{"lat_s":%d,"output_tokens":8}\n' % n for n in (1, 2, 3))
+    st.put([(first, other, None), (owner, old, None), (alias, old, None)])
+    rows, _ = run(limit=1)
+    assert [r["path"] for r in rows] == [first]
+    st.put([(owner, new, None)])
+    if legacy != "none":
+        if legacy == "changed":
+            run(limit=1)
+        # A prior interrupted run left a link to a missing or replaced owner.
+        with (out / "_parts/journal.jsonl").open("a") as stream:
+            print(json.dumps(dict(path=alias, kind="requests", status="skipped",
+                                  reason="duplicate of " + owner, sha=hashlib.sha256(old).hexdigest())), file=stream)
+    for _ in range(2):
+        rows, _ = run()
+        assert [r["status"] for r in rows] == ["ok"] * 3
+        data = pq.read_table(out / "requests.parquet").to_pylist()
+        assert sorted((r["src"], r["e2e_ms"]) for r in data) == [(first, 3000), (owner, 2000), (alias, 1000)]
+
+
+def test_request_revision_orphan_scope(tmp_path):
+    journal = tmp_path / "journal.jsonl"
+    done = {p: dict(path=p, sha="abc", kind="requests", status="skipped", reason="duplicate of missing")
+            for p in ("orphan", "torch", "error", "skip", "alias", "owner")}
+    done["torch"]["kind"] = "torch"
+    done["error"]["status"] = "error"
+    done["skip"]["reason"] = "no metrics"
+    done["alias"]["reason"] = "duplicate of owner"
+    done["owner"].update(status="ok", reason=None)
+    live = [(p, "abc", 42) for p in done]
+    prof._invalidate_requests(done, live, journal)
+    assert set(done) == {"torch", "error", "skip", "owner", "alias"}
+    assert json.loads(journal.read_bytes())["path"] == "orphan"
