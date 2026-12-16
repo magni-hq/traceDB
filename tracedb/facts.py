@@ -5,6 +5,7 @@ optional <prefix>_manifest.json (shown by --schema). The cache holds only files 
 so a warm query reads the catalog and no object bytes. Needs the optional `duckdb` package."""
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -23,6 +24,20 @@ def _root(prefix: str) -> Path:
     return CACHE / (re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix.strip("/")) or "_")
 
 
+def _recover_parts(root, have, pending):
+    """Only rehash files exposed to interrupted writes, including new parts."""
+    for key in pending:
+        path = root / key
+        if not path.is_file():
+            have.pop(key, None)
+            continue
+        digest = hashlib.sha256()
+        with path.open("rb") as part:
+            for block in iter(lambda: part.read(io.DEFAULT_BUFFER_SIZE), b""):
+                digest.update(block)
+        have[key] = digest.hexdigest()
+
+
 def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True, *, warm=False) -> dict:
     """Mirror <prefix> Parquet + manifest into the cache: fetch changed shas, drop files the store no longer has.
     ttl: a mirror synced less than ttl seconds ago is read as is (no catalog listing). wait=False: if another process
@@ -31,8 +46,10 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
     root = _root(prefix)
     root.mkdir(parents=True, exist_ok=True)
     state_p = root / ".shas.json"
+    state_tmp = root / ".shas.json.tmp"
+    journal = root / ".pending"
     as_is = {"root": str(root), "files": None, "fetched": 0, "removed": 0}
-    if ttl is not None and state_p.exists() and time.time() - state_p.stat().st_mtime < ttl:
+    if ttl is not None and state_p.exists() and time.time() - state_p.stat().st_mtime < ttl and not journal.exists():
         return {**as_is, "skipped": "fresh"}
     with open(root / ".lock", "w") as lk, ExitStack() as stack:
         try:
@@ -40,6 +57,8 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
         except BlockingIOError:
             return {**as_is, "skipped": "locked"}
         have = json.loads(state_p.read_text()) if state_p.exists() else {}
+        pending = set(json.loads(journal.read_text())) if journal.exists() else set()
+        _recover_parts(root, have, pending)
         want = {e["path"][len(prefix):]: e["sha"] for e in st.ls(prefix, limit=1_000_000)
                 if e["path"].endswith((".parquet", ".json"))}
         need = [k for k, sha in want.items() if have.get(k) != sha or not (root / k).exists()]
@@ -57,6 +76,12 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
                 raise RuntimeError("claims index unavailable during warm")
             lock = stack.enter_context((root / ".claims.lock").open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
+        # Leave a marker until the atomic inventory commit, even if killed
+        # after the first replacement or deletion. The next catalog may differ.
+        if need or gone:
+            pending.update(need, gone)
+            state_tmp.write_text(json.dumps(sorted(pending)))
+            os.replace(state_tmp, journal)
         for (path, _, _), data in got.items():
             dst = root / path[len(prefix):]
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -68,9 +93,9 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
             os.replace(tmp, dst)
         for k in gone:
             (root / k).unlink(missing_ok=True)
-        state_tmp = root / ".shas.json.tmp"
         state_tmp.write_text(json.dumps(want, sort_keys=True))
         os.replace(state_tmp, state_p)
+        journal.unlink(missing_ok=True)
         if staged is not None:
             os.replace(staged, root / ".claims.sqlite")
     return {"root": str(root), "files": len(want), "fetched": len(need), "removed": len(gone)}
