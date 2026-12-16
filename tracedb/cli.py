@@ -48,7 +48,6 @@ def _facts_remote(host: str, a) -> int:
 def _facts(st, a) -> int:
     from . import facts as F
     if a.warm:  # build the claims index ask reads (a timer runs this so ask never pays the cold build)
-        st.sync()
         t = time.time()
         root = F.Path(F.sync(st, a.prefix, ttl=0, warm=True)["root"])
         db = F.claims_db(root)

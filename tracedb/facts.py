@@ -68,7 +68,7 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
     """Mirror <prefix> Parquet + manifest into the cache: fetch changed shas, drop files the store no longer has.
     ttl: a mirror synced less than ttl seconds ago is read as is (no catalog listing). wait=False: if another process
     holds the lock, read the cache as is instead of queuing behind it (ask uses both options).
-    warm: build changed claims off to the side while ask can still read the current mirror."""
+    warm: sync the catalog and build changed claims while ask can still read the current mirror."""
     root = _root(prefix)
     root.mkdir(parents=True, exist_ok=True)
     state_p = root / ".shas.json"
@@ -80,6 +80,10 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
             fcntl.flock(lk, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
             return {**as_is, "skipped": "locked"}
+        if warm:
+            # Reserve the refresh before catalog I/O. A question arriving as
+            # the cache expires can then read the old mirror without rebuilding it.
+            st.sync()
         have = json.loads(state_p.read_text()) if state_p.exists() else {}
         want = _catalog_files(st, prefix)
         need = [k for k, sha in want.items() if have.get(k) != sha or not (root / k).exists()]
