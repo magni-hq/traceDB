@@ -22,6 +22,7 @@ an absolute timestamp and becomes first - start. t_start stays in seconds as log
 
 Every file is processed once per content hash; other paths with the same content are skipped as duplicates. Per-file
 results land in DIR/_parts with a journal, so an interrupted run resumes where it stopped.
+When a request log changes, a remaining copy of the old content becomes its own source.
 """
 from __future__ import annotations
 
@@ -760,16 +761,22 @@ def candidates(db, prefix: str, exclude: Iterable[str]) -> list[tuple[str, str, 
                   and not p.startswith(ex))
 
 
-def _read_journal(path: str) -> list[dict]:
+def _read_journal(path: str, *, repair=False) -> list[dict]:
     if not os.path.exists(path):
         return []
     out = []
-    with open(path) as f:
+    # Only the writer may repair the unterminated suffix. A retry must
+    # start on its own line, without altering any committed prefix bytes.
+    with open(path, "r+b" if repair else "rb") as f:
         for ln in f:
             try:
                 out.append(json.loads(ln))
             except ValueError:
-                pass  # a torn last line from an interrupted run: that file is simply redone
+                if repair and not ln.endswith(b"\n"):
+                    f.truncate(f.tell() - len(ln))
+                continue
+            if repair and not ln.endswith(b"\n"):
+                f.write(b"\n")
     return out
 
 
@@ -779,9 +786,14 @@ def _reclass(t: pa.Table) -> pa.Table:
     return t.set_column(t.schema.get_field_index("kernel_class"), "kernel_class", pa.array(cls, pa.string()))
 
 
-def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=()) -> int:
-    files = sorted(os.path.join(parts_dir, f) for f in os.listdir(parts_dir) if f.endswith(".parquet")) \
-        if os.path.isdir(parts_dir) else []
+def _parts_in(directory):
+    if not os.path.isdir(directory):
+        return []
+    return sorted(os.path.join(directory, f) for f in os.listdir(directory) if f.endswith(".parquet"))
+
+
+def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=(), selected=None) -> int:
+    files = sorted(selected) if selected is not None else _parts_in(parts_dir)
     files.extend(extra)
     n = 0
     tmp = out + ".tmp"
@@ -806,32 +818,33 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=()) -> 
     return n
 
 
-def _request_stamp(parts_dir: str, out: str) -> str:
+def _request_stamp(parts_dir: str, out: str, selected=None) -> str:
     """Identify the exact input and output files in this local, single-writer cache."""
     def identity(path):
         st = os.stat(path)
         return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
-    parts = sorted((name, identity(os.path.join(parts_dir, name))) for name in os.listdir(parts_dir)
-                   if name.endswith(".parquet"))
+    files = selected if selected is not None else _parts_in(parts_dir)
+    parts = sorted((os.path.basename(path), identity(path)) for path in files)
     digest = hashlib.sha256(REQUEST_SCHEMA.serialize())
     digest.update(json.dumps([parts, identity(out)]).encode())
     return digest.hexdigest()
 
 
-def _requests(parts_dir: str, out: str) -> int:
+def _requests(parts_dir: str, out: str, selected=None) -> int:
     """Skip recompression when only kernel traces or skipped inputs changed."""
     os.makedirs(parts_dir, exist_ok=True)
     stamp = out + ".stamp"
     try:
         with open(stamp, encoding="ascii") as f:
-            if f.read() == _request_stamp(parts_dir, out):
+            if f.read() == _request_stamp(parts_dir, out, selected):
                 return pq.read_metadata(out).num_rows
     except (OSError, ValueError):
         pass  # absent, interrupted or unreadable cache
-    count = _concat(parts_dir, out, REQUEST_SCHEMA)
+    count = (_concat(parts_dir, out, REQUEST_SCHEMA) if selected is None else
+             _concat(parts_dir, out, REQUEST_SCHEMA, selected=selected))
     with open(stamp + ".tmp", "w", encoding="ascii") as f:
-        f.write(_request_stamp(parts_dir, out))
+        f.write(_request_stamp(parts_dir, out, selected))
     os.replace(stamp + ".tmp", stamp)
     return count
 
@@ -940,6 +953,32 @@ def _split_profiles(store, manifest, done, parts, tmp, record, limit):
     return ordinary, active, limit, current
 
 
+def _owns_content(row):
+    """Keep read failures for diagnostics, never as the source of a duplicate."""
+    if row["status"] == "error":
+        return False
+    return not (row["status"] == "skipped" and (row.get("reason") or "").startswith("duplicate of"))
+
+
+def _invalidate_requests(done, ordinary, journal):
+    """Forget obsolete owners before reusing their SHA-keyed parts for a different source."""
+    live = {path: sha for path, sha, _ in ordinary}
+    stale = {path for path, row in done.items() if row["kind"] == "requests"
+             and live.get(path, row["sha"] if row["status"] == "error" else None) != row["sha"]}
+    # Older bounded passes could journal an alias before processing its owner.
+    owners = {("duplicate of " + p, r["sha"]) for p, r in done.items()
+              if p not in stale and _owns_content(r)}
+    aliases = {p for p, r in done.items() if r["kind"] == "requests" and r["status"] == "skipped"
+               and (r.get("reason") or "").startswith("duplicate of ")
+               and (r["reason"], r["sha"]) not in owners}
+    # Retire links before owners so an interrupted pass can repeat the cleanup.
+    # Keep the exact journal prefix for consumers with durable checkpoints.
+    with open(journal, "a") as stream:
+        for path in sorted(aliases) + sorted(stale - aliases):
+            row = done.pop(path)
+            stream.write(json.dumps(dict(row, status="retired")) + "\n")
+
+
 def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterable[str] = (),
         spec: Optional[str] = None, cache_dir: Optional[str] = None, name: Optional[str] = None,
         nsys: Optional[str] = None, limit: Optional[int] = None, log=print) -> dict:
@@ -948,7 +987,8 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     os.makedirs(parts, exist_ok=True)
     os.makedirs(tmp, exist_ok=True)
     journal = os.path.join(parts, "journal.jsonl")
-    done = {r["path"]: r for r in _read_journal(journal)}
+    latest = {r["path"]: r for r in _read_journal(journal, repair=True)}
+    done = {p: r for p, r in latest.items() if r["status"] != "retired"}
     def record(r):
         done[r["path"]] = r
         with open(journal, "a") as f:
@@ -957,10 +997,10 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     t0 = time.time()
     manifest = candidates(store.db, prefix, exclude)
     ordinary, split_files, limit, current = _split_profiles(store, manifest, done, parts, tmp, record, limit)
+    _invalidate_requests(done, ordinary, journal)
     individual = (r for r in done.values() if "split" not in r)
-    seen_sha = {r["sha"]: r["path"] for r in individual if r.get("status") != "skipped"
-                or not str(r.get("reason", "")).startswith("duplicate of")}
-    todo = []
+    seen_sha = {r["sha"]: r["path"] for r in individual if _owns_content(r)}
+    todo, aliases = [], []
     for path, sha, size in ordinary:
         prior = done.get(path)
         if prior:
@@ -974,11 +1014,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
                 todo.append((path, sha, size, "torch"))
             continue
         if sha in seen_sha:
-            done[path] = {"path": path, "kind": kind_of(path), "status": "skipped",
-                          "reason": "duplicate of " + seen_sha[sha], "rows_out": 0, "rows_dropped": 0,
-                          "sha": sha, "size": size, "seconds": 0.0}
-            with open(journal, "a") as f:
-                f.write(json.dumps(done[path]) + "\n")
+            aliases.append((path, sha, size, seen_sha[sha]))
             continue
         seen_sha[sha] = path
         todo.append((path, sha, size, kind_of(path)))
@@ -1002,10 +1038,20 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
                 k += 1
                 if k % 200 == 0:
                     log("prof: %d/%d (%.0f s)" % (k, len(todo), time.time() - t0))
+    # A bounded run may leave an owner for the next pass. Never commit a
+    # duplicate link until its owner has a durable journal entry.
+    for path, sha, size, owner in aliases:
+        entry = done.get(owner)
+        if entry and _owns_content(entry):
+            record({"path": path, "kind": kind_of(path), "status": "skipped",
+                    "reason": "duplicate of " + owner, "rows_out": 0, "rows_dropped": 0,
+                    "sha": sha, "size": size, "seconds": 0.0})
     shutil.rmtree(tmp, ignore_errors=True)
 
     nk = _concat(os.path.join(parts, "kernels"), os.path.join(out, "kernels.parquet"), KERNEL_SCHEMA, _reclass, extra=split_files)
-    nr = _requests(os.path.join(parts, "requests"), os.path.join(out, "requests.parquet"))
+    active = {_part(parts, "requests", r["sha"]) for r in done.values()
+              if r["kind"] == "requests" and r["status"] == "ok" and r["rows_out"]}
+    nr = _requests(os.path.join(parts, "requests"), os.path.join(out, "requests.parquet"), active)
     src = sorted((r for r in done.values() if not _SPLIT.fullmatch(r["path"]) or r["path"] in current),
                  key=lambda r: r["path"])
     pq.write_table(pa.Table.from_pylist([{f.name: r.get(f.name) for f in SOURCE_SCHEMA} for r in src],
