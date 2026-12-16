@@ -611,3 +611,34 @@ def test_get_manifest_busy_catalog_no_retry_on_cache_hit(reader_modules, store, 
     monkeypatch.setattr(stores.Store, "sync", lambda self: pytest.fail("redundant sync"))
     assert main(["--store", root, "get", path]) == 0
     assert capfdbinary.readouterr().out == expected
+
+
+def test_get_manifest_busy_catalog_advance(reader_modules, store, tmp_path, monkeypatch, capfdbinary):
+    """Another publisher advances HEAD while the reader waits for a local catalog writer."""
+    import sqlite3
+    from contextlib import closing
+
+    pkg, _, stores, _ = reader_modules
+    root, reader = store
+    path = "facts/_manifest.json"
+    monkeypatch.setenv(pkg.upper() + "_READ_LOCK_WAIT", "0")
+    monkeypatch.setenv(pkg.upper() + "_SYNC_TTL", "0")
+    original = stores.Store._segment_ids
+    samples = []
+    with closing(stores.open_store(root, cache_dir=str(tmp_path / "writer"))) as writer:
+        writer.put([(path, b"2", {})])
+        with closing(sqlite3.connect(str(reader.dir) + "/catalog.sqlite")) as db:
+            def sample(st):
+                ids = original(st)
+                if st is not writer:
+                    samples.append(ids)
+                    if len(samples) == 2:
+                        writer.put([(path, b"3", {})])
+                        db.rollback()
+                return ids
+
+            monkeypatch.setattr(stores.Store, "_segment_ids", sample)
+            db.execute("BEGIN IMMEDIATE")
+            assert main(["--store", root, "get", path]) == 0
+            assert capfdbinary.readouterr().out == b"3"
+            assert len(samples) == 3
