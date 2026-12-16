@@ -244,7 +244,14 @@ def catalog_digest(st: Store, prefixes=("",)) -> tuple[str, int]:
         return _digest_count(catalog_rows(st, scope))
     uri = (Path(st.dir) / "catalog.sqlite").resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
-        rows = db.execute("SELECT path,sha FROM entries WHERE path>=? AND path<? ORDER BY path", ("", chr(0x10ffff)))
+        # On I/O-bound hosts the SHA index also contains the primary key.
+        # Opt in only with RAM for a full path sort on this private connection.
+        source = "entries"
+        if os.environ.get("INDEX_DIGEST_COVER") == "1" and any(
+                row[1] == "entries_sha" for row in db.execute("PRAGMA index_list(entries)")):
+            db.execute("PRAGMA temp_store=MEMORY")
+            source = "entries INDEXED BY entries_sha"
+        rows = db.execute(f"SELECT path,sha FROM {source} WHERE path>=? AND path<? ORDER BY path", ("", chr(0x10ffff)))
         return _digest_count((p, sha) for p, sha in rows if _included(p))
 
 
