@@ -234,3 +234,123 @@ def test_connect_preserves_keyword_root(tmp_path):
         assert db.execute("SHOW TABLES").fetchall() == []
     with pytest.raises(TypeError):
         facts.connect(tmp_path, True)
+
+
+@pytest.fixture
+def reader_modules():
+    import importlib
+    pkg = main.__module__.rpartition(".")[0]
+    return pkg, *(importlib.import_module(f"{pkg}.{m}") for m in ("cli", "store", "facts"))
+
+
+def test_facts_busy_catalog_reads_fresh_mirror(reader_modules, store, tmp_path, monkeypatch, capfd):
+    import datetime
+    import sqlite3
+
+    pkg, _, stores, facts = reader_modules
+    root, reader = store
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    reader.put([("facts/_manifest.json", json.dumps({"generated": stamp}).encode(), {})])
+    args = ["--store", root, "facts", "SELECT k FROM m ORDER BY k"]
+    assert main(args) == 0
+    expected = capfd.readouterr().out
+    mirror = facts._root("facts/")
+    state = mirror / ".shas.json"
+    version = state.stat().st_ino
+    writer = stores.open_store(root, cache_dir=str(tmp_path / "other"))
+    writer.put([("facts/m/p=c/part.parquet", _parquet([{"k": "c", "v": 3.0}]), {})])
+    monkeypatch.setenv(pkg.upper() + "_READ_LOCK_WAIT", "0")
+    monkeypatch.setenv(pkg.upper() + "_LOCK_WAIT", "0.1")
+    db = sqlite3.connect(str(reader.dir) + "/catalog.sqlite")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        assert main(args) == 0
+        assert capfd.readouterr().out == expected == "k\na\nb\n"
+        assert state.stat().st_ino == version
+    finally:
+        db.close()
+        writer.close()
+    assert main(args) == 0
+    assert capfd.readouterr().out == expected + "c\n"
+
+
+@pytest.mark.parametrize("offset,valid", [(0, True), (580, True), (601, False), (-60, False)])
+def test_recent_mirror_age(reader_modules, store, offset, valid):
+    import datetime
+    facts = reader_modules[-1]
+    _, st = store
+    when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=offset)
+    st.put([("facts/_manifest.json", json.dumps({"generated": when.isoformat()}).encode(), {})])
+    facts.sync(st)
+    assert facts.recent_mirror(st, "facts/", facts._root("facts/")) is valid
+
+
+@pytest.mark.parametrize("change", ["missing", "extra", "modified", "manifest", "catalog", "state", "invalid"])
+def test_recent_mirror_rejects_partial_publication(reader_modules, store, change):
+    import datetime
+    facts = reader_modules[-1]
+    _, st = store
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    manifest = json.dumps({"generated": stamp}).encode()
+    st.put([("facts/_manifest.json", manifest, {})])
+    facts.sync(st)
+    root = facts._root("facts/")
+    assert facts.recent_mirror(st, "facts/", root)
+    part = root / "m/p=a/part.parquet"
+    if change == "missing":
+        part.unlink()
+    elif change == "extra":
+        part.with_name("extra.parquet").write_bytes(b"other")
+    elif change == "modified":
+        import time
+        time.sleep(0.02)
+        part.write_bytes(b"replacement")
+    elif change == "manifest":
+        (root / "_manifest.json").write_bytes(manifest + b" ")
+    elif change == "catalog":
+        st.delete(["facts/m/p=a/part.parquet"])
+    elif change == "state":
+        (root / ".shas.json").write_bytes(b"{")
+    else:
+        st.put([("facts/_manifest.json", b'{"generated":null}', {})])
+        facts.sync(st)
+    assert not facts.recent_mirror(st, "facts/", root)
+
+
+def test_recent_mirror_accepts_unchanged_staged_links(reader_modules, store):
+    import datetime
+    import os
+    facts = reader_modules[-1]
+    _, st = store
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    st.put([("facts/_manifest.json", json.dumps({"generated": stamp}).encode(), {})])
+    facts.sync(st)
+    root = facts._root("facts/")
+    link = root / "staging-link"
+    os.link(root / "m/p=a/part.parquet", link)
+    link.unlink()
+    assert facts.recent_mirror(st, "facts/", root)
+
+
+def test_facts_busy_catalog_waits_for_stale_and_warm(reader_modules, store, monkeypatch):
+    from argparse import Namespace
+    _, cli, stores, _ = reader_modules
+    _, st = store
+    calls = []
+
+    def sync(*, lock_wait=None):
+        calls.append(lock_wait)
+        if lock_wait is None:
+            raise RuntimeError("full sync")
+        return {"behind": 1}
+
+    monkeypatch.setattr(st, "sync", sync)
+    args = Namespace(prefix="facts/", warm=False, schema=False, sql="SELECT 1")
+    with pytest.raises(RuntimeError, match="full sync"):
+        cli._facts(st, args)
+    assert calls == [stores.read_lock_wait(), None]
+    calls.clear()
+    args.warm = True
+    with pytest.raises(RuntimeError, match="full sync"):
+        cli._facts(st, args)
+    assert calls == [None]

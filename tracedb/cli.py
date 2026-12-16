@@ -47,15 +47,28 @@ def _facts_remote(host: str, a) -> int:
 
 def _facts(st, a) -> int:
     from . import facts as F
-    st.sync()
     if a.warm:  # build the claims index ask reads (a timer runs this so ask never pays the cold build)
+        st.sync()
         t = time.time()
         root = F.Path(F.sync(st, a.prefix, ttl=0, warm=True)["root"])
         db = F.claims_db(root)
         print(json.dumps({"claims_db": str(db) if db else None, "seconds": round(time.time() - t, 2)}))
         return 0 if db else 2
-    info = F.sync(st, a.prefix)
-    root = F.Path(info["root"])
+    from .store import read_lock_wait
+    if st.sync(lock_wait=read_lock_wait()).get("behind"):
+        import fcntl
+        root = F._root(a.prefix)
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            if F.recent_mirror(st, a.prefix, root):
+                print("facts: catalog busy, using cached publication within 10 minutes", file=sys.stderr)
+                return _facts_output(F, root, a)
+        st.sync()
+    return _facts_output(F, F.Path(F.sync(st, a.prefix)["root"]), a)
+
+
+def _facts_output(F, root, a):
     if a.schema or not a.sql:
         o = F.schema(root)
         print(json.dumps(o, indent=1, default=str))

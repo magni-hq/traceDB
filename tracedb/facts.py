@@ -23,6 +23,38 @@ def _root(prefix: str) -> Path:
     return CACHE / (re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix.strip("/")) or "_")
 
 
+def _catalog_files(st, prefix):
+    return {e["path"][len(prefix):]: e["sha"] for e in st.ls(prefix, limit=1_000_000)
+            if e["path"].endswith((".parquet", ".json"))}
+
+
+def recent_mirror(st, prefix, root):
+    """Called under the mirror lock. Only serve a completed, recent publication
+    matching the held catalog. Never refresh a shared mirror from a lagging catalog."""
+    from datetime import datetime, timezone
+    try:
+        state = root / ".shas.json"
+        known = json.loads(state.read_bytes())
+        raw = (root / "_manifest.json").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != known["_manifest.json"]:
+            return False
+        generated = datetime.fromisoformat(json.loads(raw)["generated"].replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - generated).total_seconds()
+        if not 0 <= age <= 600:
+            return False
+        if known != _catalog_files(st, prefix):
+            return False
+        # Compare write times. Staging hard links changes ctime without changing content.
+        committed = state.stat().st_mtime_ns
+        files = {str(p.relative_to(root)) for table in tables(root)
+                 for p in (root / table).rglob("*.parquet")}
+        if files != {k for k in known if k.endswith(".parquet")}:
+            return False
+        return all((root / key).stat().st_mtime_ns <= committed for key in known)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True, *, warm=False) -> dict:
     """Mirror <prefix> Parquet + manifest into the cache: fetch changed shas, drop files the store no longer has.
     ttl: a mirror synced less than ttl seconds ago is read as is (no catalog listing). wait=False: if another process
@@ -40,8 +72,7 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
         except BlockingIOError:
             return {**as_is, "skipped": "locked"}
         have = json.loads(state_p.read_text()) if state_p.exists() else {}
-        want = {e["path"][len(prefix):]: e["sha"] for e in st.ls(prefix, limit=1_000_000)
-                if e["path"].endswith((".parquet", ".json"))}
+        want = _catalog_files(st, prefix)
         need = [k for k, sha in want.items() if have.get(k) != sha or not (root / k).exists()]
         got = st.read_many([(prefix + k, 0, None) for k in need], max_bytes=MAX_BYTES) if need else {}
         gone = [k for k in have if k not in want]
