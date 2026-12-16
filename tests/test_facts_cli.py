@@ -32,6 +32,119 @@ def store(tmp_path, monkeypatch):
     return root, st
 
 
+@pytest.mark.parametrize("interrupt", ["part", "state"])
+@pytest.mark.parametrize("rollback", [True, False])
+def test_interrupted_sync_reconciles_parts_before_ttl(store, monkeypatch, interrupt, rollback):
+    import os
+    import sys
+    facts = sys.modules[main.__module__.split(".")[0] + ".facts"]
+    _, st = store
+    facts.sync(st)
+    root = facts._root("facts/")
+    a, b, c = ("m/p=" + k + "/part.parquet" for k in "abc")
+    original = {k: (root / k).read_bytes() for k in (a, b)}
+    changed = {k: _parquet([{"k": "new", "v": 9.0}]) for k in (a, c)}
+    st.put([("facts/" + k, v, {}) for k, v in changed.items()])
+    st.delete(["facts/" + b])
+    replace = os.replace
+
+    def stop(src, dst):
+        if interrupt == "state" and dst == root / ".shas.json":
+            raise InterruptedError
+        replace(src, dst)
+        if interrupt == "part" and dst in (root / a, root / c):
+            raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", stop)
+        with pytest.raises(InterruptedError):
+            facts.sync(st)
+    if rollback:
+        st.put([("facts/" + k, v, {}) for k, v in original.items()])
+        st.delete(["facts/" + c])
+    unrelated = root / "local.json"
+    unrelated.write_bytes(b"{}")
+    target = original if rollback else changed
+    needed = sum(not (root / k).exists() or (root / k).read_bytes() != v for k, v in target.items())
+    result = facts.sync(st, ttl=3600)
+    assert result["fetched"] == needed
+    assert unrelated.read_bytes() == b"{}"
+    assert not (root / ".pending").exists()
+    assert {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*.parquet")} == target
+    assert facts.sync(st, ttl=3600)["skipped"] == "fresh"
+
+
+def test_interrupted_sync_keeps_first_changes_across_second_failure(store, monkeypatch):
+    import os
+    import sys
+    facts = sys.modules[main.__module__.split(".")[0] + ".facts"]
+    _, st = store
+    facts.sync(st)
+    root = facts._root("facts/")
+    first, second = "x/one.json", "x/two.json"
+    replace = os.replace
+
+    def stop(src, dst):
+        if dst == root / ".shas.json":
+            raise InterruptedError
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", stop)
+        for key in (first, second):
+            st.put([("facts/" + key, b" " * 20000 + b"{}", {})])
+            with pytest.raises(InterruptedError):
+                facts.sync(st, ttl=0)
+    st.delete(["facts/" + first])
+    result = facts.sync(st, ttl=3600)
+    assert result["removed"] == 1
+    assert result["fetched"] == 0
+    assert not (root / first).exists()
+    assert (root / second).read_bytes() == b" " * 20000 + b"{}"
+
+
+def test_interrupted_sync_recover_parts_missing_before_present(store):
+    import hashlib
+    import sys
+    facts = sys.modules[main.__module__.split(".")[0] + ".facts"]
+    _, st = store
+    facts.sync(st)
+    root = facts._root("facts/")
+    key = "m/p=a/part.parquet"
+    have = {"missing": "old", key: "old"}
+    facts._recover_parts(root, have, ["missing", key])
+    assert have == {key: hashlib.sha256((root / key).read_bytes()).hexdigest()}
+
+
+def test_interrupted_sync_removal_only_and_ttl_boundary(store, monkeypatch):
+    import os
+    import sys
+    facts = sys.modules[main.__module__.split(".")[0] + ".facts"]
+    _, st = store
+    assert facts.sync(st, ttl=90)["fetched"] == 3
+    root = facts._root("facts/")
+    state = root / ".shas.json"
+    monkeypatch.setattr(facts.time, "time", lambda: state.stat().st_mtime + 90)
+    assert facts.sync(st, ttl=91)["skipped"] == "fresh"
+    assert facts.sync(st, ttl=90)["files"] == 3
+    key = "m/p=a/part.parquet"
+    st.delete(["facts/" + key])
+    replace = os.replace
+
+    def stop(src, dst):
+        if dst == state:
+            raise InterruptedError
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", stop)
+        with pytest.raises(InterruptedError):
+            facts.sync(st)
+    assert not (root / key).exists()
+    assert facts.sync(st, ttl=3600)["files"] == 2
+    assert key not in json.loads(state.read_text())
+
+
 def test_query_schema_and_refresh(store, capfd):
     root, st = store
     assert main(["--store", root, "facts", "SELECT k, v FROM m ORDER BY k"]) == 0

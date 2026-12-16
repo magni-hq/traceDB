@@ -5,6 +5,7 @@ optional <prefix>_manifest.json (shown by --schema). The cache holds only files 
 so a warm query reads the catalog and no object bytes. Needs the optional `duckdb` package."""
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -64,6 +65,20 @@ def recent_mirror(st, prefix, root):
         return False
 
 
+def _recover_parts(root, have, pending):
+    """Only rehash files exposed to interrupted writes, including new parts."""
+    for key in pending:
+        path = root / key
+        if not path.is_file():
+            have.pop(key, None)
+            continue
+        digest = hashlib.sha256()
+        with path.open("rb") as part:
+            for block in iter(lambda: part.read(io.DEFAULT_BUFFER_SIZE), b""):
+                digest.update(block)
+        have[key] = digest.hexdigest()
+
+
 def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True, *, warm=False) -> dict:
     """Mirror <prefix> Parquet + manifest into the cache: fetch changed shas, drop files the store no longer has.
     ttl: a mirror synced less than ttl seconds ago is read as is (no catalog listing). wait=False: if another process
@@ -72,8 +87,10 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
     root = _root(prefix)
     root.mkdir(parents=True, exist_ok=True)
     state_p = root / ".shas.json"
+    state_tmp = root / ".shas.json.tmp"
+    journal = root / ".pending"
     as_is = {"root": str(root), "files": None, "fetched": 0, "removed": 0}
-    if ttl is not None and state_p.exists() and time.time() - state_p.stat().st_mtime < ttl:
+    if ttl is not None and state_p.exists() and time.time() - state_p.stat().st_mtime < ttl and not journal.exists():
         return {**as_is, "skipped": "fresh"}
     with open(root / ".lock", "w") as lk, ExitStack() as stack:
         try:
@@ -85,13 +102,19 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
             # the cache expires can then read the old mirror without rebuilding it.
             st.sync()
         have = json.loads(state_p.read_text()) if state_p.exists() else {}
+        pending = set(json.loads(journal.read_text())) if journal.exists() else set()
+        _recover_parts(root, have, pending)
         want = _catalog_files(st, prefix)
         need = [k for k, sha in want.items() if have.get(k) != sha or not (root / k).exists()]
         got = st.read_many([(prefix + k, 0, None) for k in need], max_bytes=MAX_BYTES) if need else {}
         gone = [k for k in have if k not in want]
         staged = None
-        if warm and (root / ".claims.sqlite").is_file() and any(
-                k.startswith(CLAIM_INPUTS) for k in need + gone):
+        # A prior refresh can install every part but stop before the database
+        # rename. Even an intervening ordinary sync cannot repair that index.
+        db = root / ".claims.sqlite"
+        if warm and db.is_file() and (
+                any(k.startswith(CLAIM_INPUTS) for k in need + gone)
+                or not _claims_current(db, _claims_key(want))):
             changes = {p[len(prefix):]: data for (p, _, _), data in got.items()}
             if set(changes) != set(need):
                 raise ValueError("missing claims input")
@@ -101,6 +124,12 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
                 raise RuntimeError("claims index unavailable during warm")
             lock = stack.enter_context((root / ".claims.lock").open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
+        # Leave a marker until the atomic inventory commit, even if killed
+        # after the first replacement or deletion. The next catalog may differ.
+        pending.update(need, gone)
+        if pending:
+            state_tmp.write_text(json.dumps(sorted(pending)))
+            os.replace(state_tmp, journal)
         for (path, _, _), data in got.items():
             dst = root / path[len(prefix):]
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -112,11 +141,11 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
             os.replace(tmp, dst)
         for k in gone:
             (root / k).unlink(missing_ok=True)
-        state_tmp = root / ".shas.json.tmp"
         state_tmp.write_text(json.dumps(want, sort_keys=True))
         os.replace(state_tmp, state_p)
         if staged is not None:
-            os.replace(staged, root / ".claims.sqlite")
+            os.replace(staged, db)
+        journal.unlink(missing_ok=True)
     return {"root": str(root), "files": len(want), "fetched": len(need), "removed": len(gone)}
 
 
@@ -339,18 +368,26 @@ def claims_db(root: Path) -> Path | None:
         return _claims_db_locked(root)
 
 
+def _claims_key(shas):
+    inputs = sorted((k, v) for k, v in shas.items() if k.startswith(CLAIM_INPUTS))
+    return "v3:" + hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+
+
+def _claims_current(db, key):
+    try:
+        with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)) as c:
+            return c.execute("SELECT v FROM meta WHERE k = 'key'").fetchone() == (key,)
+    except sqlite3.Error:
+        return False
+
+
 def _claims_db_locked(root: Path) -> Path | None:
     state = root / ".shas.json"
     shas = json.loads(state.read_text()) if state.exists() else {}  # only the tables read: the manifest churns
-    key = "v3:" + hashlib.sha256(json.dumps(sorted((k, v) for k, v in shas.items() if k.startswith(CLAIM_INPUTS))).encode()).hexdigest()
+    key = _claims_key(shas)
     db = root / ".claims.sqlite"
-    if db.exists():
-        try:
-            with closing(sqlite3.connect(db)) as c:
-                if c.execute("SELECT v FROM meta WHERE k = 'key'").fetchone() == (key,):
-                    return db
-        except sqlite3.Error:
-            pass
+    if _claims_current(db, key):
+        return db
     for old in root.glob(".claims.*.tmp"):  # a build killed with its process (ask's leg is a daemon thread);
         try:                                  # a younger one is another process's build in flight
             if time.time() - old.stat().st_mtime > 600:
