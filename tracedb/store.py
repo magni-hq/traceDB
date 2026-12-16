@@ -262,7 +262,12 @@ class Store:
                 return {"segments": len(ids), "new": 0}
             if defer_rebuild and plan[0]:
                 return {"segments": len(ids), "new": 0, "behind": len(plan[1])}
-            blobs = self._fetch_segments(plan[1])
+            # A local compactor may have published HEAD but not yet renamed
+            # the catalog segments. This hint only affects prefetch. Recheck
+            # under the write lock before trusting any of the cached rows.
+            replacing, missing = plan
+            pending = replacing and self._local_merge(ids)
+            blobs = self._fetch_segments(ids[1:] if pending else missing)
             try:
                 self.db.begin_write(lock_wait)
             except sqlite3.OperationalError as e:
@@ -288,6 +293,10 @@ class Store:
                     # Another process may have changed the local catalog during the fetch.
                     self.db.rollback()
                     return {"segments": len(ids), "new": 0, "behind": len(new)}
+                if rebuild and self._local_merge(ids):
+                    self.db.execute("DELETE FROM segs")
+                    self.db.execute("INSERT INTO segs VALUES(?,0)", (ids[0],))
+                    rebuild, new = False, ids[1:]
                 known = None
                 if rebuild:
                     # HEAD is only appended to or compacted, and a compaction keeps every path but deleted ones, so the
@@ -335,6 +344,18 @@ class Store:
                 raise
             self._touch_stamp()
             return {"segments": len(ids), "new": len(new)}
+
+    def _local_merge(self, ids):
+        """Match the exact ordered catalog used to encode this HEAD's first segment."""
+        if not ids:
+            return False
+        proof = self.db.execute("SELECT v FROM kv WHERE k='local_merge'").fetchone()
+        if not proof:
+            return False
+        (encoded,) = proof
+        have = [sid for sid, in self.db.execute("SELECT id FROM segs ORDER BY ord")]
+        return bool(have and encoded == json.dumps([ids[0], have]) and
+                    self.db.execute("SELECT 1 FROM kv WHERE k='gone_sweep' AND v='1'").fetchone())
 
     def _missing(self, ids: list) -> "Optional[tuple[bool, list]]":
         """(rebuild?, segment ids to apply) against the catalog as it is now, or None when it is current."""
@@ -586,12 +607,26 @@ class Store:
                 with self._lock:
                     self.sync(count=False)
                     etag, snap = self._head_etag, list(self._head_ids)
+                    reader.execute("BEGIN")
+                    exact = [sid for sid, in reader.execute("SELECT id FROM segs ORDER BY ord")] == snap
                     cursor = reader.execute("SELECT path,sha,size,meta,exts FROM entries ORDER BY path")
                 count, seg = self._encode_catalog(cursor)
             finally:
                 reader.close()
             sid = _sha(seg)
             self.b.put_if_absent(f"segments/{sid}.seg", seg)
+            if exact:
+                # Publish the local mapping before the remote swap, never
+                # holding the catalog writer across the network request.
+                with self._lock:
+                    self.db.begin_write()
+                    try:
+                        self.db.execute("INSERT OR REPLACE INTO kv VALUES('local_merge',?)",
+                                        (json.dumps([sid, snap]),))
+                        self.db.commit()
+                    except BaseException:
+                        self.db.rollback()
+                        raise
             tail: Optional[list] = []
             while tail is not None:
                 try:
