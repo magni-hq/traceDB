@@ -78,8 +78,8 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
             fcntl.flock(lock, fcntl.LOCK_EX)
         # Leave a marker until the atomic inventory commit, even if killed
         # after the first replacement or deletion. The next catalog may differ.
-        if need or gone:
-            pending.update(need, gone)
+        pending.update(need, gone)
+        if pending:
             state_tmp.write_text(json.dumps(sorted(pending)))
             os.replace(state_tmp, journal)
         for (path, _, _), data in got.items():
