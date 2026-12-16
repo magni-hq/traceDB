@@ -78,13 +78,13 @@ def tables(root: Path) -> list[str]:
                   and any(d.rglob("*.parquet")))
 
 
-def connect(root: Path):
+def connect(root: Path, *, measurements_only=False):
     try:
         import duckdb
     except ImportError as e:  # optional dependency
         raise RuntimeError("tracedb facts needs duckdb: pip install duckdb") from e
-    con = duckdb.connect()
-    for t in tables(root):
+    con = duckdb.connect(config={"threads": 2}) if measurements_only else duckdb.connect()
+    for t in (["measurements"] if measurements_only else tables(root)):
         con.execute(f"CREATE VIEW \"{t}\" AS SELECT * FROM read_parquet('{root / t}/**/*.parquet', "
                     "hive_partitioning=false, union_by_name=true)")
     return con
@@ -139,16 +139,20 @@ def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
     w = words(question)
     if not (set(w) & NUM_WORDS) or "measurements" not in tables(root):
         return None
-    con = connect(root)
-    vocab = {c: {r[0] for r in con.execute(f"SELECT DISTINCT {c} FROM measurements WHERE {c} IS NOT NULL").fetchall()}
-             for c in ("chip_id", "model_family", "metric")}
+    con = connect(root, measurements_only=True)
+    # One scan for independent vocabularies. Only hyphenated terms can select a model key.
+    fields = ["chip_id", "model_family", "metric"]
+    if any("-" in t for t in w) and "model" in con.table("measurements").columns:
+        fields.append(MODEL_KEY)
+    expr = ", ".join(f"list(DISTINCT {c})" for c in fields)
+    values = con.execute(f"SELECT {expr} FROM measurements").fetchone()
+    vocab = {c: set(items or ()) - {None} for c, items in zip(fields, values)}
     pick = {c: sorted({v for v in vocab[c] for t in w if t == v.lower() or v.lower().startswith(t + "-")})
             for c in ("chip_id", "model_family")}  # "a100" names a100-40gb and a100-80gb
     pick["metric"] = sorted(({v for v in vocab["metric"] if v.lower() in w} |  # metrics match exactly
                              {METRIC_WORDS[t] for t in w if t in METRIC_WORDS}) & vocab["metric"])
-    cols = {r[0] for r in con.execute("DESCRIBE measurements").fetchall()}
-    if "model" in cols:  # a named model ("qwen3-8b") narrows past its family; same key as facts/run_summaries
-        keys = {r[0] for r in con.execute(f"SELECT DISTINCT {MODEL_KEY} FROM measurements WHERE model IS NOT NULL").fetchall()}
+    if MODEL_KEY in vocab:
+        keys = vocab[MODEL_KEY]
         fam = {v.lower() for v in pick["model_family"]}  # a family word stays a family filter
         pick["model_key"] = sorted({k for k in keys for t in w if "-" in t and t not in fam
                                     and (t == k or k.startswith((t + "-", t + " ", t + "@")))})
