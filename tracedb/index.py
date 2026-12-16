@@ -20,11 +20,13 @@ Stdlib only; apsw is optional.
 """
 from __future__ import annotations
 import tempfile
-import hashlib, json, os, re, sqlite3, threading, time, uuid, zlib
+import hashlib, json, os, re, sqlite3, sys, threading, time, uuid, zlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 
 from .search import TEXT_EXT, HEAD_CAP, TAIL_CAP, CHUNK
+
+READ_TRIES, READ_WAIT, UNREAD_STOP = 3, 1.0, 8
 from .store import Store, open_store
 from . import codec as C
 
@@ -296,6 +298,32 @@ def _read_text_parts(st: Store, rows: list, head_cap: int, tail_cap: int):
     return out
 
 
+def _read_batch(st: Store, rows: list) -> tuple:
+    """(parts, unread paths). A failed read is retried, then split until only the entries that cannot be read are left
+    out, so one bad read never drops the text of its whole batch. Gives up on the rest after UNREAD_STOP failures in a
+    row (store unreachable). Unread entries stay out of the published state: the next update reads them again."""
+    out, unread, todo, streak = {}, [], [rows], 0
+    while todo:
+        b = todo.pop()
+        if streak >= UNREAD_STOP:
+            unread += [r[0] for r in b if r[2] and text_ext(r[0])]; continue
+        for attempt in range(READ_TRIES):
+            try:
+                out.update(_read_text_parts(st, b, HEAD_CAP, TAIL_CAP)); streak = 0; break
+            except Exception as e:
+                err = e
+                if attempt + 1 < READ_TRIES:
+                    time.sleep(READ_WAIT * 2 ** attempt)
+        else:
+            if len(b) > 1:
+                mid = len(b) // 2
+                todo += [b[mid:], b[:mid]]
+            else:
+                streak += 1; unread.append(b[0][0])
+                print(f"index: cannot read {b[0][0]}: {type(err).__name__}", file=sys.stderr)
+    return out, unread
+
+
 def build_shard(args) -> dict:
     """Build one generation file from `rows` (already sorted). Runs in a worker process."""
     spec, cache_root, rows, out = args
@@ -319,13 +347,12 @@ def _build_shard(st, rows, out):
     if cur:
         batches.append(cur)
     ex = ThreadPoolExecutor(1)
-    nxt = ex.submit(_read_text_parts, st, batches[0], HEAD_CAP, TAIL_CAP) if batches else None
+    nxt = ex.submit(_read_batch, st, batches[0]) if batches else None
+    unread = []
     for i, b in enumerate(batches):
-        try:
-            parts = nxt.result()
-        except Exception:
-            parts = {}
-        nxt = ex.submit(_read_text_parts, st, batches[i + 1], HEAD_CAP, TAIL_CAP) if i + 1 < len(batches) else None
+        parts, missed = nxt.result()
+        unread += missed
+        nxt = ex.submit(_read_batch, st, batches[i + 1]) if i + 1 < len(batches) else None
         for p, sha, size, m in b:
             d = parts.get(p)
             if d is None:
@@ -344,7 +371,7 @@ def _build_shard(st, rows, out):
     meta = {"lo": rows[0][0] if rows else "", "hi": rows[-1][0] if rows else "", "built": time.time()}
     w.close(meta)
     return {"file": out, "files": w.nfiles, "chunks": w.nchunks, "dups": w.ndups, "bytes": os.path.getsize(out),
-            "secs": round(time.time() - t0, 1), "lo": meta["lo"], "hi": meta["hi"]}
+            "secs": round(time.time() - t0, 1), "lo": meta["lo"], "hi": meta["hi"], "unread": unread}
 
 
 def _shards(rows, n: int, min_bytes: int = 0):
@@ -418,6 +445,8 @@ def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: lis
     cold = list((manifest or {}).get("cold", []) if cold is None else cold)
     gens = list((manifest or {}).get("gens", [])) if kind == "delta" else []
     first_new = len(gens)
+    unread = {p for r in res for p in r.get("unread", ())}
+    state = {p: s for p, s in state.items() if p not in unread}
     for r in res:
         with open(r["file"], "rb") as handle:
             original = os.fstat(handle.fileno())
@@ -442,6 +471,8 @@ def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: lis
     # merge must not make a stale snapshot look newly indexed.
     if manifest is not None and manifest["catalog_digest"] == cat_digest:
         man["built"] = manifest["built"]
+    if unread:  # never equal to a catalog digest: the next update must not be a noop
+        man["catalog_digest"] = "unread:" + cat_digest
     if cold:
         man["cold"] = cold
     dest.put([(MANIFEST, json.dumps(man).encode(), {"kind": "index-manifest"})])
@@ -491,9 +522,11 @@ def _first_fold_size(deltas):
     return count
 
 
-def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 2, work=None, small: int = 0) -> dict:
+def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 2, work=None, small: int = 0,
+                 redo=()) -> dict:
     """Index changes since the manifest, or since the first delta when replacing
-    a tiered tail (small > 0). Tombstone removed/changed entries. Fall back to full."""
+    a tiered tail (small > 0). Tombstone removed/changed entries. Fall back to full.
+    redo: paths to index again although their content did not change (indexed without their text)."""
     dest = dest or src
     src.sync()
     man = _load_manifest(dest)
@@ -501,12 +534,12 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
         return build_index(src, dest, prefixes, jobs, work)
     scope = tuple(man["scope"] or prefixes)
     current, count = catalog_digest(src, scope)
-    if current == man["catalog_digest"]:
+    if current == man["catalog_digest"] and not redo:
         return {"mode": "noop", "entries": count, "gens": len(man["gens"])}
     # A writer can commit between reads. Publish the digest of the rows actually used.
     rows = catalog_rows(src, scope)
     cd = digest(rows)
-    if cd == man["catalog_digest"]:
+    if cd == man["catalog_digest"] and not redo:
         return {"mode": "noop", "entries": len(rows), "gens": len(man["gens"])}
     if small:
         # Diff against the bases and first delta. This replaces the tail in
@@ -527,8 +560,9 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
         state.update((p, sha) for p, sha in _load_state(dest, g).items() if g["lo"] <= p <= g["hi"])
     cur = {p: s for p, s, *_ in rows}
     gone = {p for p in state if p not in cur}
-    changed = {p for p in cur if p in state and state[p] != cur[p]}
-    todo = [r for r in rows if r[0] not in state or state[r[0]] != r[1]]
+    again = {p for p in redo if p in state and p in cur}
+    changed = {p for p in cur if p in state and state[p] != cur[p]} | again
+    todo = [r for r in rows if r[0] not in state or state[r[0]] != r[1] or r[0] in again]
     work = _stage_dir(work)
     t0 = time.time()
     tag = "d%d" % int(time.time())

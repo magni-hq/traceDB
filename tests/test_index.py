@@ -663,3 +663,87 @@ def test_compact_shard_closes_writer_on_vacuum_failure(tmp_path):
     with pytest.raises(sqlite3.ProgrammingError):
         writer.c.execute("SELECT 1")
     assert list(work.iterdir()) == [path]
+
+
+# ---- entries whose read failed
+INDEX = build_index.__globals__  # the index module
+
+
+def base_store(tmp_path):
+    st = open_store(str(tmp_path / "s"), cache_dir=str(tmp_path / "c"))
+    st.put([("a/base.md", b"walrus base\n", {})])
+    return st, str(tmp_path / "w")
+
+
+def failing(monkeypatch, bad):
+    """Every read that includes a path in `bad` fails; returns the mutable set."""
+    real = INDEX["_read_text_parts"]
+
+    def read(st, rows, h, t):
+        if any(r[0] in bad for r in rows):
+            raise OSError("reset")
+        return real(st, rows, h, t)
+    monkeypatch.setitem(INDEX, "_read_text_parts", read)
+    monkeypatch.setitem(INDEX, "READ_WAIT", 0)
+
+
+def found(st, q):
+    st.sync()
+    return [h["path"] for h in IndexSet.open(st).search(q)]
+
+
+def test_one_bad_read_keeps_the_batch_and_is_retried_next_update(tmp_path, monkeypatch):
+    st, w = base_store(tmp_path)
+    build_index(st, st, jobs=1, work=w)
+    st.put([(f"b/{i}.md", f"ocelot{i} text\n".encode(), {}) for i in range(9)])
+    bad = {"b/4.md"}
+    failing(monkeypatch, bad)
+    update_index(st, st, jobs=1, work=w)
+    assert found(st, "ocelot3") == ["b/3.md"] and found(st, "ocelot5") == ["b/5.md"]
+    assert found(st, "ocelot4") == []
+    bad.clear()  # nothing new in the store: the unread entry alone must trigger the retry
+    update_index(st, st, jobs=1, work=w)
+    assert found(st, "ocelot4") == ["b/4.md"]
+    assert update_index(st, st, jobs=1, work=w)["mode"] == "noop"
+
+
+def test_unread_during_a_merge_is_retried(tmp_path, monkeypatch):
+    st, w = base_store(tmp_path)
+    build_index(st, st, jobs=1, work=w)
+    for n in ("x", "y"):
+        st.put([(f"m/{n}.md", f"pangolin{n}\n".encode(), {})])
+        update_index(st, st, jobs=1, work=w)
+    bad = {"m/x.md"}
+    failing(monkeypatch, bad)
+    merge_deltas(st, st, jobs=1, work=w)
+    assert found(st, "pangolinx") == [] and found(st, "pangoliny") == ["m/y.md"]
+    bad.clear()
+    update_index(st, st, jobs=1, work=w)
+    assert found(st, "pangolinx") == ["m/x.md"]
+
+
+def test_unreachable_store_stops_early(tmp_path, monkeypatch):
+    st, _ = base_store(tmp_path)
+    st.put([(f"b/{i}.md", b"text\n", {}) for i in range(64)])
+    calls = []
+
+    def read(*a):
+        calls.append(1)
+        raise OSError("down")
+    monkeypatch.setitem(INDEX, "_read_text_parts", read)
+    monkeypatch.setitem(INDEX, "READ_WAIT", 0)
+    rows = INDEX["catalog_rows"](st)
+    parts, unread = INDEX["_read_batch"](st, rows)
+    assert parts == {} and sorted(unread) == [r[0] for r in rows]
+    assert len(calls) < 64
+
+
+def test_redo_restores_the_text_of_an_unchanged_file(tmp_path, monkeypatch):
+    st, w = base_store(tmp_path)
+    with monkeypatch.context() as m:  # the old behaviour: text lost, file marked done
+        m.setitem(INDEX, "_read_batch", lambda st, rows: ({}, []))
+        build_index(st, st, jobs=1, work=w)
+    assert found(st, "walrus") == []
+    assert update_index(st, st, jobs=1, work=w)["mode"] == "noop"
+    update_index(st, st, jobs=1, work=w, redo=["a/base.md", "gone.md"])
+    assert found(st, "walrus") == ["a/base.md"]

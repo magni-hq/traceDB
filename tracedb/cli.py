@@ -153,6 +153,7 @@ def main(argv=None):
     p.add_argument("--dest-store", help="write the index here instead of into the data store")
     p.add_argument("--jobs", type=int, default=4); p.add_argument("--work")
     p.add_argument("--min-deltas", type=int, default=2, help="merge: do nothing below this many delta generations")
+    p.add_argument("--redo", help="update: file with one path per line to index again although unchanged")
     p.add_argument("--small", type=int, default=0,
                    help="update: replace the tail in one publish. merge: while the deltas after the first hold <= this many files, fold only those (tiered)")
     p.add_argument("--cold", action="append", default=None,
@@ -307,7 +308,8 @@ def main(argv=None):
             if a.action == "build":
                 out(build_index(st, dest, pf, a.jobs, a.work, a.cold, a.hot_gens))
             elif a.action == "update":
-                out(update_index(st, dest, pf, a.jobs, a.work, small=a.small))
+                redo = open(a.redo).read().splitlines() if a.redo else ()
+                out(update_index(st, dest, pf, a.jobs, a.work, small=a.small, redo=redo))
             elif a.action == "prefetch":
                 out(prefetch(st, dest))
             elif a.action == "merge":
