@@ -569,3 +569,33 @@ def test_recent_mirror_verifies_full_part_digest_in_both_directions(reader_modul
     for raw in (variants[0], variants[2]):
         part.write_bytes(raw)
         assert facts.recent_mirror(st, "facts/", root) is False
+
+
+@pytest.mark.parametrize("options", [[], ["--head", "1"], ["--tail", "1"], ["--start", "1", "--end", "2"]])
+def test_get_manifest_busy_catalog(reader_modules, store, tmp_path, monkeypatch, capfdbinary, options):
+    """A publication check must not silently read the previous generation during a rebuild."""
+    import sqlite3
+    from contextlib import closing
+
+    pkg, _, stores, _ = reader_modules
+    root, reader = store
+    path = "facts/_manifest.json"
+    with closing(stores.open_store(root, cache_dir=str(tmp_path / "other"))) as writer:
+        writer.put([(path, b"222", {}), ("other/x.parquet", b"new", {})])
+    monkeypatch.setenv(pkg.upper() + "_READ_LOCK_WAIT", "0")
+    monkeypatch.setenv(pkg.upper() + "_SYNC_TTL", "0")
+    original = stores.Store.sync_if_stale
+    with closing(sqlite3.connect(str(reader.dir) + "/catalog.sqlite")) as db:
+        def release_after_attempt(self, *args, **kwargs):
+            result = original(self, *args, **kwargs)
+            assert result["behind"]
+            db.rollback()
+            return result
+
+        monkeypatch.setattr(stores.Store, "sync_if_stale", release_after_attempt)
+        db.execute("BEGIN IMMEDIATE")
+        assert main(["--store", root, "get", "other/x.parquet"]) == 0
+        assert capfdbinary.readouterr().out == reader.read("other/x.parquet")
+        db.execute("BEGIN IMMEDIATE")
+        assert main(["--store", root, "get", path, *options]) == 0
+        assert capfdbinary.readouterr().out == (b"2" if options else b"222")
