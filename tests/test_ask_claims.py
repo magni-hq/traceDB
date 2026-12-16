@@ -468,9 +468,36 @@ def test_interrupted_sync_unreadable_claims_meta(store, facts_module):
     assert facts._claims_current(db, before[0])
     assert not facts._claims_current(db, "old")
     db.write_bytes(b"not a claims database")
-    assert not facts._claims_current(db, before[0])
+    assert facts._claims_current(db, before[0]) is False
     assert facts.sync(store, warm=True)["fetched"] == 0
     assert _db_rows(db) == before
+
+
+def test_interrupted_sync_staging_scope(store, facts_module):
+    facts = facts_module
+    root = _root(store)
+    part = root / "measurements/part.parquet"
+    db = root / ".claims.sqlite"
+    part.unlink()
+    assert facts.sync(store, warm=True)["fetched"] == 1
+    assert not db.exists()
+    facts.claims_db(root)
+    inode = db.stat().st_ino
+    assert facts.sync(store, warm=True)["fetched"] == 0
+    assert db.stat().st_ino == inode
+    part.unlink()
+    assert facts.sync(store)["fetched"] == 1
+    assert db.stat().st_ino == inode
+    part.unlink()
+    assert facts.sync(store, warm=True)["fetched"] == 1
+    assert db.stat().st_ino != inode
+
+
+def test_interrupted_sync_claims_key(facts_module):
+    key = facts_module._claims_key
+    assert key({"levers/a": "a"}) != key({})
+    assert key({"other/b": "b"}) == key({})
+    assert key({"measurements/b": "b", "levers/a": "a"}) == key({"levers/a": "a", "measurements/b": "b"})
 
 
 def test_stage_claims_failure_keeps_prior_mirror(store, monkeypatch, facts_module):
