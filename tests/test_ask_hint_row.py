@@ -203,3 +203,45 @@ def test_claims_single_builder(tmp_path, monkeypatch):
     (tmp_path / ".shas.json").write_text('{"levers/test": "changed"}')
     assert facts.claims_db(tmp_path) == db
     assert builds == [tmp_path, tmp_path]
+
+
+def test_named_topic_vote():
+    class Pages(HintOnlyOnto):
+        def find(self, q, limit=10):
+            return [{"id": name} for name in ("ops/guide", "ops/Blue-Finch", "ops/blue",
+                                               "other/blue-finch", "ops/blue-finch/notes")]
+
+    def scores(query):
+        hits, _ = ask._rank(query, Pages(), None, 5, {})
+        return {h["id"]: h["score"] for h in hits}
+
+    base = {"ops/guide": 0.13, "ops/Blue-Finch": 0.1182, "ops/blue": 0.1083,
+            "other/blue-finch": 0.0769, "ops/blue-finch/notes": 0.0714}
+    named = dict(base, **{"ops/Blue-Finch": 0.2482})
+    for query in ("BLUE finch habitat", "blue finch"):
+        actual = scores(query)
+        assert actual == named
+        assert next(iter(actual)) == "ops/Blue-Finch"
+    for query in ("blue finches", "blue", "habitat blue finch", "finch blue", "guide"):
+        assert scores(query) == base
+
+
+def test_named_topic_full_title_and_anchor(monkeypatch):
+    class Pages(HintOnlyOnto):
+        def find(self, q, limit=10):
+            return [{"id": "ops/guide"}, {"id": "ops/blue-finch-habitat"}, {"id": "ops/birds-of-prey"}]
+
+    def score(query, name="ops/blue-finch-habitat"):
+        hits, _ = ask._rank(query, Pages(), None, 5, {})
+        return next(h["score"] for h in hits if h["id"] == name)
+
+    assert score("blue finch nest") == 0.1182
+    assert score("blue finch habitat") == 0.2482
+    assert score("Blue-Finch-Habitat map") == 0.2482
+    assert score("where is blue finch habitat") == 0.2482
+    assert score("where is Blue Finch habitat") == 0.2482
+    assert score("where is Blue Finch nest") == 0.1182
+    assert score("birds of prey map", "ops/birds-of-prey") == 0.2383
+    assert score("birds and prey", "ops/birds-of-prey") == 0.1083
+    monkeypatch.setattr(ask, "anchor_terms", lambda *args: {"island"})
+    assert score("blue finch habitat island") == 0.1844

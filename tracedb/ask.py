@@ -350,10 +350,15 @@ def _rank(part: str, onto, ix, limit: int, timing: dict, pool=None) -> tuple[lis
                 if "ontology" not in c["via"]:
                     c["via"].append("ontology")
     for c in cand.values():
-        if anchors:
-            c["score"] *= ANCHOR_HIT if any(a in _node_words(onto, c) for a in anchors) else ANCHOR_MISS
         top = c["id"].split("/")
         page = CURATED.get(top[0], 1.0) if len(top) <= 2 else 1.0  # the curated pages themselves, not data under them
+        # Treat a named multiword topic as one extra retrieval vote.
+        if len(top) == 2 and top[0] in CURATED and "-" in top[1]:
+            title = top[1].lower().split("-")
+            if part.lower().replace("-", " ").split()[:len(title)] == title or q.lower().split()[:len(title)] == title:
+                c["score"] += 1.0 / RRF_K
+        if anchors:
+            c["score"] *= ANCHOR_HIT if any(a in _node_words(onto, c) for a in anchors) else ANCHOR_MISS
         c["score"] *= page * (1.25 if len(c["via"]) > 1 else 1.0)
         if onto is not None and c["id"] in onto.nodes:
             n = onto.nodes[c["id"]]
