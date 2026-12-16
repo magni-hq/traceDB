@@ -38,6 +38,15 @@ if [ "${1:-}" = --ontology-only ]; then exit "$fail"; fi
 # timeout that kills the fold then loses only the fold, which the next cycle redoes.
 # every search opens every generation: keep base + 2 deltas. Each update replaces the small tail of deltas (a few
 # thousand files, seconds); once that tail passes MERGE_SMALL files every delta folds into one (bigger, rarer).
+merge_started=$(date +%s) || { merge_started=; fail=1; }
 nice -n 10 $T index merge --min-deltas 2 --small "${MERGE_SMALL:-20000}" || { log "index merge rc=$?"; fail=1; }
+# A long fold can span timer ticks. Refresh the tail once while we still
+# own the writer lock. Never race the merge or reset an earlier failure.
+if ! merge_ended=$(date +%s); then
+  fail=1
+elif [ -n "$merge_started" ] && [ $((merge_ended - merge_started)) -ge 1200 ]; then
+  log "index catch-up"
+  $T sync && nice -n 10 $T index update --small "${MERGE_SMALL:-20000}" --jobs "${INDEX_JOBS:-8}" || { log "catch-up rc=$?"; fail=1; }
+fi
 rm -f "$W/last-ok" "$W/last-fail"; date -u +%FT%TZ > "$W/last-$( [ $fail = 0 ] && echo ok || echo fail )"
 log "done fail=$fail"; exit $fail
