@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib, json, logging, os, random, re, sqlite3, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Iterable, Optional
 
 from .backend import Backend, CASConflict, LocalBackend, S3Backend
@@ -533,18 +534,36 @@ class Store:
         finally:
             claim.close()
 
-    def _encode_catalog(self, cursor):
-        """Stream sorted catalog rows into the same newline-delimited segment format."""
-        encoder = zlib.compressobj(1)
-        compressed = bytearray()
+    # _apply writes compact JSON. Only splice the exact single-block shape.
+    # Other layouts, including escaped codec names, use the general encoder.
+    _single_block = re.compile(
+        r'\[\{("k":"[0-9a-f]{64}","o":(?:0|[1-9][0-9]*),"c":(?:0|[1-9][0-9]*),'
+        r'"b":\[(?:0|[1-9][0-9]*)\],"x":"[a-z0-9]+"),"r":(?:0|[1-9][0-9]*)\}\]')
+
+    def _encode_catalog(self, rows):
+        """Encode the ordered snapshot in one pass, retaining only compressed output."""
+        encode = json.JSONEncoder(separators=(",", ":")).encode
+        quote = json.encoder.encode_basestring_ascii
+
+        @lru_cache(maxsize=512)
+        def metadata(value):
+            return encode(json.loads(value))
+
+        compressor = zlib.compressobj(1)
+        out = bytearray()
         count = 0
-        for path, sha, size, meta, exts in cursor:
-            row = self._wire_row({"p": path, "h": sha, "n": size, "m": json.loads(meta), "e": json.loads(exts)})
-            line = json.dumps(row, separators=(",", ":")).encode()
-            compressed.extend(encoder.compress(b"\n" + line if count else line))
+        for path, sha, size, meta, exts in rows:
+            match = self._single_block.fullmatch(exts)
+            if match and len(meta) <= 4096:
+                line = '{"p":%s,"h":%s,"n":%s,%s,"m":%s}' % (
+                    quote(path), quote(sha), size, match[1], metadata(meta))
+            else:
+                line = encode(self._wire_row({"p": path, "h": sha, "n": size,
+                                              "m": json.loads(meta), "e": json.loads(exts)}))
+            out.extend(compressor.compress((("\n" if count else "") + line).encode()))
             count += 1
-        compressed.extend(encoder.flush())
-        return count, bytes(compressed)
+        out.extend(compressor.flush())
+        return count, bytes(out)
 
     def _compact(self, retries: int) -> dict:
         t0, attempt = time.monotonic(), 0

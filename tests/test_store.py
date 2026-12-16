@@ -123,6 +123,72 @@ def test_concurrent_writers_lose_nothing(tmp_path):
     assert all(chk.read(f"w{i}/f{j}") == f"{i}-{j}".encode() * 50 for i in range(8) for j in range(5))
 
 
+def test_compact_segment_metadata_cache_boundary(st):
+    from unittest.mock import patch
+
+    block = dict(k="a" * 64, o=0, c=1, b=[1], x="raw", r=1)
+    extents = json.dumps([block], separators=(",", ":"))
+    values = [json.dumps({"id": i}) for i in range(513)]
+    # Fill 512 slots, refresh the oldest, overflow, then revisit the evicted key.
+    keys = [*range(512), 0, 512, 1]
+    rows = [(str(i), "b" * 64, 1, values[key], extents) for i, key in enumerate(keys)]
+    with patch("tracedb.store.json.loads", wraps=json.loads) as parse:
+        st._encode_catalog(rows)
+        assert [call.args[0] for call in parse.call_args_list] == values + [values[1]]
+        st._encode_catalog(rows[:1])
+        assert parse.call_count == 515  # separate merges do not retain metadata
+
+
+def test_compact_segment_exact_bytes(st, monkeypatch):
+    import zlib
+    from unittest.mock import Mock
+
+    block = dict(k="a" * 64, o=0, c=12, b=[12], x="zstd", r=40)
+    rows = []
+    expected = []
+    def add(extents, meta):
+        path = 'dir/"\\\n\u2603' + str(len(rows))
+        raw = dict(p=path, h="b" * 64, n=40, e=extents, m=meta)
+        expected.append(json.dumps(Store._wire_row(raw), separators=(",", ":")))
+        rows.append((path, raw["h"], 40, json.dumps(meta, separators=(",", ":")),
+                     json.dumps(extents, separators=(",", ":"))))
+
+    for i in range(1000):
+        add([dict(block, o=i)], {"tag": 'quoted "\u00e9\n'})
+    add([block], {"v": "a" * 4088})  # 4096 bytes with JSON framing
+    add([block], {"v": "a" * 4089})
+    add([block, block], {"multi": True})
+    add([dict(block, b=[4, 8], x="raw|zstd")], {})
+    add([dict(block, x='"escaped')], {})
+    add([dict(reversed(list(block.items())))], {})
+    fallback = Mock(wraps=st._wire_row)
+    monkeypatch.setattr(st, "_wire_row", fallback)
+    count, segment = st._encode_catalog(iter(rows))
+    assert count == len(rows)
+    assert segment == zlib.compress("\n".join(expected).encode(), 1)
+    assert fallback.call_count == 5
+    assert st._encode_catalog(iter(())) == (0, zlib.compress(b"", 1))
+
+
+@pytest.mark.parametrize("meta,exts", [
+    ('{"tag":1}\n{"tag":2}', '[{"k":"' + 'b' * 64 + '","o":0,"c":1,"b":[1],"x":"raw","r":1}]'),
+    ("{}", '[{"k":"' + 'b' * 64 + '","o":01,"c":1,"b":[1],"x":"raw","r":1}]'),
+])
+def test_compact_segment_rejects_invalid_json(st, meta, exts):
+    with pytest.raises(json.JSONDecodeError):
+        st._encode_catalog([("file", "a" * 64, 1, meta, exts)])
+
+
+def test_compact_segment_published_count_and_order(st):
+    import zlib
+    st.put([("z", b"one", {}), ("a", b"two", {"tag": "value"})])
+    st.put([("z", b"three", {})])
+    result = st.compact()
+    assert result["entries"] == 2
+    blob = st.b.get("segments/" + result["segment"] + ".seg")
+    assert [json.loads(line)["p"] for line in zlib.decompress(blob).splitlines()] == ["a", "z"]
+
+
 def test_compact_preserves_everything(st):
     d = mk(20)
     for i, (p, b) in enumerate(d.items()):
