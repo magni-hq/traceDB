@@ -105,8 +105,12 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
         got = st.read_many([(prefix + k, 0, None) for k in need], max_bytes=MAX_BYTES) if need else {}
         gone = [k for k in have if k not in want]
         staged = None
-        if warm and (root / ".claims.sqlite").is_file() and any(
-                k.startswith(CLAIM_INPUTS) for k in need + gone):
+        # A prior refresh can install every part but stop before the database
+        # rename. Even an intervening ordinary sync cannot repair that index.
+        db = root / ".claims.sqlite"
+        if warm and db.is_file() and (
+                any(k.startswith(CLAIM_INPUTS) for k in need + gone)
+                or not _claims_current(db, _claims_key(want))):
             changes = {p[len(prefix):]: data for (p, _, _), data in got.items()}
             if set(changes) != set(need):
                 raise ValueError("missing claims input")
@@ -135,9 +139,9 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
             (root / k).unlink(missing_ok=True)
         state_tmp.write_text(json.dumps(want, sort_keys=True))
         os.replace(state_tmp, state_p)
-        journal.unlink(missing_ok=True)
         if staged is not None:
-            os.replace(staged, root / ".claims.sqlite")
+            os.replace(staged, db)
+        journal.unlink(missing_ok=True)
     return {"root": str(root), "files": len(want), "fetched": len(need), "removed": len(gone)}
 
 
@@ -360,18 +364,26 @@ def claims_db(root: Path) -> Path | None:
         return _claims_db_locked(root)
 
 
+def _claims_key(shas):
+    inputs = sorted((k, v) for k, v in shas.items() if k.startswith(CLAIM_INPUTS))
+    return "v3:" + hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+
+
+def _claims_current(db, key):
+    try:
+        with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)) as c:
+            return c.execute("SELECT v FROM meta WHERE k = 'key'").fetchone() == (key,)
+    except sqlite3.Error:
+        return False
+
+
 def _claims_db_locked(root: Path) -> Path | None:
     state = root / ".shas.json"
     shas = json.loads(state.read_text()) if state.exists() else {}  # only the tables read: the manifest churns
-    key = "v3:" + hashlib.sha256(json.dumps(sorted((k, v) for k, v in shas.items() if k.startswith(CLAIM_INPUTS))).encode()).hexdigest()
+    key = _claims_key(shas)
     db = root / ".claims.sqlite"
-    if db.exists():
-        try:
-            with closing(sqlite3.connect(db)) as c:
-                if c.execute("SELECT v FROM meta WHERE k = 'key'").fetchone() == (key,):
-                    return db
-        except sqlite3.Error:
-            pass
+    if db.exists() and _claims_current(db, key):
+        return db
     for old in root.glob(".claims.*.tmp"):  # a build killed with its process (ask's leg is a daemon thread);
         try:                                  # a younger one is another process's build in flight
             if time.time() - old.stat().st_mtime > 600:
