@@ -560,6 +560,48 @@ def test_stage_claims_nested_parts_and_invalid_path(tmp_path, facts_module, monk
         facts_module._stage_claims(stage, tmp_path, {"measurements/../bad.parquet": "sha"}, bad)
 
 
+def test_warm_catalog_sync_blocks_competing_refresh_but_not_cached_reads(store, facts_module, monkeypatch):
+    import argparse
+    import importlib
+    cli = importlib.import_module(".cli", facts_module.__package__)
+    root = Path(facts_module.sync(store)["root"])
+    old = facts_module.claims_db(root).stat().st_ino
+    store.put([("facts/measurements/part.parquet", _parquet([_m(value=21)]), {})])
+    calls = []
+    original = store.sync
+
+    def during_sync(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append(facts_module.sync(store, ttl=0, wait=False).get("skipped"))
+        assert facts_module.claims_db(root).stat().st_ino == old
+        return result
+
+    monkeypatch.setattr(store, "sync", during_sync)
+    assert cli._facts(store, argparse.Namespace(warm=True, prefix="facts/")) == 0
+    assert calls == ["locked"]
+    assert (root / ".claims.sqlite").stat().st_ino != old
+    assert facts_module.sync(store, ttl=0, wait=False)["fetched"] == 0
+
+
+def test_warm_catalog_sync_failure_releases_lock(store, facts_module, monkeypatch):
+    import argparse
+    import importlib
+    cli = importlib.import_module(".cli", facts_module.__package__)
+    root = Path(facts_module.sync(store)["root"])
+    prior = (root / ".shas.json").stat().st_ino
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("catalog unavailable")
+
+    monkeypatch.setattr(store, "sync", fail)
+    with pytest.raises(RuntimeError, match="catalog unavailable"):
+        cli._facts(store, argparse.Namespace(warm=True, prefix="facts/"))
+    with pytest.raises(RuntimeError, match="catalog unavailable"):
+        cli._facts(store, argparse.Namespace(warm=False, prefix="facts/", schema=True))
+    assert (root / ".shas.json").stat().st_ino == prior
+    assert facts_module.sync(store, ttl=0, wait=False)["fetched"] == 0
+
+
 def test_stage_claims_default_sync_waits_for_publisher(store, facts_module, monkeypatch):
     import fcntl
 
