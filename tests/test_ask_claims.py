@@ -289,9 +289,20 @@ def test_no_fts5_means_no_claims_db_and_no_tmp(store, monkeypatch):
     assert not list(root.glob(".claims.*.tmp"))
 
 
-def test_cli_warm_exits_2_when_no_db_can_be_built(store, tmp_path, monkeypatch):
+@pytest.fixture
+def facts_module():
     from tracedb import facts
+    return facts
+
+
+@pytest.fixture
+def cli_main():
     from tracedb.cli import main
+    return main
+
+
+def test_cli_warm_exits_2_when_no_db_can_be_built(store, tmp_path, monkeypatch, facts_module, cli_main):
+    facts, main = facts_module, cli_main
     monkeypatch.setattr(facts, "claims_db", lambda root: None)
     assert main(["--store", str(tmp_path / "store"), "facts", "--warm"]) == 2
 
@@ -372,3 +383,108 @@ def test_a_runs_table_without_optional_columns_still_indexes(mk):
     r = facts.claims(_root(st), "zeta-9b q900 compile")
     assert [x["text"] for x in r["rows"]] == [
         f"acme/Zeta-9B-Instruct-FP8-dyn q900 2x eng 1.2.0 status ok log.compile_s (log compile s) = 19.0 s; {_TAIL}"]
+
+
+def test_stage_claims_live_reads_and_reuse(store, monkeypatch, facts_module):
+    facts = facts_module
+    root = _root(store)
+    old = facts.claims(root, "zeta-9b")
+    assert old
+    before = _db_rows(root / ".claims.sqlite")
+    store.put([("facts/measurements/part.parquet", _parquet([_m(model="Kappa-1B", model_family="kappa")]), {})])
+    rows = facts._claim_rows
+    calls = []
+
+    def during(stage):
+        calls.append(stage)
+        assert stage != root
+        assert facts.tables(root) == ["levers", "measurements"]
+        assert facts.sync(store, wait=False)["skipped"] == "locked"
+        assert facts.claims(root, "zeta-9b") == old
+        assert (stage / "levers/part.parquet").samefile(root / "levers/part.parquet")
+        assert not (stage / "measurements/part.parquet").samefile(root / "measurements/part.parquet")
+        yield from rows(stage)
+
+    monkeypatch.setattr(facts, "_claim_rows", during)
+    assert facts.sync(store, warm=True)["fetched"] == 1
+    assert len(calls) == 1 and not calls[0].exists()
+    assert _db_rows(root / ".claims.sqlite") != before
+    assert facts.claims(root, "kappa-1b")["rows"]
+    assert facts.claims(root, "zeta-9b") is None
+    assert facts.sync(store, warm=True)["fetched"] == 0
+    assert len(calls) == 1
+
+
+def test_stage_claims_failure_keeps_prior_mirror(store, monkeypatch, facts_module):
+    facts = facts_module
+    root = _root(store)
+    db = facts.claims_db(root)
+    files = [root / ".shas.json", root / "measurements/part.parquet", db]
+    before = [p.read_bytes() for p in files]
+    store.put([("facts/measurements/part.parquet", _parquet([_m(value=2)]), {})])
+
+    def fail(stage):
+        raise RuntimeError("index build failed")
+
+    monkeypatch.setattr(facts, "_claim_rows", fail)
+    with pytest.raises(RuntimeError, match="index build failed"):
+        facts.sync(store, warm=True)
+    assert [p.read_bytes() for p in files] == before
+    assert not list(root.glob(".warm-*"))
+
+
+def test_stage_claims_removal_without_fetch(store, monkeypatch, facts_module):
+    facts = facts_module
+    root = _root(store)
+    assert facts.claims(root, "zeta-9b")
+    ls = store.ls
+    monkeypatch.setattr(store, "ls", lambda *a, **k: [e for e in ls(*a, **k) if "/measurements/" not in e["path"]])
+    monkeypatch.setattr(store, "read_many", lambda *a, **k: pytest.fail("removal needs no fetch"))
+    result = facts.sync(store, warm=True)
+    assert result["removed"] == 1 and result["fetched"] == 0
+    assert not (root / "measurements/part.parquet").exists()
+    monkeypatch.setattr(facts, "_claim_rows", lambda *_: pytest.fail("should reuse warmed db"))
+    assert facts.claims(root, "zeta-9b") is None
+
+
+def test_stage_claims_missing_read_or_index_does_not_publish(store, monkeypatch, facts_module):
+    facts = facts_module
+    root = _root(store)
+    db = facts.claims_db(root)
+    before = _db_rows(db)
+    store.put([("facts/measurements/part.parquet", _parquet([_m(value=2)]), {})])
+    with monkeypatch.context() as m:
+        m.setattr(store, "read_many", lambda *a, **k: {})
+        with pytest.raises(ValueError, match="missing claims input"):
+            facts.sync(store, warm=True)
+    with monkeypatch.context() as m:
+        m.setattr(facts, "claims_db", lambda *_: None)
+        with pytest.raises(RuntimeError, match="claims index unavailable"):
+            facts.sync(store, warm=True)
+    assert _db_rows(facts.claims_db(root)) == before
+
+
+def test_stage_claims_cli_uses_only_relevant_inputs(store, tmp_path, monkeypatch, facts_module, cli_main):
+    facts, main = facts_module, cli_main
+    root = _root(store)
+    db = facts.claims_db(root)
+    cmd = ["--store", str(tmp_path / "store"), "facts", "--warm"]
+    calls = []
+    orig = facts._stage_claims
+
+    def stage(*args):
+        calls.append(args[0])
+        return orig(*args)
+
+    monkeypatch.setattr(facts, "_stage_claims", stage)
+    store.put([("facts/_manifest.json", b"{}", {})])
+    before = db.stat().st_ino
+    assert main(cmd) == 0
+    assert not calls and db.stat().st_ino == before
+    store.put([("facts/measurements/part.parquet", _parquet([_m(value=17)]), {}),
+               ("facts/_manifest.json", b'{"version": 2}', {})])
+    assert main(cmd) == 0
+    assert len(calls) == 1 and not calls[0].exists()
+    assert db.stat().st_ino != before
+    assert (root / "_manifest.json").read_bytes() == b'{"version": 2}'
+    assert _db_rows(db)[1] == 3

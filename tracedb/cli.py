@@ -50,7 +50,7 @@ def _facts(st, a) -> int:
     st.sync()
     if a.warm:  # build the claims index ask reads (a timer runs this so ask never pays the cold build)
         t = time.time()
-        root = F.Path(F.sync(st, a.prefix, ttl=0)["root"])
+        root = F.Path(F.sync(st, a.prefix, ttl=0, warm=True)["root"])
         db = F.claims_db(root)
         print(json.dumps({"claims_db": str(db) if db else None, "seconds": round(time.time() - t, 2)}))
         return 0 if db else 2
