@@ -578,6 +578,41 @@ def measurement_excerpt(question, hits):
     return None
 
 
+def paired_measurements(question, claims):
+    """Find two cited measurements differing only in the requested integer setting and outcome."""
+    requests = list(re.finditer(r"\b([a-z]\w*)[ =]+(\d+)\s+(?:vs\.?|versus)\s+(\d+)(?![.\w])", question, re.I))
+    if len(requests) != 1 or not claims.get("required"):
+        return
+    request, = requests
+    name, left, right = request.groups()
+    if left.lstrip("0") == right.lstrip("0"):
+        return
+    groups = {}
+    for row in claims.get("rows", []):
+        if row["kind"] != "measure" or not row.get("src"):
+            continue
+        context, _, result = row["text"].rpartition(" = ")
+        outcome = re.fullmatch(r"\d+(?:\.\d+)? (\S+)", result)
+        if not outcome or not all(re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", context, re.I)
+                                  for t in claims["required"]):
+            continue
+        for setting in re.finditer(r"\b([a-z]\w*)=(\d+)(?![.\w])", context, re.I):
+            key, value = setting.groups()
+            if key.lower() != name.lower():
+                # Some measurements use a local 'k' after the named method.
+                method = context[:setting.start()].rstrip().rpartition(" ")[2]
+                if key != "k" or name.lower() not in {"top_k", "num_neighbors", "num_speculative_tokens"}:
+                    continue
+                if not method or not re.search(
+                        r"\b" + re.escape(method) + r"\s+\Z", question[:request.start()], re.I):
+                    continue
+            signature = (context[:setting.start(2)], context[setting.end():], outcome[1])
+            pair = groups.setdefault(signature, {})
+            pair.setdefault(value, row)
+            if left in pair and right in pair:
+                return pair[left], pair[right]
+
+
 def render(r: dict) -> str:
     L = [f"# ask: {r['question']}   (query: {r['query']}; {r['timing'].get('total')} s)"]
     if r["timing"].get("index_skipped_gens"):
@@ -607,6 +642,10 @@ def render(r: dict) -> str:
     if evidence:
         path, text = evidence
         L += ["", f"## matching excerpt ({path})", "", text]
+    pair = paired_measurements(r["question"], r.get("claims") or {})
+    if pair:
+        L += ["", "## paired measurements"]
+        L += [f"- {row['text']}  ({row['src']})" for row in pair]
     p = r.get("page")
     if p:
         L += ["", f"## best page: {p['id']}   (tracedb get {p['path']})", "", p["text"].rstrip()]
