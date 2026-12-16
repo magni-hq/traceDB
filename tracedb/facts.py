@@ -382,7 +382,7 @@ def _claims_db_locked(root: Path) -> Path | None:
     shas = json.loads(state.read_text()) if state.exists() else {}  # only the tables read: the manifest churns
     key = _claims_key(shas)
     db = root / ".claims.sqlite"
-    if db.exists() and _claims_current(db, key):
+    if _claims_current(db, key):
         return db
     for old in root.glob(".claims.*.tmp"):  # a build killed with its process (ask's leg is a daemon thread);
         try:                                  # a younger one is another process's build in flight
