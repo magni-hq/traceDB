@@ -796,3 +796,54 @@ def test_compact_pins_under_lock_and_encodes_outside(st, monkeypatch):
     monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: connect(*a, factory=Reader, **k))
     st.compact()
     assert events == [("select", 1), ("encode", 0)]
+
+
+def test_incremental_reader_defers_compaction(tmp_path, monkeypatch):
+    backend = LocalBackend(tmp_path / "bucket")
+    a = Store(backend, cache_dir=str(tmp_path / "a"), name="t")
+    b = Store(backend, cache_dir=str(tmp_path / "b"), name="t")
+    a.put([("x", b"x", None)])
+    b.sync()
+    a.put([("y", b"y", None)])
+    assert b.sync_incremental(lock_wait=0) == {"segments": 2, "new": 1}
+    assert b.read("y") == b"y"
+    a.compact()
+    a.put([("z", b"z", None)])
+    with monkeypatch.context() as m:
+        m.setattr(b, "_fetch_segments", lambda ids: pytest.fail("downloaded rebuild"))
+        m.setattr(b, "_touch_stamp", lambda: pytest.fail("marked fresh"))
+        assert b.sync_incremental(lock_wait=0) == {"segments": 2, "new": 0, "behind": 2}
+    assert b.locate("z") is None
+    assert b.sync() == {"segments": 2, "new": 2}
+    assert b.read("z") == b"z"
+    assert b.sync_incremental(lock_wait=1) == {"segments": 2, "new": 0}
+
+
+def test_incremental_reader_rechecks_plan_under_lock(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    st = Store(LocalBackend(tmp_path / "bucket"), cache_dir=str(tmp_path / "a"), name="t")
+    st.put([("x", b"x", None)])
+    plans = Mock(side_effect=[(False, ["x"]), (True, ["x"]), (True, ["x", "y"])])
+    monkeypatch.setattr(st, "_missing", plans)
+    monkeypatch.setattr(st, "_segment_ids", Mock(side_effect=[["x"], ["x", "y", "z"]]))
+    monkeypatch.setattr(st, "_fetch_segments", lambda ids: {})
+    monkeypatch.setattr(st, "_touch_stamp", lambda: pytest.fail("marked fresh"))
+    assert st.sync_incremental(lock_wait=0) == {"segments": 3, "new": 0, "behind": 2}
+    st.db.execute("BEGIN IMMEDIATE")
+    st.db.rollback()
+
+
+def test_incremental_reader_lock_contract(st, monkeypatch):
+    from unittest.mock import Mock
+    with pytest.raises(TypeError):
+        st.sync_incremental()
+    with pytest.raises(TypeError):
+        st._sync_locked(0, True)
+    with pytest.raises(TypeError):
+        st.sync_incremental(0)
+    assert st._sync_locked(lock_wait=0, defer_rebuild=True) == {"segments": 0, "new": 0}
+    result = {"segments": 3, "new": 0, "behind": 2}
+    run = Mock(return_value=result)
+    monkeypatch.setattr(st, "_sync_locked", run)
+    assert st.sync_incremental(lock_wait=1.25) is result
+    run.assert_called_once_with(1.25, defer_rebuild=True)
