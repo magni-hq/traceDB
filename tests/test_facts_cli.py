@@ -437,3 +437,22 @@ def test_recent_mirror_checks_manifest_even_at_commit_time(reader_modules, store
     # A table absent from discovery cannot be queried even when all files stat successfully.
     monkeypatch.setattr(facts, "tables", lambda root: [])
     assert facts.recent_mirror(st, "facts/", root) is False
+
+def test_recent_mirror_verifies_full_part_digest_in_both_directions(reader_modules, store):
+    import datetime
+    import hashlib
+    import shutil
+    facts = reader_modules[-1]
+    _, st = store
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    prefix = bytes(shutil.COPY_BUFSIZE)
+    variants = sorted((prefix + bytes([i]) for i in range(3)), key=lambda v: hashlib.sha256(v).digest())
+    st.put([("facts/_manifest.json", json.dumps({"generated": stamp}).encode(), {}),
+            ("facts/m/p=a/part.parquet", variants[1], {})])
+    facts.sync(st)
+    root = facts._root("facts/")
+    part = root / "m/p=a/part.parquet"
+    assert facts.recent_mirror(st, "facts/", root) is True
+    for raw in (variants[0], variants[2]):
+        part.write_bytes(raw)
+        assert facts.recent_mirror(st, "facts/", root) is False
