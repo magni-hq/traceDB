@@ -305,7 +305,7 @@ def test_recent_mirror_age(reader_modules, store, offset, valid, monkeypatch):
     assert facts.recent_mirror(st, "facts/", facts._root("facts/")) is valid
 
 
-@pytest.mark.parametrize("change", ["missing", "extra", "modified", "manifest", "catalog", "state", "invalid"])
+@pytest.mark.parametrize("change", ["missing", "extra", "modified", "equal_time", "recommit", "manifest", "catalog", "state", "invalid"])
 def test_recent_mirror_rejects_partial_publication(reader_modules, store, change):
     import datetime
     facts = reader_modules[-1]
@@ -325,6 +325,15 @@ def test_recent_mirror_rejects_partial_publication(reader_modules, store, change
         import time
         time.sleep(0.02)
         part.write_bytes(b"replacement")
+    elif change in ("equal_time", "recommit"):
+        import os
+        state = root / ".shas.json"
+        stamp = state.stat().st_mtime_ns
+        part.write_bytes(_parquet([{"k": "z", "v": 9.0}]))
+        if change == "equal_time":
+            os.utime(part, ns=(stamp, stamp))
+        else:
+            assert facts.sync(st)["fetched"] == 0
     elif change == "manifest":
         (root / "_manifest.json").write_bytes(manifest + b" ")
     elif change == "catalog":
