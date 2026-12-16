@@ -543,3 +543,20 @@ def test_stage_claims_nested_parts_and_invalid_path(tmp_path, facts_module, monk
     bad = {"measurements/../bad.parquet": b"bad"}
     with pytest.raises(ValueError, match="invalid claims input"):
         facts_module._stage_claims(stage, tmp_path, {"measurements/../bad.parquet": "sha"}, bad)
+
+
+def test_stage_claims_default_sync_waits_for_publisher(store, facts_module, monkeypatch):
+    import fcntl
+
+    modes = []
+    original = fcntl.flock
+
+    def record(lock, mode):
+        if Path(lock.name).name == ".lock":
+            modes.append(mode)
+        return original(lock, mode)
+
+    monkeypatch.setattr(fcntl, "flock", record)
+    facts_module.sync(store, warm=True)
+    facts_module.sync(store, wait=False)
+    assert modes == [fcntl.LOCK_EX, fcntl.LOCK_EX | fcntl.LOCK_NB]
