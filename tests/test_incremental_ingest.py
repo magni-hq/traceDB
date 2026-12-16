@@ -38,6 +38,7 @@ def test_changed_only(source, tmp_path, monkeypatch):
     os.utime(stamp, ns=(cutoff, cutoff))
     os.utime(newer, ns=(cutoff, cutoff + 1000000000))
     assert old.stat().st_ctime_ns < cutoff
+    monkeypatch.setattr(ingest, "walk", lambda src: [(src, name) for name in ("old.md", "same.md", "new.md")])
     store = Mock()
     store.put.return_value = {}
     monkeypatch.setattr(ingest, "open_store", lambda spec: store)
@@ -133,3 +134,73 @@ def test_full_and_read_failure(source, monkeypatch, capsys):
         ingest.main()
     assert store.close.call_count == 3
     assert store.put.call_count == 1
+
+
+def test_marker_precedence_and_arguments(source, tmp_path, monkeypatch):
+    stamp = tmp_path / "stamp"
+    stamp.touch()
+    monkeypatch.setenv("TRACEDB_INGEST_SINCE", str(stamp))
+    spy = Mock()
+    monkeypatch.setattr(ingest, "ingest", spy)
+    spec = f"{source}=target/"
+    for flags, expected in [([], stamp.stat().st_mtime_ns), (["--since", "-"], 0)]:
+        monkeypatch.setattr(sys, "argv", ["ingest", "--dry", spec, *flags])
+        ingest.main()
+        assert spy.call_args.args[:4] == ([spec], True, 128, expected)
+
+
+def test_publisher_boundaries_and_marker_failures(source, tmp_path):
+    root = Path(ingest.__file__).parent
+    script = root / "publish_changed.sh"
+    lock = tmp_path / re.search(r"\$HOME/([^ ]+/\.ingest\.lock)", script.read_text())[1]
+    state = tmp_path / ".local/state/ops-publish"
+    config = tmp_path / ".config/tracedb/env"
+    binaries = tmp_path / "tracedb-work/venv/bin"
+    folder = tmp_path / "tracedb-work/laptop/claude-projects"
+    for path in (state, lock.parent, config.parent, binaries, folder):
+        path.mkdir(parents=True)
+    config.touch()
+    stamp, full = state / "transcripts.stamp", state / "transcripts.full"
+    now = 2000000000
+
+    def stub(name, body):
+        exe = binaries / name
+        exe.write_text("#!/bin/bash\n" + body + "\n")
+        exe.chmod(0o700)
+
+    stub("date", f"echo {now}")
+    stub("python", 'echo "$TRACEDB_INGEST_SINCE"')
+
+    def run(age=1800, full_age=86400, failure=None, minimum=""):
+        for path, delta in [(stamp, age), (full, full_age)]:
+            path.unlink(missing_ok=True)
+            if delta is not None:
+                path.touch()
+                os.utime(path, (now - delta,) * 2)
+        env = dict(HOME=str(tmp_path), PATH=f"{binaries}:/usr/bin:/bin")
+        if minimum is not None:
+            env["TRANSCRIPT_MIN_AGE"] = minimum
+        if failure:
+            stub(failure, "exit 7")
+        proc = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=10)
+        if failure:
+            (binaries / failure).unlink()
+        assert proc.returncode == int(bool(failure)), (proc.stderr, proc.stdout)
+        return proc.stdout.splitlines()
+
+    assert "-" in run()
+    assert "transcripts: unchanged" in run(full_age=86399)
+    assert "deferred" in run(age=1799)[-1]
+    assert "-" in run(minimum=None)
+    assert "-" in run(age=-1, full_age=100)
+    assert "-" in run(age=None, full_age=100)
+    assert "-" in run(age=None, full_age=100, minimum=str(now))
+    assert "-" not in run(failure="mktemp")
+    assert "-" in run(full_age=None)
+    for command in ("mv", "touch"):
+        assert "transcripts: ingested" not in "\n".join(run(failure=command))
+    patterns = tmp_path / "patterns"
+    patterns.touch()
+    os.utime(patterns, (now, now))
+    config.write_text('TRACEDB_REDACT_PATTERNS="$HOME/patterns"\n')
+    assert "-" in run(full_age=100)
