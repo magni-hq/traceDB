@@ -60,3 +60,21 @@ def test_excerpt_three_matching_terms_and_unsupported_units():
         assert A.measurement_excerpt(f"{label} blue cache 5 seconds", [hit]) == ("results/x", hit["snippet"])
     for q in ("peak worker rate 52/s", "peak cache size 24 PiB"):
         assert A.measurement_excerpt(q, [{"path": "results/x", "snippet": q}]) is None
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2, 3, 4, 5])
+def test_rank_preserves_first_exact_measurement_at_cutoff(limit):
+    from unittest.mock import Mock
+
+    question = "peak worker throughput 120 MB/s"
+    paths = ["code/alpha/a", "code/beta/b", "code/gamma/c", "code/delta/d"]
+    ix = Mock()
+    ix.search.return_value = [
+        {"path": path, "cmd": "get", "snippet": question.replace("120", value)}
+        for path, value in zip(paths, ["1200", "121", "120", "120"])]
+    hits, _ = A._rank(question, None, ix, limit, {})
+    expected = {1: [paths[2]], 2: [paths[0], paths[2]]}.get(limit, paths[:limit])
+    assert [h["path"] for h in hits] == expected
+    ix.search.assert_called_once()
+    hits, _ = A._rank("peak worker throughput 15 MB/s", None, ix, limit, {})
+    assert [h["path"] for h in hits] == paths[:limit]
