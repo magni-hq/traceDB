@@ -663,3 +663,45 @@ def test_compact_shard_closes_writer_on_vacuum_failure(tmp_path):
     with pytest.raises(sqlite3.ProgrammingError):
         writer.c.execute("SELECT 1")
     assert list(work.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("flag,indexed,cover", [
+    ("1", True, True), ("1", False, False), (None, True, False),
+    ("0", True, False), ("01", True, False), (" 1", True, False), ("1 ", True, False),
+])
+def test_catalog_digest_cover(tmp_path, monkeypatch, flag, indexed, cover):
+    import sqlite3
+    from inspect import getmodule
+    from types import SimpleNamespace
+    ix = getmodule(update_index)
+    path = tmp_path / "catalog.sqlite"
+    db = sqlite3.connect(path)
+    try:
+        db.execute("CREATE TABLE entries(path TEXT PRIMARY KEY,sha TEXT) WITHOUT ROWID")
+        db.execute("CREATE INDEX entries_sha_old ON entries(sha)")
+        if indexed:
+            db.execute("CREATE INDEX entries_sha ON entries(sha)")
+        db.executemany("INSERT INTO entries VALUES (?,?)", [
+            ("z", "a"), ("a", "z"), ("b", "a"), ("", "d"),
+            (chr(0x10ffff), "q"), (ix.PREFIX_KEY + "manifest", "x")])
+        db.commit()
+    finally:
+        db.close()
+    if flag is None:
+        monkeypatch.delenv("INDEX_DIGEST_COVER", raising=False)
+    else:
+        monkeypatch.setenv("INDEX_DIGEST_COVER", flag)
+    statements = []
+    connect = sqlite3.connect
+
+    def record(*args, **kwargs):
+        reader = connect(*args, **kwargs)
+        reader.set_trace_callback(statements.append)
+        return reader
+
+    monkeypatch.setattr(sqlite3, "connect", record)
+    expected = ix.digest([("", "d"), ("a", "z"), ("b", "a"), ("z", "a")])
+    assert ix.catalog_digest(SimpleNamespace(dir=tmp_path)) == (expected, 4)
+    assert ("PRAGMA temp_store=MEMORY" in statements) is cover
+    assert any("INDEXED BY entries_sha " in sql for sql in statements) is cover
+    assert ("PRAGMA index_list(entries)" in statements) is (flag == "1")
