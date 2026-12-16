@@ -9,9 +9,10 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 CACHE = Path(os.environ.get("TRACEDB_FACTS_CACHE", "~/.cache/tracedb/facts")).expanduser()
@@ -22,17 +23,18 @@ def _root(prefix: str) -> Path:
     return CACHE / (re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix.strip("/")) or "_")
 
 
-def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True) -> dict:
+def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True, *, warm=False) -> dict:
     """Mirror <prefix> Parquet + manifest into the cache: fetch changed shas, drop files the store no longer has.
     ttl: a mirror synced less than ttl seconds ago is read as is (no catalog listing). wait=False: if another process
-    holds the lock, read the cache as is instead of queuing behind it (ask uses both; `tracedb facts` uses neither)."""
+    holds the lock, read the cache as is instead of queuing behind it (ask uses both options).
+    warm: build changed claims off to the side while ask can still read the current mirror."""
     root = _root(prefix)
     root.mkdir(parents=True, exist_ok=True)
     state_p = root / ".shas.json"
     as_is = {"root": str(root), "files": None, "fetched": 0, "removed": 0}
     if ttl is not None and state_p.exists() and time.time() - state_p.stat().st_mtime < ttl:
         return {**as_is, "skipped": "fresh"}
-    with open(root / ".lock", "w") as lk:
+    with open(root / ".lock", "w") as lk, ExitStack() as stack:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
@@ -42,16 +44,32 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
                 if e["path"].endswith((".parquet", ".json"))}
         need = [k for k, sha in want.items() if have.get(k) != sha or not (root / k).exists()]
         got = st.read_many([(prefix + k, 0, None) for k in need], max_bytes=MAX_BYTES) if need else {}
+        gone = [k for k in have if k not in want]
+        staged = None
+        if warm and (root / ".claims.sqlite").is_file() and any(
+                k.startswith(CLAIM_INPUTS) for k in need + gone):
+            changes = {p[len(prefix):]: data for (p, _, _), data in got.items()}
+            if set(changes) != set(need):
+                raise ValueError("missing claims input")
+            stage = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".warm-")))
+            staged = _stage_claims(stage, root, want, changes)
+            if staged is None:
+                raise RuntimeError("claims index unavailable during warm")
+            lock = stack.enter_context((root / ".claims.lock").open("a"))
+            fcntl.flock(lock, fcntl.LOCK_EX)
         for (path, _, _), data in got.items():
             dst = root / path[len(prefix):]
             dst.parent.mkdir(parents=True, exist_ok=True)
             tmp = dst.with_name(dst.name + ".tmp")
             tmp.write_bytes(data)
             os.replace(tmp, dst)
-        gone = [k for k in have if k not in want]
         for k in gone:
             (root / k).unlink(missing_ok=True)
-        state_p.write_text(json.dumps(want, sort_keys=True))
+        state_tmp = root / ".shas.json.tmp"
+        state_tmp.write_text(json.dumps(want, sort_keys=True))
+        os.replace(state_tmp, state_p)
+        if staged is not None:
+            os.replace(staged, root / ".claims.sqlite")
     return {"root": str(root), "files": len(want), "fetched": len(need), "removed": len(gone)}
 
 
@@ -233,6 +251,27 @@ def _run_text(r: dict) -> str:
     return " ".join(" ".join(text).split())
 
 
+CLAIM_INPUTS = ("levers/", "measurements/", "run_summaries/runs.parquet")
+
+
+def _stage_claims(stage, root, want, changes):
+    """Share unchanged immutable parts. A failed build leaves the serving mirror alone."""
+    for key in want:
+        if not key.startswith(CLAIM_INPUTS):
+            continue
+        if ".." in key.split("/"):
+            raise ValueError("invalid claims input")
+        dest = stage / key
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        data = changes.get(key)
+        if data is None:
+            os.link(root / key, dest)
+        else:
+            dest.write_bytes(data)
+    (stage / ".shas.json").write_text(json.dumps(want, sort_keys=True))
+    return claims_db(stage)
+
+
 def claims_db(root: Path) -> Path | None:
     """<root>/.claims.sqlite for the mirror as it is now (levers, measurements, run summaries); None without pyarrow or
     SQLite FTS5."""
@@ -251,8 +290,7 @@ def claims_db(root: Path) -> Path | None:
 def _claims_db_locked(root: Path) -> Path | None:
     state = root / ".shas.json"
     shas = json.loads(state.read_text()) if state.exists() else {}  # only the tables read: the manifest churns
-    key = "v3:" + hashlib.sha256(json.dumps(sorted((k, v) for k, v in shas.items() if k.startswith(
-        ("levers/", "measurements/", "run_summaries/runs.parquet")))).encode()).hexdigest()
+    key = "v3:" + hashlib.sha256(json.dumps(sorted((k, v) for k, v in shas.items() if k.startswith(CLAIM_INPUTS))).encode()).hexdigest()
     db = root / ".claims.sqlite"
     if db.exists():
         try:
