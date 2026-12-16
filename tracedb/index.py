@@ -150,7 +150,11 @@ class GenWriter:
         if os.path.exists(path):
             os.remove(path)
         self.path = path
-        self.c = sqlite3.connect(path, isolation_level=None)
+        # An empty filename requests a private SQLite temporary database.
+        # Set SQLITE_TMPDIR before launch to place spills on fast scratch.
+        # VACUUM INTO still stages the finished shard next to its destination.
+        source = "" if os.getenv("INDEX_TEMP_WRITER") == "1" else path
+        self.c = sqlite3.connect(source, isolation_level=None)
         self.c.execute("PRAGMA page_size=4096"); self.c.execute("PRAGMA journal_mode=OFF"); self.c.execute("PRAGMA synchronous=OFF")
         self.c.execute("PRAGMA cache_size=-262144")
         self.c.executescript(SCHEMA)
