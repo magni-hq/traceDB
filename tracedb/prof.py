@@ -761,16 +761,22 @@ def candidates(db, prefix: str, exclude: Iterable[str]) -> list[tuple[str, str, 
                   and not p.startswith(ex))
 
 
-def _read_journal(path: str) -> list[dict]:
+def _read_journal(path: str, *, repair=False) -> list[dict]:
     if not os.path.exists(path):
         return []
     out = []
-    with open(path) as f:
+    # Only the writer may repair the unterminated suffix. A retry must
+    # start on its own line, without altering any committed prefix bytes.
+    with open(path, "r+b" if repair else "rb") as f:
         for ln in f:
             try:
                 out.append(json.loads(ln))
             except ValueError:
-                pass  # a torn last line from an interrupted run: that file is simply redone
+                if repair and not ln.endswith(b"\n"):
+                    f.truncate(f.tell() - len(ln))
+                continue
+            if repair and not ln.endswith(b"\n"):
+                f.write(b"\n")
     return out
 
 
@@ -973,7 +979,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     os.makedirs(parts, exist_ok=True)
     os.makedirs(tmp, exist_ok=True)
     journal = os.path.join(parts, "journal.jsonl")
-    latest = {r["path"]: r for r in _read_journal(journal)}
+    latest = {r["path"]: r for r in _read_journal(journal, repair=True)}
     done = {p: r for p, r in latest.items() if r["status"] != "retired"}
     def record(r):
         done[r["path"]] = r
