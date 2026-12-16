@@ -265,8 +265,9 @@ class Store:
             # A local compactor may have published HEAD but not yet renamed
             # the catalog segments. This hint only affects prefetch. Recheck
             # under the write lock before trusting any of the cached rows.
-            pending = self._local_merge(ids) if plan[0] else None
-            blobs = self._fetch_segments(ids[1:] if pending else plan[1])
+            replacing, missing = plan
+            pending = replacing and self._local_merge(ids)
+            blobs = self._fetch_segments(ids[1:] if pending else missing)
             try:
                 self.db.begin_write(lock_wait)
             except sqlite3.OperationalError as e:
@@ -351,8 +352,9 @@ class Store:
         proof = self.db.execute("SELECT v FROM kv WHERE k='local_merge'").fetchone()
         if not proof:
             return False
-        have = [r[0] for r in self.db.execute("SELECT id FROM segs ORDER BY ord")]
-        return bool(have and proof[0] == json.dumps([ids[0], have]) and
+        (encoded,) = proof
+        have = [sid for sid, in self.db.execute("SELECT id FROM segs ORDER BY ord")]
+        return bool(have and encoded == json.dumps([ids[0], have]) and
                     self.db.execute("SELECT 1 FROM kv WHERE k='gone_sweep' AND v='1'").fetchone())
 
     def _missing(self, ids: list) -> "Optional[tuple[bool, list]]":
@@ -606,7 +608,7 @@ class Store:
                     self.sync(count=False)
                     etag, snap = self._head_etag, list(self._head_ids)
                     reader.execute("BEGIN")
-                    exact = [r[0] for r in reader.execute("SELECT id FROM segs ORDER BY ord")] == snap
+                    exact = [sid for sid, in reader.execute("SELECT id FROM segs ORDER BY ord")] == snap
                     cursor = reader.execute("SELECT path,sha,size,meta,exts FROM entries ORDER BY path")
                 count, seg = self._encode_catalog(cursor)
             finally:
