@@ -485,7 +485,8 @@ def test_request_alias_replay(store, tmp_path, bad_reason):
         assert (result["requests"], result["sources"]) == (1, 8)
         entries = prof._read_journal(str(journal))
         assert len(entries) == 10
-        by_path = {r["path"]: r for r in entries[8:]}
+        by_path = {r["path"]: r for r in entries[7:]}
+        assert by_path[items[4][0]]["sha"] == items[4][1]
         assert by_path[items[0][0]]["status"] == "ok"
         assert by_path[items[2][0]]["request_aliases"] is True
         table = pq.read_table(out / "requests.parquet")
@@ -1131,3 +1132,59 @@ def test_request_wall_replay(store, tmp_path):
         assert len(entries) == 4
         assert next(rec for rec in entries[2:] if rec["status"] == "skipped")["request_wall"] is True
         assert pq.read_table(out / "requests.parquet")["e2e_ms"].to_pylist() == [1500.]
+
+
+def test_request_revision_rebinds_alias_and_drops_orphan_parts(split_sample, monkeypatch):
+    st, run, out = split_sample
+    a, b, c = (f"traces/{name}/requests.jsonl" for name in "abc")
+    old, new, keep = (b'{"lat_s":%d,"output_tokens":8}\n' % n for n in (1, 2, 3))
+    st.put([(a, old, None), (b, old, None), (c, keep, None)])
+
+    def check(expected, **kwargs):
+        rows, _ = run(**kwargs)
+        data = pq.read_table(out / "requests.parquet").to_pylist()
+        assert sorted((r["src"], r["e2e_ms"]) for r in data) == sorted(expected.items())
+        return {r["path"]: r for r in rows}
+
+    assert check({a: 1000, c: 3000})[b]["reason"] == "duplicate of " + a
+    read = st.read_to_file
+    calls = []
+    def track(path, target):
+        calls.append(path)
+        return read(path, target)
+    monkeypatch.setattr(st, "read_to_file", track)
+    st.put([(a, new, None)])
+    assert set(check({c: 3000}, limit=0)) == {c}
+    rows = check({a: 2000, b: 1000, c: 3000})
+    assert sorted(calls) == [a, b]
+    assert rows[a]["sha"] == hashlib.sha256(new).hexdigest()
+    assert rows[b]["status"] == "ok"
+    calls.clear()
+    st.put([(b, new, None)])
+    assert check({a: 2000, c: 3000})[b]["reason"] == "duplicate of " + a
+    assert calls == []
+    st.put([(a, b'{"phase":"warmup"}\n', None)])
+    assert check({b: 2000, c: 3000})[a]["status"] == "skipped"
+    assert sorted(calls) == [a, b]
+    calls.clear()
+    check({b: 2000, c: 3000})
+    assert not calls
+
+
+def test_request_revision_excluded_owner_and_rollback(split_sample):
+    st, run, out = split_sample
+    a, b = "traces/a/requests.jsonl", "traces/b/requests.jsonl"
+    payload = b'{"ttft_ms":8,"output_tokens":2}\n'
+    st.put([(a, payload, None), (b, payload, None)])
+    def sources(**options):
+        rows, _ = run(**options)
+        return ([r["path"] for r in rows], pq.read_table(out / "requests.parquet")["src"].to_pylist())
+    assert sources() == ([a, b], [a])
+    assert sources(exclude=[a]) == ([b], [b])
+    assert sources() == ([a, b], [b])
+    assert sources(exclude=[a, b]) == ([], [])
+    assert sources() == ([a, b], [a])
+    st.put([(a, b'{"latency_ms":77}\n', None)])
+    assert sources(limit=0) == ([], [])
+    st.put([(a, payload, None)])
+    assert sources() == ([a, b], [a])
