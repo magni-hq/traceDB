@@ -257,6 +257,16 @@ def test_facts_busy_catalog_reads_fresh_mirror(reader_modules, store, tmp_path, 
     mirror = facts._root("facts/")
     state = mirror / ".shas.json"
     version = state.stat().st_ino
+    import fcntl
+    original = facts.recent_mirror
+
+    def verify_locked(st, prefix, path):
+        with (path / ".lock").open("a") as contender:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return original(st, prefix, path)
+
+    monkeypatch.setattr(facts, "recent_mirror", verify_locked)
     writer = stores.open_store(root, cache_dir=str(tmp_path / "other"))
     writer.put([("facts/m/p=c/part.parquet", _parquet([{"k": "c", "v": 3.0}]), {})])
     monkeypatch.setenv(pkg.upper() + "_READ_LOCK_WAIT", "0")
@@ -265,7 +275,9 @@ def test_facts_busy_catalog_reads_fresh_mirror(reader_modules, store, tmp_path, 
     try:
         db.execute("BEGIN IMMEDIATE")
         assert main(args) == 0
-        assert capfd.readouterr().out == expected == "k\na\nb\n"
+        output = capfd.readouterr()
+        assert "catalog busy, using cached publication within 10 minutes" in output.err
+        assert output.out == expected == "k\na\nb\n"
         assert state.stat().st_ino == version
     finally:
         db.close()
@@ -368,7 +380,10 @@ def test_recent_mirror_catalog_files(reader_modules, store):
     facts = reader_modules[-1]
     _, st = store
     st.put([("facts/ignore.txt", b"unused", {})])
-    entries = facts._catalog_files(st, "facts/")
+    from unittest.mock import patch
+    with patch.object(st, "ls", wraps=st.ls) as listing:
+        entries = facts._catalog_files(st, "facts/")
+        listing.assert_called_once_with("facts/", limit=1_000_000)
     assert set(entries) == {"_manifest.json", "m/p=a/part.parquet", "m/p=b/part.parquet"}
     for row in st.ls("facts/"):
         if row["path"] != "facts/ignore.txt":
@@ -384,3 +399,32 @@ def test_busy_catalog_schema_output(reader_modules, store, capfd, schema, sql):
     root = facts._root("facts/")
     assert cli._facts_output(facts, root, Namespace(schema=schema, sql=sql)) == 0
     assert json.loads(capfd.readouterr().out)["tables"]["m"]["rows"] == 2
+
+
+def test_recent_mirror_checks_manifest_even_at_commit_time(reader_modules, store, monkeypatch):
+    import datetime
+    import hashlib
+    import os
+    facts = reader_modules[-1]
+    _, st = store
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    variants = sorted((json.dumps({"generated": stamp, "revision": i}).encode() for i in range(3)),
+                      key=lambda raw: hashlib.sha256(raw).digest())
+    st.put([("facts/_manifest.json", variants[1], {})])
+    facts.sync(st)
+    root = facts._root("facts/")
+    committed = (root / ".shas.json").stat().st_mtime_ns
+    path = root / "_manifest.json"
+    for raw in variants:
+        path.write_bytes(raw)
+        os.utime(path, ns=(committed, committed))
+        if raw == variants[1]:
+            assert facts.recent_mirror(st, "facts/", root) is True
+        else:
+            assert facts.recent_mirror(st, "facts/", root) is False
+    path.write_bytes(variants[1])
+    os.utime(path, ns=(committed, committed))
+    assert facts.recent_mirror(st, "facts/", root) is True
+    # A table absent from discovery cannot be queried even when all files stat successfully.
+    monkeypatch.setattr(facts, "tables", lambda root: [])
+    assert facts.recent_mirror(st, "facts/", root) is False
