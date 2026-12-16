@@ -504,9 +504,12 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
     if man is None:
         return build_index(src, dest, prefixes, jobs, work)
     scope = tuple(man["scope"] or prefixes)
-    current, count = catalog_digest(src, scope)
-    if current == man["catalog_digest"]:
-        return {"mode": "noop", "entries": count, "gens": len(man["gens"])}
+    # On frequently changing stores, skip the preliminary checksum scan.
+    # This loads metadata even for an unchanged index, so keep it opt-in.
+    if os.getenv("INDEX_SINGLE_PASS") != "1":
+        current, count = catalog_digest(src, scope)
+        if current == man["catalog_digest"]:
+            return {"mode": "noop", "entries": count, "gens": len(man["gens"])}
     # A writer can commit between reads. Publish the digest of the rows actually used.
     rows = catalog_rows(src, scope)
     cd = digest(rows)
