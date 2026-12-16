@@ -274,12 +274,20 @@ def test_facts_busy_catalog_reads_fresh_mirror(reader_modules, store, tmp_path, 
     assert capfd.readouterr().out == expected + "c\n"
 
 
-@pytest.mark.parametrize("offset,valid", [(0, True), (580, True), (601, False), (-60, False)])
-def test_recent_mirror_age(reader_modules, store, offset, valid):
+@pytest.mark.parametrize("offset,valid", [(0, True), (600, True), (601, False), (-60, False)])
+def test_recent_mirror_age(reader_modules, store, offset, valid, monkeypatch):
     import datetime
     facts = reader_modules[-1]
     _, st = store
-    when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=offset)
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    class Frozen(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(datetime, "datetime", Frozen)
+    when = now - datetime.timedelta(seconds=offset)
     st.put([("facts/_manifest.json", json.dumps({"generated": when.isoformat()}).encode(), {})])
     facts.sync(st)
     assert facts.recent_mirror(st, "facts/", facts._root("facts/")) is valid
@@ -314,7 +322,7 @@ def test_recent_mirror_rejects_partial_publication(reader_modules, store, change
     else:
         st.put([("facts/_manifest.json", b'{"generated":null}', {})])
         facts.sync(st)
-    assert not facts.recent_mirror(st, "facts/", root)
+    assert facts.recent_mirror(st, "facts/", root) is False
 
 
 def test_recent_mirror_accepts_unchanged_staged_links(reader_modules, store):
@@ -354,3 +362,25 @@ def test_facts_busy_catalog_waits_for_stale_and_warm(reader_modules, store, monk
     with pytest.raises(RuntimeError, match="full sync"):
         cli._facts(st, args)
     assert calls == [None]
+
+
+def test_recent_mirror_catalog_files(reader_modules, store):
+    facts = reader_modules[-1]
+    _, st = store
+    st.put([("facts/ignore.txt", b"unused", {})])
+    entries = facts._catalog_files(st, "facts/")
+    assert set(entries) == {"_manifest.json", "m/p=a/part.parquet", "m/p=b/part.parquet"}
+    for row in st.ls("facts/"):
+        if row["path"] != "facts/ignore.txt":
+            assert entries[row["path"].removeprefix("facts/")] == row["sha"]
+
+
+@pytest.mark.parametrize("schema,sql", [(True, "SELECT 1"), (False, None)])
+def test_busy_catalog_schema_output(reader_modules, store, capfd, schema, sql):
+    from argparse import Namespace
+    _, cli, _, facts = reader_modules
+    _, st = store
+    facts.sync(st)
+    root = facts._root("facts/")
+    assert cli._facts_output(facts, root, Namespace(schema=schema, sql=sql)) == 0
+    assert json.loads(capfd.readouterr().out)["tables"]["m"]["rows"] == 2
