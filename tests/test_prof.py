@@ -1157,6 +1157,10 @@ def test_request_revision_rebinds_alias_and_drops_orphan_parts(split_sample, mon
     st.put([(a, new, None)])
     journal = out / "_parts/journal.jsonl"
     checkpoint = journal.read_bytes()
+    alias = next(r for r in prof._read_journal(str(journal)) if r["path"] == b)
+    assert alias == dict(path=b, kind="requests", status="skipped", reason="duplicate of " + a,
+                         sha=hashlib.sha256(old).hexdigest(), size=len(old), seconds=0.0,
+                         rows_out=0, rows_dropped=0)
     assert set(check({c: 3000}, limit=0)) == {c}
     assert journal.read_bytes().startswith(checkpoint)
     retired = [json.loads(line) for line in journal.read_bytes()[len(checkpoint):].splitlines()]
@@ -1258,10 +1262,12 @@ def test_request_revision_orphan_scope(tmp_path):
             for p in ("orphan", "torch", "error", "skip", "alias", "owner")}
     done["torch"]["kind"] = "torch"
     done["error"]["status"] = "error"
+    done["unknown"] = dict(path="unknown", kind="requests", status="skipped", sha="abc")
+    done["null"] = dict(done["unknown"], path="null", reason=None)
     done["skip"]["reason"] = "no metrics"
     done["alias"]["reason"] = "duplicate of owner"
     done["owner"].update(status="ok", reason=None)
     live = [(p, "abc", 42) for p in done]
     prof._invalidate_requests(done, live, journal)
-    assert set(done) == {"torch", "error", "skip", "owner", "alias"}
+    assert set(done) == {"torch", "error", "skip", "owner", "alias", "unknown", "null"}
     assert json.loads(journal.read_bytes())["path"] == "orphan"
