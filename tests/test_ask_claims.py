@@ -575,3 +575,62 @@ def test_stage_claims_default_sync_waits_for_publisher(store, facts_module, monk
     facts_module.sync(store, warm=True)
     facts_module.sync(store, wait=False)
     assert modes == [fcntl.LOCK_EX, fcntl.LOCK_EX | fcntl.LOCK_NB]
+
+
+def test_stage_claims_large_writes_outside_lock(store, facts_module, monkeypatch):
+    import fcntl
+
+    facts = facts_module
+    root = _root(store)
+    old = facts.claims(root, "zeta-9b")
+    assert old
+    part = "measurements/part.parquet"
+    extra = "prof/session/requests.parquet"
+    changes = {part: _parquet([_m(value=42)]), extra: b"large payload"}
+    store.put([("facts/" + key, data, {}) for key, data in changes.items()])
+    write = Path.write_bytes
+    seen = []
+
+    def check(path, data):
+        if data in changes.values():
+            with (root / ".claims.lock").open("a") as other:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert facts.claims(root, "zeta-9b") == old
+            assert not (root / extra).exists()
+            seen.append(data)
+        return write(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", check)
+    assert facts.sync(store, warm=True)["fetched"] == 2
+    assert sorted(seen) == sorted(changes.values())
+    for key, data in changes.items():
+        assert (root / key).read_bytes() == data
+    assert not list(root.glob(".warm-*"))
+
+
+def test_stage_claims_unrelated_write_failure(store, facts_module, monkeypatch):
+    root = _root(store)
+    db = facts_module.claims_db(root)
+    before = {p: p.read_bytes() for p in (root / ".shas.json", db, root / "measurements/part.parquet")}
+    store.put([("facts/measurements/part.parquet", _parquet([_m(value=42)]), {}),
+               ("facts/prof/requests.parquet", b"payload", {})])
+    write = Path.write_bytes
+
+    def fail(path, data):
+        if data == b"payload":
+            raise OSError("out of space")
+        return write(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", fail)
+    with pytest.raises(OSError, match="out of space"):
+        facts_module.sync(store, warm=True)
+    assert all(p.read_bytes() == old for p, old in before.items())
+    assert not (root / "prof/requests.parquet").exists()
+    assert not list(root.glob(".warm-*"))
+
+
+def test_stage_claims_reject_absolute_part(tmp_path, facts_module):
+    part = str(tmp_path / "unexpected.json")
+    with pytest.raises(ValueError, match="invalid claims input"):
+        facts_module._stage_claims(tmp_path / "stage", tmp_path, {part: "sha"}, {part: b"{}"})
+    assert not Path(part).exists()
