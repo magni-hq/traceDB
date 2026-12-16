@@ -452,6 +452,12 @@ def test_tiered_merge_folds_only_the_tail(tmp_path):
     assert update_index(st, st, jobs=1, work=work)["mode"] == "noop"
 
 
+def test_sharded_first_fold_empty():
+    from inspect import getmodule
+    size = getmodule(merge_deltas)._first_fold_size([])
+    assert size == 0
+
+
 @pytest.mark.parametrize("flag", ["1", "0", None])
 def test_tiered_parallel_fold_survives_updates(tmp_path, monkeypatch, flag):
     import sys
