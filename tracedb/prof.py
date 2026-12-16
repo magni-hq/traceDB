@@ -956,14 +956,13 @@ def _invalidate_requests(done, ordinary, journal):
         return
     # An alias must be parsed under its own path if its original owner changed.
     links = {"duplicate of " + path for path in stale}
-    for path, row in list(done.items()):
-        if path in stale or row.get("reason") in links:
-            del done[path]
-    # A bounded or interrupted pass must not resurrect a retired owner on rollback.
-    with open(journal + ".tmp", "w") as stream:
-        for row in done.values():
-            stream.write(json.dumps(row) + "\n")
-    os.replace(journal + ".tmp", journal)
+    # Retire links before owners so an interrupted pass can repeat the cleanup.
+    # Keep the exact journal prefix for consumers with durable checkpoints.
+    aliases = {p for p, r in done.items() if r.get("reason") in links}
+    with open(journal, "a") as stream:
+        for path in sorted(aliases) + sorted(stale - aliases):
+            row = done.pop(path)
+            stream.write(json.dumps(dict(row, status="retired")) + "\n")
 
 
 def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterable[str] = (),
@@ -974,7 +973,8 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     os.makedirs(parts, exist_ok=True)
     os.makedirs(tmp, exist_ok=True)
     journal = os.path.join(parts, "journal.jsonl")
-    done = {r["path"]: r for r in _read_journal(journal)}
+    latest = {r["path"]: r for r in _read_journal(journal)}
+    done = {p: r for p, r in latest.items() if r["status"] != "retired"}
     def record(r):
         done[r["path"]] = r
         with open(journal, "a") as f:

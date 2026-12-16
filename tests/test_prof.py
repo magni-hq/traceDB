@@ -484,8 +484,9 @@ def test_request_alias_replay(store, tmp_path, bad_reason):
         result = prof.run(store, str(out), prefix=prefix, jobs=1)
         assert (result["requests"], result["sources"]) == (1, 8)
         entries = prof._read_journal(str(journal))
-        assert len(entries) == 10
-        by_path = {r["path"]: r for r in entries[7:]}
+        assert len(entries) == 12
+        assert entries[8]["status"] == "retired"
+        by_path = {r["path"]: r for r in entries[9:]}
         assert by_path[items[4][0]]["sha"] == items[4][1]
         assert by_path[items[0][0]]["status"] == "ok"
         assert by_path[items[2][0]]["request_aliases"] is True
@@ -1154,7 +1155,12 @@ def test_request_revision_rebinds_alias_and_drops_orphan_parts(split_sample, mon
         return read(path, target)
     monkeypatch.setattr(st, "read_to_file", track)
     st.put([(a, new, None)])
+    journal = out / "_parts/journal.jsonl"
+    checkpoint = journal.read_bytes()
     assert set(check({c: 3000}, limit=0)) == {c}
+    assert journal.read_bytes().startswith(checkpoint)
+    retired = [json.loads(line) for line in journal.read_bytes()[len(checkpoint):].splitlines()]
+    assert [(r["path"], r["status"]) for r in retired] == [(b, "retired"), (a, "retired")]
     rows = check({a: 2000, b: 1000, c: 3000})
     assert sorted(calls) == [a, b]
     assert rows[a]["sha"] == hashlib.sha256(new).hexdigest()
@@ -1167,8 +1173,10 @@ def test_request_revision_rebinds_alias_and_drops_orphan_parts(split_sample, mon
     assert check({b: 2000, c: 3000})[a]["status"] == "skipped"
     assert sorted(calls) == [a, b]
     calls.clear()
+    checkpoint = journal.read_bytes()
     check({b: 2000, c: 3000})
     assert not calls
+    assert journal.read_bytes() == checkpoint
 
 
 def test_request_revision_excluded_owner_and_rollback(split_sample):
