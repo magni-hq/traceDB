@@ -154,7 +154,15 @@ def guard(st, root, items, files):
     return keep, last, sp, conflicts
 
 
-def publish_root(root: str, dry_run: bool):
+def sync_catalog(st, incremental):
+    if incremental:
+        if st.sync_incremental(lock_wait=5).get("behind"):
+            sys.exit("catalog busy or compacted, retry next run")
+    else:
+        st.sync()
+
+
+def publish_root(root: str, dry_run: bool, incremental=False):
     src, pattern, words = SOURCES[root]
     pages = sorted(p for p in src.glob(pattern) if p.name != "MEMORY.md")  # MEMORY.md is the index, not a memory
     if not pages:
@@ -169,7 +177,7 @@ def publish_root(root: str, dry_run: bool):
     from ontolagni.build import build
     from ontolagni.publish import publish
     st = open_store(STORE)
-    st.sync()
+    sync_catalog(st, incremental)
     items = store_form(st, items)
     items, last, state_file, conflicts = guard(st, root, items, pages)
     items, refused = gate(items)
@@ -202,12 +210,19 @@ def publish_root(root: str, dry_run: bool):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", choices=[*SOURCES, "all"], default="ops")
-    ap.add_argument("--dry-run", action="store_true")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--sync-only", action="store_true", help="refresh the catalog before taking the ingest lock")
+    mode.add_argument("--incremental", action="store_true", help="defer if the initial catalog check needs a rebuild")
     a = ap.parse_args()
     if not STORE or not DSTS:
         sys.exit("set TRACEDB_STORE and ONTOLOGY_DESTS (. ~/.config/tracedb/env)")
+    if a.sync_only:
+        from tracedb.store import open_store
+        sync_catalog(open_store(STORE), False)
+        return
     for root in (SOURCES if a.root == "all" else [a.root]):
-        publish_root(root, a.dry_run)
+        publish_root(root, a.dry_run, a.incremental)
 
 
 if __name__ == "__main__":

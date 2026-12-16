@@ -24,7 +24,12 @@ for root in ops memory; do
   # changes the digest too, so it costs one extra (idempotent) publish, never a missed one.
   dig="$dig-$(served "$root")"
   if [ "$dig" = "$(cat "$STATE/$root.digest" 2>/dev/null)" ]; then echo "$root: unchanged"; continue; fi
-  out=$(flock -w 3500 $HOME/pb-intel/.ingest.lock timeout -k 30 900 $PY "$TOOL" --root "$root" 2>&1); st=$?
+  # A compaction can require a full catalog scan. Do that outside the shared
+  # lock, then check again inside before resolving conflicts or publishing.
+  if ! timeout -k 30 900 "$PY" "$TOOL" --sync-only; then
+    echo "$root: sync failed"; rc=1; continue
+  fi
+  out=$(flock -w 3500 $HOME/pb-intel/.ingest.lock timeout -k 30 900 $PY "$TOOL" --root "$root" --incremental 2>&1); st=$?
   printf '%s\n' "$out" | awk '/CONFLICT/ || !/README\.md: /'  # per-page lines stay quiet; a CONFLICT line stays visible
   if [ $st = 0 ]; then
     # the local half as read before the publish (an edit made meanwhile, or a page the guard pulled, makes the next
