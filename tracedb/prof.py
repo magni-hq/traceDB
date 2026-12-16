@@ -953,13 +953,21 @@ def _split_profiles(store, manifest, done, parts, tmp, record, limit):
     return ordinary, active, limit, current
 
 
+def _owns_content(row):
+    """Keep read failures for diagnostics, never as the source of a duplicate."""
+    if row["status"] == "error":
+        return False
+    return not (row["status"] == "skipped" and (row.get("reason") or "").startswith("duplicate of"))
+
+
 def _invalidate_requests(done, ordinary, journal):
     """Forget obsolete owners before reusing their SHA-keyed parts for a different source."""
     live = {path: sha for path, sha, _ in ordinary}
     stale = {path for path, row in done.items() if row["kind"] == "requests"
              and live.get(path, row["sha"] if row["status"] == "error" else None) != row["sha"]}
     # Older bounded passes could journal an alias before processing its owner.
-    owners = {("duplicate of " + p, r["sha"]) for p, r in done.items() if p not in stale}
+    owners = {("duplicate of " + p, r["sha"]) for p, r in done.items()
+              if p not in stale and _owns_content(r)}
     aliases = {p for p, r in done.items() if r["kind"] == "requests" and r["status"] == "skipped"
                and (r.get("reason") or "").startswith("duplicate of ")
                and (r["reason"], r["sha"]) not in owners}
@@ -991,8 +999,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     ordinary, split_files, limit, current = _split_profiles(store, manifest, done, parts, tmp, record, limit)
     _invalidate_requests(done, ordinary, journal)
     individual = (r for r in done.values() if "split" not in r)
-    seen_sha = {r["sha"]: r["path"] for r in individual if r.get("status") != "skipped"
-                or not str(r.get("reason", "")).startswith("duplicate of")}
+    seen_sha = {r["sha"]: r["path"] for r in individual if _owns_content(r)}
     todo, aliases = [], []
     for path, sha, size in ordinary:
         prior = done.get(path)
@@ -1034,7 +1041,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     # A bounded run may leave an owner for the next pass. Never commit a
     # duplicate link until its owner has a durable journal entry.
     for path, sha, size, owner in aliases:
-        if done.get(owner):
+        if owner in done and _owns_content(done[owner]):
             record({"path": path, "kind": kind_of(path), "status": "skipped",
                     "reason": "duplicate of " + owner, "rows_out": 0, "rows_dropped": 0,
                     "sha": sha, "size": size, "seconds": 0.0})
