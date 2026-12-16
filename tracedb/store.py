@@ -533,16 +533,33 @@ class Store:
         finally:
             claim.close()
 
+    def _encode_catalog(self, cursor):
+        """Stream sorted catalog rows into the same newline-delimited segment format."""
+        encoder = zlib.compressobj(1)
+        compressed = bytearray()
+        count = 0
+        for path, sha, size, meta, exts in cursor:
+            row = self._wire_row({"p": path, "h": sha, "n": size, "m": json.loads(meta), "e": json.loads(exts)})
+            line = json.dumps(row, separators=(",", ":")).encode()
+            compressed.extend(encoder.compress(b"\n" + line if count else line))
+            count += 1
+        compressed.extend(encoder.flush())
+        return count, bytes(compressed)
+
     def _compact(self, retries: int) -> dict:
         t0, attempt = time.monotonic(), 0
         while True:
-            with self._lock:
-                self.sync(count=False)
-                etag, snap = self._head_etag, list(self._head_ids)
-                rows = []
-                for r in self.db.execute("SELECT path,sha,size,meta,exts FROM entries ORDER BY path"):
-                    rows.append({"p": r[0], "h": r[1], "n": r[2], "m": json.loads(r[3]), "e": json.loads(r[4])})
-            seg = zlib.compress("\n".join(json.dumps(self._wire_row(r), separators=(",", ":")) for r in rows).encode(), 1)
+            # Pin one WAL snapshot before releasing the store lock. A private
+            # cursor avoids both shared-connection races and _DB's fetchall.
+            reader = sqlite3.connect(os.path.join(self.dir, "catalog.sqlite"))
+            try:
+                with self._lock:
+                    self.sync(count=False)
+                    etag, snap = self._head_etag, list(self._head_ids)
+                    cursor = reader.execute("SELECT path,sha,size,meta,exts FROM entries ORDER BY path")
+                count, seg = self._encode_catalog(cursor)
+            finally:
+                reader.close()
             sid = _sha(seg)
             self.b.put_if_absent(f"segments/{sid}.seg", seg)
             tail: Optional[list] = []
@@ -561,7 +578,7 @@ class Store:
                 break
         self._adopt_merge(sid, snap, tail)
         self.sync(count=False)
-        return {"entries": len(rows), "segment": sid, "spliced": len(tail)}
+        return {"entries": count, "segment": sid, "spliced": len(tail)}
 
     def _adopt_merge(self, sid: str, snap: list, tail: list) -> bool:
         """The merged segment holds the rows this catalog held for snap, so a catalog still on snap (plus any of the

@@ -685,3 +685,60 @@ def test_begin_write_uses_exact_milliseconds_and_restores_original(st):
     finally:
         st.db._c.set_trace_callback(None)
         st.db.rollback()
+
+
+def test_compact_stream_wire_and_empty(st):
+    import zlib
+    extent = {"k": "pack", "o": 10, "c": 11, "b": [1], "x": 2, "r": 4}
+    rows = [("a/é", "one", 4, '{"a":"b"}', json.dumps([extent])),
+            ("b", "two", 8, '{}', json.dumps([extent, extent]))]
+    flat = dict(p="a/é", h="one", n=4, k="pack", o=10, c=11, b=[1], x=2, m={"a": "b"})
+    multi = dict(p="b", h="two", n=8, e=[extent, extent], m={})
+    for size in (0, 1, 2):
+        expected = b"\n".join(json.dumps(r, separators=(",", ":")).encode()
+                              for r in [flat, multi][:size])
+        count, blob = st._encode_catalog(iter(rows[:size]))
+        assert count == size
+        assert type(blob) is bytes
+        assert blob == zlib.compress(expected, 1)
+
+
+def test_compact_stream_snapshot(st, monkeypatch):
+    import sqlite3
+    import zlib
+    st.put([("z", b"old", None), ("a", b"a", None)])
+    encode = st._encode_catalog
+    cursors = []
+
+    def append_after_snapshot(cursor):
+        assert isinstance(cursor, sqlite3.Cursor)
+        cursors.append(cursor)
+        st.put([("z", b"new", None), ("x", b"x", None)], compact=False)
+        return encode(cursor)
+
+    monkeypatch.setattr(st, "_encode_catalog", append_after_snapshot)
+    result = st.compact()
+    assert result["entries"] == 2 and result["spliced"] == 1
+    data = zlib.decompress(st.b.get("segments/" + result["segment"] + ".seg"))
+    assert [json.loads(line)["p"] for line in data.splitlines()] == ["a", "z"]
+    with pytest.raises(sqlite3.ProgrammingError):
+        cursors[0].connection.execute("SELECT 1")
+    assert st.read("z") == b"new" and st.read("x") == b"x"
+
+
+def test_compact_stream_failure_closes_snapshot(st, monkeypatch):
+    import sqlite3
+    st.put([("a", b"a", None)])
+    before = st.b.get_head()
+    readers = []
+
+    def fail(cursor):
+        readers.append(cursor.connection)
+        raise ValueError("encoding failed")
+
+    monkeypatch.setattr(st, "_encode_catalog", fail)
+    with pytest.raises(ValueError, match="encoding failed"):
+        st.compact()
+    assert st.b.get_head() == before
+    with pytest.raises(sqlite3.ProgrammingError):
+        readers[0].execute("SELECT 1")
