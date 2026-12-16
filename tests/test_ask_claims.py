@@ -441,6 +441,76 @@ def test_stage_claims_live_reads_and_reuse(store, monkeypatch, facts_module):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("stop", [".shas.json", ".claims.sqlite"])
+@pytest.mark.parametrize("ordinary_retry", [False, True])
+def test_interrupted_sync_warm_retry(store, monkeypatch, facts_module, stop, ordinary_retry):
+    facts = facts_module
+    root = _root(store)
+    db = facts.claims_db(root)
+    old = _db_rows(db)
+    store.put([("facts/measurements/part.parquet", _parquet([_m(model="Kappa-1B", model_family="kappa")]), {})])
+    replace = facts.os.replace
+
+    def interrupt(src, dst):
+        if dst == root / stop:
+            raise InterruptedError
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(facts.os, "replace", interrupt)
+        with pytest.raises(InterruptedError):
+            facts.sync(store, warm=True)
+    assert _db_rows(db) == old
+    if ordinary_retry:
+        assert facts.sync(store)["fetched"] == 0
+    assert facts.sync(store, warm=True)["fetched"] == 0
+    key, _, terms = _db_rows(db)
+    assert key != old[0] and "kappa" in terms
+    assert not (root / ".pending").exists()
+    inode = db.stat().st_ino
+    assert facts.claims_db(root).stat().st_ino == inode
+
+
+def test_interrupted_sync_unreadable_claims_meta(store, facts_module):
+    facts = facts_module
+    root = _root(store)
+    db = facts.claims_db(root)
+    before = _db_rows(db)
+    assert facts._claims_current(db, before[0])
+    assert not facts._claims_current(db, "old")
+    db.write_bytes(b"not a claims database")
+    assert facts._claims_current(db, before[0]) is False
+    assert facts.sync(store, warm=True)["fetched"] == 0
+    assert _db_rows(db) == before
+
+
+def test_interrupted_sync_staging_scope(store, facts_module):
+    facts = facts_module
+    root = _root(store)
+    part = root / "measurements/part.parquet"
+    db = root / ".claims.sqlite"
+    part.unlink()
+    assert facts.sync(store, warm=True)["fetched"] == 1
+    assert not db.exists()
+    facts.claims_db(root)
+    inode = db.stat().st_ino
+    assert facts.sync(store, warm=True)["fetched"] == 0
+    assert db.stat().st_ino == inode
+    part.unlink()
+    assert facts.sync(store)["fetched"] == 1
+    assert db.stat().st_ino == inode
+    part.unlink()
+    assert facts.sync(store, warm=True)["fetched"] == 1
+    assert db.stat().st_ino != inode
+
+
+def test_interrupted_sync_claims_key(facts_module):
+    key = facts_module._claims_key
+    assert key({"levers/a": "a"}) != key({})
+    assert key({"other/b": "b"}) == key({})
+    assert key({"measurements/b": "b", "levers/a": "a"}) == key({"levers/a": "a", "measurements/b": "b"})
+
+
 def test_stage_claims_failure_keeps_prior_mirror(store, monkeypatch, facts_module):
     facts = facts_module
     root = _root(store)
