@@ -599,3 +599,15 @@ def test_get_manifest_busy_catalog(reader_modules, store, tmp_path, monkeypatch,
         db.execute("BEGIN IMMEDIATE")
         assert main(["--store", root, "get", path, *options]) == 0
         assert capfdbinary.readouterr().out == (b"2" if options else b"222")
+
+
+@pytest.mark.parametrize("outcome", [None, {"segments": 1, "new": 0}])
+def test_get_manifest_busy_catalog_no_retry_on_cache_hit(reader_modules, store, monkeypatch, capfdbinary, outcome):
+    _, _, stores, _ = reader_modules
+    root, reader = store
+    path = "facts/_manifest.json"
+    expected = reader.read(path)
+    monkeypatch.setattr(stores.Store, "sync_if_stale", lambda self: outcome)
+    monkeypatch.setattr(stores.Store, "sync", lambda self: pytest.fail("redundant sync"))
+    assert main(["--store", root, "get", path]) == 0
+    assert capfdbinary.readouterr().out == expected
