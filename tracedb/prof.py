@@ -1041,7 +1041,8 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     # A bounded run may leave an owner for the next pass. Never commit a
     # duplicate link until its owner has a durable journal entry.
     for path, sha, size, owner in aliases:
-        if owner in done and _owns_content(done[owner]):
+        entry = done.get(owner)
+        if entry and _owns_content(entry):
             record({"path": path, "kind": kind_of(path), "status": "skipped",
                     "reason": "duplicate of " + owner, "rows_out": 0, "rows_dropped": 0,
                     "sha": sha, "size": size, "seconds": 0.0})
