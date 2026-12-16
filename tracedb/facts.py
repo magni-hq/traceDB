@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -46,14 +47,15 @@ def recent_mirror(st, prefix, root):
             return False
         files = {str(p.relative_to(root)) for table in tables(root)
                  for p in (root / table).rglob("*.parquet")}
-        if files != {k for k in known if k.endswith(".parquet")}:
+        expected = {k for k in known if k.endswith(".parquet")}
+        if files != expected:
             return False
         # A killed writer can replace a part before committing state. Even a
         # later no-op sync can then stamp the old inventory over mixed data.
-        for key in files:
+        for key in expected:
             digest = hashlib.sha256()
             with (root / key).open("rb") as part:
-                while block := part.read(1 << 20):
+                while block := part.read(shutil.COPY_BUFSIZE):
                     digest.update(block)
             if digest.hexdigest() != known[key]:
                 return False
