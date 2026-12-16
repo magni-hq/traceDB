@@ -248,13 +248,20 @@ class Store:
             res["entries"] = self.count()
         return res
 
-    def _sync_locked(self, lock_wait: Optional[float]) -> dict:
+    def sync_incremental(self, *, lock_wait: float) -> dict:
+        """Apply deltas only. A positive behind count requires a separate full sync
+        before the caller can certify freshness. Never stamp a deferred rebuild."""
+        return self._sync_locked(lock_wait, defer_rebuild=True)
+
+    def _sync_locked(self, lock_wait: Optional[float], *, defer_rebuild: bool = False) -> dict:
         with self._lock:
             ids = self._segment_ids()
             plan = self._missing(ids)
             if plan is None:
                 self._touch_stamp()
                 return {"segments": len(ids), "new": 0}
+            if defer_rebuild and plan[0]:
+                return {"segments": len(ids), "new": 0, "behind": len(plan[1])}
             blobs = self._fetch_segments(plan[1])
             try:
                 self.db.begin_write(lock_wait)
@@ -277,6 +284,10 @@ class Store:
                     ids = self._segment_ids()
                     plan = self._missing(ids)
                 rebuild, new = plan or (False, [])
+                if rebuild and defer_rebuild:
+                    # Another process may have changed the local catalog during the fetch.
+                    self.db.rollback()
+                    return {"segments": len(ids), "new": 0, "behind": len(new)}
                 known = None
                 if rebuild:
                     # HEAD is only appended to or compacted, and a compaction keeps every path but deleted ones, so the
