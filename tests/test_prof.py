@@ -1087,6 +1087,9 @@ def test_request_wall():
     assert prof.norm_request(dict(row, discarded_warmup="private"))["extra"] is None
     assert prof.norm_request(dict(row, error="failed"))["ok"] is False
     assert prof.norm_request(dict(row, wall_s=0))["e2e_ms"] == 0
+    usage = dict(prompt_tokens=3, completion_tokens=2, cached=0)
+    assert prof.norm_request(dict(lat_s=1, usage=usage, a=2, b=3))["extra"] == '{"a":2,"b":3,"usage":{"cached":0}}'
+    assert prof.norm_request(dict(lat_s=1, usage={"prompt_tokens": 1}))["extra"] is None
     assert prof.norm_request(dict(wall_s=1)) is None
     for bad in (None, True, -1, float("nan"), float("inf"), 1e308):
         assert prof.norm_request(dict(row, wall_s=bad)) is None
@@ -1109,5 +1112,7 @@ def test_request_wall_replay(store, tmp_path):
                                for p, h, _ in prof.candidates(store.db, prefix, [])))
     for _ in range(2):
         assert prof.run(store, str(out), prefix=prefix, jobs=1)["requests"] == 1
-        assert len(prof._read_journal(str(journal))) == 4
+        entries = prof._read_journal(str(journal))
+        assert len(entries) == 4
+        assert next(rec for rec in entries[2:] if rec["status"] == "skipped")["request_wall"] is True
         assert pq.read_table(out / "requests.parquet")["e2e_ms"].to_pylist() == [1500.]
