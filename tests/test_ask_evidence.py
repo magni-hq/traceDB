@@ -60,3 +60,52 @@ def test_excerpt_three_matching_terms_and_unsupported_units():
         assert A.measurement_excerpt(f"{label} blue cache 5 seconds", [hit]) == ("results/x", hit["snippet"])
     for q in ("peak worker rate 52/s", "peak cache size 24 PiB"):
         assert A.measurement_excerpt(q, [{"path": "results/x", "snippet": q}]) is None
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2, 3, 4, 5])
+def test_rank_preserves_first_exact_measurement_at_cutoff(limit):
+    from unittest.mock import Mock
+
+    question = "peak worker throughput 120 MB/s"
+    paths = ["code/alpha/a", "code/beta/b", "code/gamma/c", "code/delta/d"]
+    ix = Mock()
+    ix.search.return_value = [
+        {"path": path, "cmd": "get", "snippet": question.replace("120", value)}
+        for path, value in zip(paths, ["1200", "121", "120", "120"])]
+    hits, _ = A._rank(question, None, ix, limit, {})
+    expected = {1: [paths[2]], 2: [paths[0], paths[2]]}.get(limit, paths[:limit])
+    assert [h["path"] for h in hits] == expected
+    ix.search.assert_called_once()
+    hits, _ = A._rank("peak worker throughput 15 MB/s", None, ix, limit, {})
+    assert [h["path"] for h in hits] == paths[:limit]
+
+
+@pytest.mark.parametrize("position", [0, 2])
+@pytest.mark.parametrize("limit", [2, 3])
+def test_rank_only_scans_for_evidence_when_truncated(position, limit):
+    from unittest.mock import Mock, patch
+
+    query = "peak worker throughput 120 MB/s"
+    ix = Mock()
+    ix.search.return_value = [
+        {"path": f"code/{i}/run", "cmd": "get", "snippet": query if i == position else "overview"}
+        for i in range(3)]
+    with patch.object(A, "measurement_excerpt", wraps=A.measurement_excerpt) as scan:
+        hits, _ = A._rank(query, None, ix, limit, {})
+    assert scan.call_count == int(limit < 3)
+    assert len(hits) == limit
+    assert hits[min(position, limit - 1)]["snippet"] == query
+
+
+@pytest.mark.parametrize("first", ["traces/run/log", "code/first/a"])
+def test_rank_retains_eligible_path_and_order_with_identical_snippets(first):
+    from unittest.mock import Mock
+
+    q = "peak worker throughput 120 MB/s"
+    ix = Mock()
+    paths = [first, "code/second/b", "results/third/c"]
+    ix.search.return_value = [
+        {"path": p, "cmd": "get", "snippet": q if i != 1 else "overview"}
+        for i, p in enumerate(paths)]
+    hits, _ = A._rank(q, None, ix, 2, {})
+    assert [h["path"] for h in hits] == [first, paths[2 if first.startswith("traces/") else 1]]
