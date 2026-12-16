@@ -190,6 +190,8 @@ def test_publisher_boundaries_and_marker_failures(source, tmp_path):
 
     assert "-" in run()
     assert "transcripts: unchanged" in run(full_age=86399)
+    assert "deferred" in run(age=0)[-1]
+    assert "-" in run(age=0, minimum="0")
     assert "deferred" in run(age=1799)[-1]
     assert "-" in run(minimum=None)
     assert "-" in run(age=-1, full_age=100)
