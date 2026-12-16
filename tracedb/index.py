@@ -468,6 +468,21 @@ def build_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int
             "chunks": sum(r["chunks"] for r in res), "index_bytes": sum(r["bytes"] for r in res), "secs": round(time.time() - t0, 1)}
 
 
+def _first_fold_size(deltas):
+    """Only a marked tiered fold can have multiple retained shards."""
+    if not deltas:
+        return 0
+    tag = deltas[0]["key"].rsplit("-", 1)[0]
+    if not tag.startswith(PREFIX_KEY + "g-mt"):
+        return 1
+    count = 1
+    for shard in deltas[1:]:
+        if shard["key"].rsplit("-", 1)[0] != tag:
+            break
+        count += 1
+    return count
+
+
 def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: int = 2, work=None, small: int = 0) -> dict:
     """Index changes since the manifest, or since the first delta when replacing
     a tiered tail (small > 0). Tombstone removed/changed entries. Fall back to full."""
@@ -492,7 +507,9 @@ def update_index(src: Store, dest: Store | None = None, prefixes=("",), jobs: in
         jobs = 1
         kinds = [g["kind"] for g in man["gens"]]
         if "delta" in kinds:
-            man = dict(man, gens=man["gens"][:kinds.index("delta") + 1])
+            first = kinds.index("delta")
+            keep = _first_fold_size(man["gens"][first:])
+            man = dict(man, gens=man["gens"][:first + keep])
     state: dict = {}
     for g in man["gens"]:  # oldest first: a gen's tombstones remove older entries, then its own files are added
         for p in g.get("dead", ()):
@@ -525,9 +542,9 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     the deltas carried moves to the new generation (it hides old copies in base generations).
     Not compare-and-swap, like update_index: if an update publishes meanwhile and this overwrites its manifest, the
     next update finds those files missing from the manifest's state and indexes them again.
-    small > 0 (tiered): while the deltas after the first one hold <= `small` files together, fold only those into one
-    generation and keep the first (big) delta: each cycle then re-indexes a few thousand files, not every delta file,
-    and the index stays at base + 2 deltas. Folding a tail is safe: its tombstones only hide older copies."""
+    small > 0 (tiered): while the deltas after the first merged batch hold <= `small` files together, fold only those into one
+    generation and keep all shards of the first fold: each cycle then re-indexes a few thousand files, not every delta file,
+    and the index stays at base + the first fold + a tail. Folding a tail is safe: its tombstones only hide older copies."""
     dest = dest or src
     src.sync()
     man = _load_manifest(dest)
@@ -541,10 +558,13 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     if len(deltas) < min_deltas:
         return {"mode": "noop", "deltas": len(deltas)}
     start = nb
-    if small and sum(g["files"] for g in deltas[1:]) <= small:
-        if len(deltas) <= 2:
-            return {"mode": "noop", "deltas": len(deltas)}
-        start = nb + 1  # tiered: keep the big first delta
+    if small:
+        keep = _first_fold_size(deltas)
+        tail = deltas[keep:]
+        if sum(g["files"] for g in tail) <= small:
+            if len(tail) < 2:
+                return {"mode": "noop", "deltas": len(deltas)}
+            start = nb + keep
     deltas = gens[start:]
     owner: dict = {}  # path -> index of the generation holding its live copy
     for i, g in enumerate(gens):
@@ -558,10 +578,13 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     t0 = time.time()
     work = _stage_dir(work)
     tag = "m%d" % int(time.time())
-    # A sharded first tier would count its second shard against the tail
-    # limit and trigger another full merge after even a tiny update.
+    # Opt in only for oversized full folds. Updates and tail folds
+    # always produce one delta, even after the setting is turned off.
     if small:
-        jobs = 1
+        if start == nb and os.getenv("MERGE_PARALLEL") == "1":
+            tag = f"mt{time.time_ns()}"
+        else:
+            jobs = 1
     res = _run_build(src.spec, os.path.dirname(src.dir), rows, jobs, work, tag, 4 * SHARD_MIN) if rows else []
     base_man = dict(man, gens=gens[:start])
     state = {q: sh for q, sh, *_ in rows}
