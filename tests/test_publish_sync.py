@@ -1,5 +1,6 @@
 """The initial catalog rebuild must not occupy the shared ingest lock."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -67,6 +68,9 @@ class PublishSync(unittest.TestCase):
             path = h / "tracedb-work/venv/bin" / name
             path.write_text("#!/bin/bash\n" + text)
             path.chmod(0o700)
+        for name in ("timeout", "flock"):
+            binary = shutil.which(name, path=os.defpath)
+            script(name, f'echo "{name} $1 $2 $3" >> "$HOME/budgets"\nexec "{binary}" "$@"')
         script("tracedb", "echo '[]'")
         script("python", r"""
 if [[ $1 == -c ]]; then exec "$INTERPRETER" "$@"; fi
@@ -79,13 +83,21 @@ echo "$state ${*:2}" >> "$HOME/events"
         events = h / "events"
         for fail in ("--sync-only", "--root", "none"):
             events.write_text("")
-            env = dict(HOME=str(h), PATH=os.defpath, INTERPRETER=sys.executable, FAIL=fail)
+            budgets = h / "budgets"
+            budgets.write_text("")
+            env = dict(HOME=str(h), PATH=str(h / "tracedb-work/venv/bin") + ":" + os.defpath, INTERPRETER=sys.executable, FAIL=fail)
             run = subprocess.run(["bash", str(shell)], env=env, capture_output=True, text=True)
             self.assertEqual(run.returncode, int(fail != "none"), run.stderr)
             expected = ["free --sync-only"]
             if fail != "--sync-only":
                 expected.append("held --root ops --incremental")
             self.assertEqual(events.read_text().splitlines(), expected)
+            limits = [line for line in budgets.read_text().splitlines()
+                      if line.startswith(("timeout -k", "flock -w"))]
+            wanted = ["timeout -k 30 900"]
+            if fail != "--sync-only":
+                wanted.extend([f"flock -w 3500 {h}/pb-intel/.ingest.lock", "timeout -k 30 900"])
+            self.assertEqual(limits, wanted)
             self.assertEqual(digest.exists(), fail == "none")
 
     def test_busy_before_conflict_check_or_write(self):
@@ -102,3 +114,16 @@ echo "$state ${*:2}" >> "$HOME/events"
             st.put.assert_not_called()
             st.sync.assert_not_called()
             st.sync_incremental.assert_called_once_with(lock_wait=5)
+
+    def test_direct_caller_still_refreshes(self):
+        (self.home / "example.md").write_text("page")
+        sources = {"example": (self.home, "*.md", "")}
+        with patch.dict(sys.modules, {"ontolagni.build": Mock(), "ontolagni.publish": Mock()}), \
+                patch.dict(pub.SOURCES, sources), patch("tracedb.store.open_store") as op:
+            st = op.return_value
+            st.sync.side_effect = OSError("offline")
+            with self.assertRaisesRegex(OSError, "offline"):
+                pub.publish_root("example", False)
+            st.sync.assert_called_once_with()
+            st.sync_incremental.assert_not_called()
+            st.put.assert_not_called()
