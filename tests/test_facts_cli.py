@@ -125,7 +125,8 @@ def test_interrupted_sync_removal_only_and_ttl_boundary(store, monkeypatch):
     root = facts._root("facts/")
     state = root / ".shas.json"
     monkeypatch.setattr(facts.time, "time", lambda: state.stat().st_mtime + 90)
-    assert facts.sync(st, ttl=90)["fetched"] == 0
+    assert facts.sync(st, ttl=91)["skipped"] == "fresh"
+    assert facts.sync(st, ttl=90)["files"] == 3
     key = "m/p=a/part.parquet"
     st.delete(["facts/" + key])
     replace = os.replace
