@@ -951,14 +951,12 @@ def _invalidate_requests(done, ordinary, journal):
     """Forget obsolete owners before reusing their SHA-keyed parts for a different source."""
     live = {path: sha for path, sha, _ in ordinary}
     stale = {path for path, row in done.items() if row["kind"] == "requests"
-             and (path in live or row["status"] != "error") and live.get(path) != row["sha"]}
+             and live.get(path, row["sha"] if row["status"] == "error" else None) != row["sha"]}
     # Older bounded passes could journal an alias before processing its owner.
     owners = {("duplicate of " + p, r["sha"]) for p, r in done.items() if p not in stale}
     aliases = {p for p, r in done.items() if r["kind"] == "requests" and r["status"] == "skipped"
                and (r.get("reason") or "").startswith("duplicate of ")
                and (r["reason"], r["sha"]) not in owners}
-    if not (stale or aliases):
-        return
     # Retire links before owners so an interrupted pass can repeat the cleanup.
     # Keep the exact journal prefix for consumers with durable checkpoints.
     with open(journal, "a") as stream:
@@ -1030,7 +1028,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     # A bounded run may leave an owner for the next pass. Never commit a
     # duplicate link until its owner has a durable journal entry.
     for path, sha, size, owner in aliases:
-        if owner in done:
+        if done.get(owner):
             record({"path": path, "kind": kind_of(path), "status": "skipped",
                     "reason": "duplicate of " + owner, "rows_out": 0, "rows_dropped": 0,
                     "sha": sha, "size": size, "seconds": 0.0})
