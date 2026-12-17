@@ -642,3 +642,144 @@ def test_get_manifest_busy_catalog_advance(reader_modules, store, tmp_path, monk
             assert main(["--store", root, "get", path]) == 0
             assert capfdbinary.readouterr().out == b"3"
             assert len(samples) == 3
+
+
+@pytest.mark.parametrize("mode", ["read", "compact", "delete", "budget", "slice"])
+def test_get_manifest_busy_catalog_held(reader_modules, store, tmp_path, monkeypatch, capfdbinary, mode):
+    """The shared writer stays locked until after get returns."""
+    import sqlite3
+    from contextlib import closing
+
+    pkg, _, stores, _ = reader_modules
+    root, reader = store
+    path = "facts/_manifest.json"
+    original = reader.read(path)
+    monkeypatch.setenv(pkg.upper() + "_READ_LOCK_WAIT", "0")
+    monkeypatch.setenv(pkg.upper() + "_LOCK_WAIT", "0")
+    monkeypatch.setenv(pkg.upper() + "_SYNC_TTL", "0")
+    with closing(stores.open_store(root, cache_dir=str(tmp_path / "writer"))) as writer:
+        writer.put([(path, b"old", {})])
+        writer.put([(path, b"latest", {})])
+        if mode == "delete":
+            writer.delete([path], compact=False)
+        elif mode == "compact":
+            writer.compact()
+        writer.put([("unrelated", b"extra", {})])
+    options = {"budget": ["--max-bytes", "1"], "slice": ["--start", "1", "--end", "3"]}
+    with closing(sqlite3.connect(str(reader.dir) + "/catalog.sqlite")) as db:
+        db.execute("BEGIN IMMEDIATE")
+        rc = main(["--store", root, "get", path, *options.get(mode, [])])
+        assert rc == {"delete": 4, "budget": 3}.get(mode, 0)
+        output = capfdbinary.readouterr().out
+        if mode != "budget":
+            assert output == {"delete": b"", "slice": b"at"}.get(mode, b"latest")
+        assert reader.read(path) == original
+
+
+def test_get_manifest_busy_segment_boundaries(store, monkeypatch):
+    import random
+    import zlib
+
+    _, reader = store
+    path = "facts/_manifest.json"
+    large = random.Random(3).randbytes(180000).hex()
+    lines = ["", json.dumps({"p": "skip"}), json.dumps({"p": path, "d": True}),
+             json.dumps({"p": path, "m": large}).replace("/", r"\/"),
+             json.dumps({"p": "other", "m": path})]
+    blob = zlib.compress("\n".join(lines).encode())
+    assert len(blob) > 131072
+    monkeypatch.setattr(reader, "_fetch_segments", lambda ids: {"base": blob})
+    assert reader._latest_row(path, ["base"]) == {"p": path, "m": large}
+    blob = blob[:-1]
+    with pytest.raises(IOError, match="incomplete"):
+        reader._latest_row(path, ["base"])
+
+
+def test_get_manifest_busy_replace_head(store, monkeypatch):
+    _, reader = store
+    path = "facts/_manifest.json"
+    heads = iter([["old"], ["new"]])
+    monkeypatch.setattr(reader, "_segment_ids", lambda: next(heads))
+    monkeypatch.setattr(reader, "_latest_row", lambda key, ids: {"p": key} if ids == ["old"] else None)
+    with pytest.raises(KeyError):
+        reader.published_row(path)
+
+
+@pytest.mark.parametrize("action", ["missing", "deleted", "same", "appended", "unrelated"])
+def test_get_manifest_busy_resample(store, monkeypatch, action):
+    _, reader = store
+    path = "facts/_manifest.json"
+    heads = iter([["base"], ["base"] if action == "same" else ["base", "delta"]])
+    calls = []
+    def lookup(key, ids):
+        calls.append(ids)
+        assert key == path
+        if action == "missing":
+            return None
+        if ids == ["base"]:
+            return {"p": path, "n": 1}
+        return {"deleted": {"p": path, "d": True}, "appended": {"p": path, "n": 2}}.get(action)
+    monkeypatch.setattr(reader, "_segment_ids", lambda: next(heads))
+    monkeypatch.setattr(reader, "_latest_row", lookup)
+    if action in ("missing", "deleted"):
+        with pytest.raises(KeyError):
+            reader.published_row(path)
+    elif action == "appended":
+        assert reader.published_row(path) == {"p": path, "n": 2}
+    else:
+        assert reader.published_row(path) == {"p": path, "n": 1}
+    assert calls == ([["base"]] if action == "same" else [["base"], ["delta"]])
+
+
+def test_get_manifest_busy_private_catalog(reader_modules, store, tmp_path):
+    from contextlib import closing
+    from types import SimpleNamespace
+    _, cli, stores, _ = reader_modules
+    root, reader = store
+    path = "facts/_manifest.json"
+    args = SimpleNamespace(path=path, head=None, tail=None, start=0, end=None, max_bytes=None)
+    original = cli._get_bytes(reader, args)
+    with closing(stores.open_store(root, cache_dir=str(tmp_path / "writer"))) as writer:
+        writer.put([(path, b"changed", {})])
+    assert cli._busy_marker(reader, args) == b"changed"
+    assert cli._get_bytes(reader, args) == original
+
+
+def test_get_manifest_busy_one_byte_final_chunk(store, monkeypatch):
+    import zlib
+
+    _, reader = store
+    path = "facts/_manifest.json"
+    # A blank line and a nonmatching row precede a match in the same chunk.
+    # The second chunk contains the last byte of the checksum only.
+    prefix = b'\n{"p":"unrelated"}\n{"p":"facts/_manifest.json","n":17}\n'
+    data = prefix + b'{"p":"padding"}'
+    blob = zlib.compress(data.ljust(65537 - 11), level=0)
+    assert len(blob) == 65537
+    monkeypatch.setattr(reader, "_fetch_segments", lambda ids: {"base": blob})
+    assert reader._latest_row(path, ["base"]) == {"p": path, "n": 17}
+
+
+def test_get_manifest_busy_compacted_replacement(store, monkeypatch):
+    _, reader = store
+    path = "facts/_manifest.json"
+    heads = iter([["old"], ["new"]])
+    monkeypatch.setattr(reader, "_segment_ids", lambda: next(heads))
+    monkeypatch.setattr(reader, "_latest_row", lambda key, ids: {"p": key, "h": ids[0]})
+    assert reader.published_row(path) == {"p": path, "h": "new"}
+
+
+def test_get_manifest_busy_reader_pool(reader_modules, store, monkeypatch):
+    from types import SimpleNamespace
+    _, cli, _, _ = reader_modules
+    _, reader = store
+    path = "facts/_manifest.json"
+    pools = []
+    read = cli._get_bytes
+    def observe(private, args):
+        pools.append(private.workers)
+        return read(private, args)
+    monkeypatch.setattr(cli, "_get_bytes", observe)
+    args = SimpleNamespace(path=path, head=1, tail=None)
+    assert cli._busy_marker(reader, args) == b"{"
+    assert pools == [2]

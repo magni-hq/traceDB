@@ -377,6 +377,49 @@ class Store:
                 raise IOError(f"segment {i} corrupt")
         return blobs
 
+    def _latest_row(self, path, ids):
+        """Find the last write for one path without changing the shared catalog."""
+        needle = json.dumps(path).encode()
+        for segment in reversed(ids):
+            blob = self._fetch_segments([segment])[segment]
+            decoder = zlib.decompressobj()
+            carry = b""
+            last = None
+            # A compacted base can expand to gigabytes. Keep one chunk plus
+            # the unfinished row, and check the stream before trusting a hit.
+            for offset in range(0, len(blob), 65536):
+                data = carry + decoder.decompress(blob[offset:offset + 65536])
+                lines = data.split(b"\n")
+                if not decoder.eof:
+                    carry = lines.pop()
+                for line in lines:
+                    if not line:
+                        continue
+                    if needle not in line and b"\\" not in line:
+                        continue
+                    row = json.loads(line)
+                    if row["p"] == path:
+                        last = row
+            if not decoder.eof:
+                raise IOError(f"segment {segment} incomplete")
+            if last is not None:
+                return last
+        return None
+
+    def published_row(self, path):
+        """Resample HEAD once after a busy sync and a potentially slow segment scan."""
+        ids = self._segment_ids()
+        row = self._latest_row(path, ids)
+        current = self._segment_ids()
+        if ids != current:
+            if current[:len(ids)] == ids:
+                row = self._latest_row(path, current[len(ids):]) or row
+            else:
+                row = self._latest_row(path, current)
+        if not row or row.get("d"):
+            raise NotFound(path)
+        return row
+
     def _touch_stamp(self):
         self._last_sync = time.time()
         try:
