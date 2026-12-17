@@ -571,8 +571,11 @@ def test_recent_mirror_verifies_full_part_digest_in_both_directions(reader_modul
         assert facts.recent_mirror(st, "facts/", root) is False
 
 
-@pytest.mark.parametrize("options", [[], ["--head", "1"], ["--tail", "1"], ["--start", "1", "--end", "2"]])
-def test_get_manifest_busy_catalog(reader_modules, store, tmp_path, monkeypatch, capfdbinary, options):
+@pytest.mark.parametrize("options,expected", [
+    ([], b"abc"), (["--head", "1"], b"a"), (["--tail", "1"], b"c"),
+    (["--start", "1", "--end", "2"], b"b"),
+])
+def test_get_manifest_busy_catalog(reader_modules, store, tmp_path, monkeypatch, capfdbinary, options, expected):
     """A publication check must not silently read the previous generation during a rebuild."""
     import sqlite3
     from contextlib import closing
@@ -581,7 +584,7 @@ def test_get_manifest_busy_catalog(reader_modules, store, tmp_path, monkeypatch,
     root, reader = store
     path = "facts/_manifest.json"
     with closing(stores.open_store(root, cache_dir=str(tmp_path / "other"))) as writer:
-        writer.put([(path, b"222", {}), ("other/x.parquet", b"new", {})])
+        writer.put([(path, b"abc", {}), ("other/x.parquet", b"new", {})])
     monkeypatch.setenv(pkg.upper() + "_READ_LOCK_WAIT", "0")
     monkeypatch.setenv(pkg.upper() + "_SYNC_TTL", "0")
     original = stores.Store.sync_if_stale
@@ -598,7 +601,7 @@ def test_get_manifest_busy_catalog(reader_modules, store, tmp_path, monkeypatch,
         assert capfdbinary.readouterr().out == reader.read("other/x.parquet")
         db.execute("BEGIN IMMEDIATE")
         assert main(["--store", root, "get", path, *options]) == 0
-        assert capfdbinary.readouterr().out == (b"2" if options else b"222")
+        assert capfdbinary.readouterr().out == expected
 
 
 @pytest.mark.parametrize("outcome", [None, {"segments": 1, "new": 0}])
@@ -609,6 +612,7 @@ def test_get_manifest_busy_catalog_no_retry_on_cache_hit(reader_modules, store, 
     expected = reader.read(path)
     monkeypatch.setattr(stores.Store, "sync_if_stale", lambda self: outcome)
     monkeypatch.setattr(stores.Store, "sync", lambda self: pytest.fail("redundant sync"))
+    monkeypatch.setattr(stores.Store, "_segment_ids", lambda self: pytest.fail("redundant HEAD scan"))
     assert main(["--store", root, "get", path]) == 0
     assert capfdbinary.readouterr().out == expected
 
