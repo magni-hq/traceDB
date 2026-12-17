@@ -628,6 +628,7 @@ class Store:
         compressor = zlib.compressobj(1)
         out = bytearray()
         count = 0
+        chunk = bytearray()
         for path, sha, size, meta, exts in rows:
             match = self._single_block.fullmatch(exts)
             if match and len(meta) <= 4096:
@@ -636,8 +637,13 @@ class Store:
             else:
                 line = encode(self._wire_row({"p": path, "h": sha, "n": size,
                                               "m": json.loads(meta), "e": json.loads(exts)}))
-            out.extend(compressor.compress((("\n" if count else "") + line).encode()))
+            chunk.extend((("\n" if count else "") + line).encode())
+            if len(chunk) >= 65536:
+                out.extend(compressor.compress(chunk))
+                chunk.clear()
             count += 1
+        if chunk:
+            out.extend(compressor.compress(chunk))
         out.extend(compressor.flush())
         return count, bytes(out)
 
