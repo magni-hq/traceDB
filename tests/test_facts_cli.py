@@ -642,3 +642,64 @@ def test_get_manifest_busy_catalog_advance(reader_modules, store, tmp_path, monk
             assert main(["--store", root, "get", path]) == 0
             assert capfdbinary.readouterr().out == b"3"
             assert len(samples) == 3
+
+
+@pytest.mark.parametrize("mode", ["read", "compact", "delete", "budget", "slice"])
+def test_get_manifest_busy_catalog_held(reader_modules, store, tmp_path, monkeypatch, capfdbinary, mode):
+    """The shared writer stays locked until after get returns."""
+    import sqlite3
+    from contextlib import closing
+
+    pkg, _, stores, _ = reader_modules
+    root, reader = store
+    path = "facts/_manifest.json"
+    original = reader.read(path)
+    monkeypatch.setenv(pkg.upper() + "_READ_LOCK_WAIT", "0")
+    monkeypatch.setenv(pkg.upper() + "_LOCK_WAIT", "0")
+    monkeypatch.setenv(pkg.upper() + "_SYNC_TTL", "0")
+    with closing(stores.open_store(root, cache_dir=str(tmp_path / "writer"))) as writer:
+        writer.put([(path, b"old", {})])
+        writer.put([(path, b"latest", {})])
+        if mode == "delete":
+            writer.delete([path], compact=False)
+        elif mode == "compact":
+            writer.compact()
+        writer.put([("unrelated", b"extra", {})])
+    options = {"budget": ["--max-bytes", "1"], "slice": ["--start", "1", "--end", "3"]}
+    with closing(sqlite3.connect(str(reader.dir) + "/catalog.sqlite")) as db:
+        db.execute("BEGIN IMMEDIATE")
+        rc = main(["--store", root, "get", path, *options.get(mode, [])])
+        assert rc == {"delete": 4, "budget": 3}.get(mode, 0)
+        output = capfdbinary.readouterr().out
+        if mode != "budget":
+            assert output == {"delete": b"", "slice": b"at"}.get(mode, b"latest")
+        assert reader.read(path) == original
+
+
+def test_get_manifest_busy_segment_boundaries(store, monkeypatch):
+    import random
+    import zlib
+
+    _, reader = store
+    path = "facts/_manifest.json"
+    large = random.Random(3).randbytes(180000).hex()
+    lines = [json.dumps({"p": path, "d": True}),
+             json.dumps({"p": path, "m": large}).replace("/", r"\/"),
+             json.dumps({"p": "other", "m": path})]
+    blob = zlib.compress("\n".join(lines).encode())
+    assert len(blob) > 131072
+    monkeypatch.setattr(reader, "_fetch_segments", lambda ids: {"base": blob})
+    assert reader._latest_row(path, ["base"]) == {"p": path, "m": large}
+    blob = blob[:-1]
+    with pytest.raises(IOError, match="incomplete"):
+        reader._latest_row(path, ["base"])
+
+
+def test_get_manifest_busy_replace_head(store, monkeypatch):
+    _, reader = store
+    path = "facts/_manifest.json"
+    heads = iter([["old"], ["new"]])
+    monkeypatch.setattr(reader, "_segment_ids", lambda: next(heads))
+    monkeypatch.setattr(reader, "_latest_row", lambda key, ids: {"p": key} if ids == ["old"] else None)
+    with pytest.raises(KeyError):
+        reader.published_row(path)

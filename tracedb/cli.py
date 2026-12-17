@@ -9,6 +9,25 @@ def __getattr__(name):  # `from tracedb.cli import open_store` (tools/ingest.py 
     raise AttributeError(name)
 
 
+def _get_bytes(st, a):
+    if a.head:
+        return st.head(a.path, a.head)
+    if a.tail:
+        return st.tail(a.path, a.tail)
+    return st.read(a.path, a.start, a.end, a.max_bytes)
+
+
+def _busy_marker(st, a):
+    """Use normal extent checks and byte budgets on a private one-row catalog."""
+    from contextlib import closing
+    from tempfile import TemporaryDirectory
+    from .store import Store
+    row = st.published_row(a.path)
+    with TemporaryDirectory() as tmp, closing(Store(st.b, cache_dir=tmp, workers=2)) as reader:
+        reader._apply([row])
+        return _get_bytes(reader, a)
+
+
 def sniff(full: str, meta: dict) -> dict:
     """Cheap, deterministic metadata at ingest: top-level keys of the first json/jsonl record."""
     import json as _j
@@ -237,16 +256,10 @@ def main(argv=None):
             st.sync_if_stale(); out(st.plan(a.paths).as_dict())
         elif a.cmd == "get":
             sync = st.sync_if_stale()
-            # The facts manifest is a publication marker. If a concurrent catalog
-            # rebuild blocked the reader, wait for sync before reporting its bytes.
             if a.path == "facts/_manifest.json" and sync and sync.get("behind"):
-                st.sync()
-                # Sync samples HEAD before waiting on SQLite. Sample once more
-                # after that wait to catch publications made during the rebuild.
-                st.sync()
-            if a.head: d = st.head(a.path, a.head)
-            elif a.tail: d = st.tail(a.path, a.tail)
-            else: d = st.read(a.path, a.start, a.end, a.max_bytes)
+                d = _busy_marker(st, a)
+            else:
+                d = _get_bytes(st, a)
             sys.stdout.buffer.write(d)
         elif a.cmd == "verify":
             r = st.verify(a.deep); out(r); return 0 if r["ok"] else 2
