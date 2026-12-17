@@ -913,3 +913,26 @@ def test_incremental_reader_lock_contract(st, monkeypatch):
     monkeypatch.setattr(st, "_sync_locked", run)
     assert st.sync_incremental(lock_wait=1.25) is result
     run.assert_called_once_with(1.25, defer_rebuild=True)
+
+
+def test_foreign_merge_sweeps_missing_paths_without_second_catalog_scan(tmp_path):
+    backend = LocalBackend(tmp_path / "bucket")
+    source = Store(backend, cache_dir=str(tmp_path / "source"), name="t")
+    replica = Store(backend, cache_dir=str(tmp_path / "replica"), name="t")
+    missing = ['docs/a"b', 'docs/café']
+    source.put((p, b"initial", None) for p in missing + ["keep", "edit", "restore"])
+    replica.sync()
+    source.delete(missing + ["restore"])
+    source.put([("edit", b"changed", None), ("restore", b"back", None), ("new", b"added", None)])
+    statements = []
+    replica.db._c.set_trace_callback(statements.append)
+    try:
+        replica.sync()
+    finally:
+        replica.db._c.set_trace_callback(None)
+    scans = [q for q in statements if " from entries" in q.lower() and " where " not in q.lower()]
+    assert len(scans) == 1
+    assert replica.count() == 4
+    assert all(replica.locate(p) is None for p in missing)
+    assert [replica.read(p) for p in ("keep", "edit", "restore", "new")] == [
+        b"initial", b"changed", b"back", b"added"]
