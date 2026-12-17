@@ -117,3 +117,57 @@ def test_seed_cache_identity_and_result(tmp_path, monkeypatch):
     assert stage.exists()
     assert index._seed_cache(dest, "key", stage, digest, original) is True
     assert not stage.exists()
+
+
+@pytest.mark.parametrize("overlap", ["publishing", "download"])
+def test_prefetch_preserves_concurrent_seed(tmp_path, monkeypatch, overlap):
+    from pathlib import Path
+
+    st, work = mk(tmp_path)
+    try:
+        monkeypatch.delenv("INDEX_CYCLE_CACHE", raising=False)
+        build_index(st, jobs=1, work=work)
+        monkeypatch.setenv("INDEX_CYCLE_CACHE", "1")
+        st.put([("repos/new.txt", b"new content", {})])
+        stale = Path(st.dir) / "idx-unused.sqlite"
+        stale.write_bytes(b"unused")
+        events = []
+        with monkeypatch.context() as patch:
+            if overlap == "publishing":
+                put = st.put
+
+                def publish(items):
+                    if items[0][2].get("kind") == "index-manifest":
+                        events.append(prefetch(st))
+                    return put(items)
+
+                patch.setattr(st, "put", publish)
+                update_index(st, jobs=1, work=work)
+            else:
+                download = st.read_to_file
+
+                def fetch(*args):
+                    result = download(*args)
+                    patch.undo()
+                    events.append(update_index(st, jobs=1, work=work))
+                    return result
+
+                patch.setattr(st, "read_to_file", fetch)
+                prefetch(st)
+        assert len(events) == 1
+        assert stale.exists()
+        if overlap == "publishing":
+            assert events[0] == {"gens": 1, "downloaded": 1, "freed_mb": 0}
+        keep = [Path(st.dir) / name for name in ("idx-unused.tmp", "idxother.sqlite")]
+        for item in keep:
+            item.write_bytes(b"keep")
+        assert prefetch(st)["downloaded"] == 0
+        assert all(item.read_bytes() == b"keep" for item in keep)
+        stale.write_bytes(b"x" * (1 << 20))
+        with monkeypatch.context() as patch:
+            listdir = os.listdir
+            patch.setattr(os, "listdir", lambda path: [stale.name] if path == st.dir else listdir(path))
+            assert prefetch(st)["freed_mb"] == 1
+        assert not stale.exists()
+    finally:
+        st.close()
