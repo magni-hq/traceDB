@@ -678,7 +678,7 @@ def test_warm_catalog_sync_failure_releases_lock(store, facts_module, monkeypatc
     with pytest.raises(RuntimeError, match="catalog unavailable"):
         cli._facts(store, argparse.Namespace(warm=True, prefix="facts/"))
     with pytest.raises(RuntimeError, match="catalog unavailable"):
-        cli._facts(store, argparse.Namespace(warm=False, prefix="facts/", schema=True))
+        cli._facts(store, argparse.Namespace(warm=False, prefix="facts/", schema=True, fresh=True))
     assert (root / ".shas.json").stat().st_ino == prior
     assert facts_module.sync(store, ttl=0, wait=False)["fetched"] == 0
 

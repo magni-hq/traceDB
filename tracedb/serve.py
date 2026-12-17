@@ -15,7 +15,9 @@ import json, os, socket, socketserver, sys, threading, time
 MAX_REQ = 1 << 20
 # settings that change an answer: the client is served only when its values match the server's
 KEYS_PREFIX = ("TRACEDB_", "ONTOLAGNI_", "ONTOLOGY_")
-KEYS_SKIP = {"TRACEDB_ASK_HOST", "TRACEDB_ASK_SOCK", "TRACEDB_ASK_SOCK_TIMEOUT"}
+KEYS_SKIP = {"TRACEDB_ASK_HOST", "TRACEDB_ASK_SOCK", "TRACEDB_ASK_SOCK_TIMEOUT",
+             "TRACEDB_SYNC_TTL", "TRACEDB_INGEST_LOCK", "ONTOLOGY_DESTS",  # no part in an ask
+             "ONTOLAGNI_DIR", "ONTOLOGY_DIR"}  # compared by content: see onto_id
 
 
 def sock_path() -> str | None:
@@ -27,7 +29,23 @@ def sock_path() -> str | None:
 
 
 def settings() -> dict:
-    return {k: v for k, v in os.environ.items() if k.startswith(KEYS_PREFIX) and k not in KEYS_SKIP}
+    out = {k: v for k, v in os.environ.items() if k.startswith(KEYS_PREFIX) and k not in KEYS_SKIP}
+    ops = out.get("TRACEDB_OPS_LANES_DIR")  # accounts with their own HOME reach the same checkout through a link
+    if ops:
+        out["TRACEDB_OPS_LANES_DIR"] = os.path.realpath(os.path.expanduser(ops))
+    return out
+
+
+def onto_id() -> list | None:
+    """Which ontology this process reads, by content. Accounts keep synced copies at different paths; comparing the paths
+    sent a quarter of all asks to a cold in-process run over the same files. The sync keeps the published mtime (s)."""
+    from .ask import _onto_dir
+    d = _onto_dir()
+    try:
+        return d and [[s.st_size, int(s.st_mtime)] for s in
+                      (os.stat(os.path.join(d, f)) for f in ("ontology.jsonl", "meta.json"))]
+    except OSError:
+        return None
 
 
 def code_sig() -> tuple:
@@ -57,7 +75,8 @@ def ask_via_server(store: str, text: str, limit: int, page: bool, as_json: bool)
     path = sock_path()
     if not path or not os.path.exists(path):
         return None
-    req = {"store": store, "text": text, "limit": limit, "page": page, "json": as_json, "settings": settings()}
+    req = {"store": store, "text": text, "limit": limit, "page": page, "json": as_json, "settings": settings(),
+           "ontology": onto_id()}
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(1.0)
@@ -119,6 +138,9 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                           if (req.get("settings") or {}).get(k) != self.settings.get(k))
             print(f"ask-serve: refused, settings differ: {', '.join(diff)}", file=self.log, flush=True)
             return {"error": "settings differ"}
+        if req.get("ontology") != onto_id():
+            print("ask-serve: refused, another ontology", file=self.log, flush=True)
+            return {"error": "another ontology"}
         from .ask import ask, render
         t = time.time()
         # A stalled query must not hold every client behind it. Refuse
