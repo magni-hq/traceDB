@@ -132,7 +132,8 @@ def _onto_dir(tmp_path):
     return d
 
 
-def test_ontology_loads_once_until_its_files_change(tmp_path, monkeypatch):
+@pytest.mark.parametrize("name", ["meta.json", "ontology.jsonl"])
+def test_ontology_loads_once_until_its_files_change(tmp_path, monkeypatch, name):
     d = _onto_dir(tmp_path)
     monkeypatch.setenv("ONTOLAGNI_DIR", str(d))
     loads = []
@@ -149,6 +150,16 @@ def test_ontology_loads_once_until_its_files_change(tmp_path, monkeypatch):
     assert A._load_onto() is second and len(loads) == 2
     os.utime(d / "meta.json", ns=(1, 1))  # an mtime-only change counts too
     assert A._load_onto() is not second and len(loads) == 3
+    path = d / name
+    stamp = path.stat().st_mtime_ns
+    for i, target in enumerate((d / "next", path), 4):
+        time.sleep(0.01)
+        target.write_bytes(bytes([i]) * path.stat().st_size)
+        os.utime(target, ns=(stamp, stamp))
+        if target != path:
+            target.replace(path)
+        latest = A._load_onto()
+        assert A._load_onto() is latest and len(loads) == i
 
 
 def test_no_ontology_dir_is_not_cached(tmp_path, monkeypatch):
