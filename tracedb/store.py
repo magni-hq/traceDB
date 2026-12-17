@@ -332,8 +332,9 @@ class Store:
                     self._apply([json.loads(l) for l in lines])
                     self.db.execute("INSERT OR REPLACE INTO segs VALUES(?,?)", (i, ids.index(i)))
                 if known is not None:  # a compaction drops deleted paths: drop the ones it no longer holds
-                    gone = [(p,) for p, in self.db.execute("SELECT path FROM entries")
-                            if json.dumps(p).encode() not in seen]
+                    # Every key popped from known was seen in HEAD. Unseen old keys
+                    # therefore remain here, without a second table scan under the writer lock.
+                    gone = [(json.loads(key),) for key in known if key not in seen]
                     if gone:
                         log.info("sync: %d entr(ies) no longer in HEAD removed", len(gone))
                         self.db.executemany("DELETE FROM entries WHERE path=?", gone)
