@@ -117,3 +117,44 @@ def test_seed_cache_identity_and_result(tmp_path, monkeypatch):
     assert stage.exists()
     assert index._seed_cache(dest, "key", stage, digest, original) is True
     assert not stage.exists()
+
+
+@pytest.mark.parametrize("overlap", ["publishing", "download"])
+def test_prefetch_preserves_concurrent_seed(tmp_path, monkeypatch, overlap):
+    from tracedb import index
+    from pathlib import Path
+
+    st, work = mk(tmp_path)
+    try:
+        monkeypatch.delenv("INDEX_CYCLE_CACHE", raising=False)
+        build_index(st, jobs=1, work=work)
+        monkeypatch.setenv("INDEX_CYCLE_CACHE", "1")
+        st.put([("repos/new.txt", b"new content", {})])
+        stale = Path(st.dir) / "idx-unused.sqlite"
+        stale.write_bytes(b"unused")
+        events = []
+        with monkeypatch.context() as patch:
+            if overlap == "publishing":
+                put = st.put
+
+                def publish(items):
+                    if items[0][0] == index.MANIFEST:
+                        events.append(prefetch(st))
+                    return put(items)
+
+                patch.setattr(st, "put", publish)
+                update_index(st, jobs=1, work=work)
+            else:
+                download = index._download
+
+                def fetch(*args):
+                    download(*args)
+                    events.append(update_index(st, jobs=1, work=work))
+
+                patch.setattr(index, "_download", fetch)
+                prefetch(st)
+        assert len(events) == 1
+        assert prefetch(st)["downloaded"] == 0
+        assert not stale.exists()
+    finally:
+        st.close()
