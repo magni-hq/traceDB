@@ -10,6 +10,8 @@ setting) or fails, so the server only ever makes an ask faster. TRACEDB_ASK_SOCK
 changed on disk, so a supervisor (systemd Restart=always) brings up the new code.
 """
 from __future__ import annotations
+import hashlib
+from functools import lru_cache
 import json, os, socket, socketserver, sys, threading, time
 
 MAX_REQ = 1 << 20
@@ -36,16 +38,36 @@ def settings() -> dict:
     return out
 
 
+def _file_key(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@lru_cache(maxsize=8)
+def _fingerprint(path, key):
+    digest = hashlib.sha256()
+    with open(path, "rb") as src:
+        for block in iter(lambda: src.read(1 << 20), b""):
+            digest.update(block)
+        if _file_key(os.fstat(src.fileno())) != key:
+            raise OSError("ontology changed during read")
+    return [key[2], key[3] // 1_000_000_000, digest.hexdigest()]
+
+
 def onto_id() -> list | None:
-    """Which ontology this process reads, by content. Accounts keep synced copies at different paths; comparing the paths
-    sent a quarter of all asks to a cold in-process run over the same files. The sync keeps the published mtime (s)."""
+    """Compare synced copies by content and publication time."""
     from .ask import _onto_dir
     d = _onto_dir()
-    try:
-        return d and [[s.st_size, int(s.st_mtime)] for s in
-                      (os.stat(os.path.join(d, f)) for f in ("ontology.jsonl", "meta.json"))]
-    except OSError:
+    if not d:
         return None
+    try:
+        paths = [os.path.join(d, name) for name in ("ontology.jsonl", "meta.json")]
+        keys = [_file_key(os.stat(path)) for path in paths]
+        result = [_fingerprint(path, key) for path, key in zip(paths, keys)]
+        if keys == [_file_key(os.stat(path)) for path in paths]:
+            return result
+    except OSError:
+        pass
+    return []  # Failed validation must never match, even on both ends.
 
 
 def code_sig() -> tuple:
@@ -138,9 +160,6 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                           if (req.get("settings") or {}).get(k) != self.settings.get(k))
             print(f"ask-serve: refused, settings differ: {', '.join(diff)}", file=self.log, flush=True)
             return {"error": "settings differ"}
-        if req.get("ontology") != onto_id():
-            print("ask-serve: refused, another ontology", file=self.log, flush=True)
-            return {"error": "another ontology"}
         from .ask import ask, render
         t = time.time()
         # A stalled query must not hold every client behind it. Refuse
@@ -149,7 +168,13 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             print("ask-serve: queue timeout", file=self.log, flush=True)
             return {"error": "busy"}
         try:
+            expected = req.get("ontology")
+            if expected == [] or expected != onto_id():
+                print("ask-serve: refused, another ontology", file=self.log, flush=True)
+                return {"error": "another ontology"}
             r = ask(self.st, str(req["text"]), int(req.get("limit", 8)), bool(req.get("page", True)))
+            if expected != onto_id():
+                return {"error": "another ontology"}
         finally:
             self.lock.release()
         print(f"ask-serve: {time.time() - t:.2f}s", file=self.log, flush=True)

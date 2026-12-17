@@ -511,3 +511,54 @@ def test_busy_queue_refuses_before_starting_work(server, monkeypatch):
     assert "out" in server.answer(request)
     assert lock.release.call_count == 2
     assert [call[1] for call in server.calls] == ["boom", "busy"]
+
+
+@pytest.mark.parametrize("name", ["ontology.jsonl", "meta.json"])
+def test_distinct_ontology_with_matching_size_and_time(server, monkeypatch, tmp_path, name):
+    a = _onto_copy(tmp_path / "main")
+    b = _onto_copy(tmp_path / "copy")
+    path = tmp_path / "copy" / name
+    stamp = path.stat().st_mtime_ns
+    path.write_text("[]")
+    os.utime(path, ns=(stamp, stamp))
+    monkeypatch.setenv("ONTOLAGNI_DIR", b)
+    request = dict(store="mem://s", text="q", settings=S.settings(), ontology=S.onto_id())
+    monkeypatch.setenv("ONTOLAGNI_DIR", a)
+    assert server.answer(request) == {"error": "another ontology"}
+
+
+@pytest.mark.parametrize("phase", ["queued", "reading", "unreadable"])
+def test_refuse_unstable_snapshot(server, monkeypatch, tmp_path, phase):
+    from unittest.mock import Mock
+    root = tmp_path / "data"
+    monkeypatch.setenv("ONTOLAGNI_DIR", _onto_copy(root))
+    request = dict(store="mem://s", settings=S.settings(), ontology=S.onto_id(), text="q")
+    path = root / "meta.json"
+    lock = Mock()
+    monkeypatch.setattr(server, "lock", lock)
+
+    def replace():
+        new = root / "new"
+        stamp = path.stat().st_mtime_ns
+        new.write_text("[]")
+        os.utime(new, ns=(stamp, stamp))
+        new.replace(path)
+        return True
+
+    if phase == "queued":
+        lock.acquire.side_effect = lambda timeout: replace()
+    elif phase == "reading":
+        ask = A.ask
+        def change(*args):
+            result = ask(*args)
+            replace()
+            return result
+        monkeypatch.setattr(A, "ask", change)
+    else:
+        path.unlink()
+        request["ontology"] = S.onto_id()
+        assert request["ontology"] == S.onto_id() == []
+    assert server.answer(request) == {"error": "another ontology"}
+    if phase != "reading":
+        assert not server.calls
+    lock.release.assert_called_once_with()
