@@ -683,7 +683,7 @@ def test_get_manifest_busy_segment_boundaries(store, monkeypatch):
     _, reader = store
     path = "facts/_manifest.json"
     large = random.Random(3).randbytes(180000).hex()
-    lines = [json.dumps({"p": path, "d": True}),
+    lines = ["", json.dumps({"p": "skip"}), json.dumps({"p": path, "d": True}),
              json.dumps({"p": path, "m": large}).replace("/", r"\/"),
              json.dumps({"p": "other", "m": path})]
     blob = zlib.compress("\n".join(lines).encode())
@@ -703,3 +703,43 @@ def test_get_manifest_busy_replace_head(store, monkeypatch):
     monkeypatch.setattr(reader, "_latest_row", lambda key, ids: {"p": key} if ids == ["old"] else None)
     with pytest.raises(KeyError):
         reader.published_row(path)
+
+
+@pytest.mark.parametrize("action", ["missing", "deleted", "same", "appended", "unrelated"])
+def test_get_manifest_busy_resample(store, monkeypatch, action):
+    _, reader = store
+    path = "facts/_manifest.json"
+    heads = iter([["base"], ["base"] if action == "same" else ["base", "delta"]])
+    calls = []
+    def lookup(key, ids):
+        calls.append(ids)
+        assert key == path
+        if action == "missing":
+            return None
+        if ids == ["base"]:
+            return {"p": path, "n": 1}
+        return {"deleted": {"p": path, "d": True}, "appended": {"p": path, "n": 2}}.get(action)
+    monkeypatch.setattr(reader, "_segment_ids", lambda: next(heads))
+    monkeypatch.setattr(reader, "_latest_row", lookup)
+    if action in ("missing", "deleted"):
+        with pytest.raises(KeyError):
+            reader.published_row(path)
+    elif action == "appended":
+        assert reader.published_row(path) == {"p": path, "n": 2}
+    else:
+        assert reader.published_row(path) == {"p": path, "n": 1}
+    assert calls == ([["base"]] if action == "same" else [["base"], ["delta"]])
+
+
+def test_get_manifest_busy_private_catalog(reader_modules, store, tmp_path):
+    from contextlib import closing
+    from types import SimpleNamespace
+    _, cli, stores, _ = reader_modules
+    root, reader = store
+    path = "facts/_manifest.json"
+    args = SimpleNamespace(path=path, head=None, tail=None, start=0, end=None, max_bytes=None)
+    original = cli._get_bytes(reader, args)
+    with closing(stores.open_store(root, cache_dir=str(tmp_path / "writer"))) as writer:
+        writer.put([(path, b"changed", {})])
+    assert cli._busy_marker(reader, args) == b"changed"
+    assert cli._get_bytes(reader, args) == original
