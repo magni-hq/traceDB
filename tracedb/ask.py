@@ -245,9 +245,9 @@ _ONTO_LOCK = threading.Lock()
 
 
 def _onto_key(d: str):
-    """What a loaded ontology depends on: the files' size+mtime (ontology-sync rewrites them every ~5 min)."""
+    """What a loaded ontology depends on: the files' identity, size and timestamps (ontology-sync rewrites them every ~5 min)."""
     try:
-        return (os.path.abspath(d),) + tuple((s.st_size, s.st_mtime_ns) for s in
+        return (os.path.abspath(d),) + tuple((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns) for s in
                                              (os.stat(os.path.join(d, f)) for f in ("ontology.jsonl", "meta.json")))
     except OSError:
         return None
