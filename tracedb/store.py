@@ -640,6 +640,11 @@ class Store:
                     cur = json.loads(raw)["segments"] if raw else []
                     # appended to since the snapshot: keep the merge, carry the new segments after it
                     tail = cur[len(snap):] if cur[:len(snap)] == snap else None
+                    # A concurrent compactor published our exact bytes. Adopt
+                    # its suffix without replacing any intervening appends.
+                    if tail is None and exact and cur[:1] == [sid]:
+                        tail = cur[1:]
+                        break
             if tail is not None:
                 break
         self._adopt_merge(sid, snap, tail)
