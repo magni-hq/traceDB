@@ -425,6 +425,16 @@ def _seed_cache(dest, key, path, digest, original):
 
 
 def _publish(dest: Store, res: list, state: dict, tag: str, kind: str, dead: list, manifest, scope, cat_digest, cold=None):
+    """Protect seeded generations until the new manifest is visible locally."""
+    if os.environ.get("INDEX_CYCLE_CACHE") != "1":
+        return _publish_gens(dest, res, state, tag, kind, dead, manifest, scope, cat_digest, cold)
+    import fcntl
+    with open(os.path.join(dest.dir, ".index-prune.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        return _publish_gens(dest, res, state, tag, kind, dead, manifest, scope, cat_digest, cold)
+
+
+def _publish_gens(dest: Store, res: list, state: dict, tag: str, kind: str, dead: list, manifest, scope, cat_digest, cold=None):
     """cold: path prefixes left out of default search (manifest "cold"); a result with r["cold"] is a cold generation."""
     cold = list((manifest or {}).get("cold", []) if cold is None else cold)
     gens = list((manifest or {}).get("gens", [])) if kind == "delta" else []
@@ -767,12 +777,23 @@ def prefetch(st: Store, index_store: Store | None = None) -> dict:
         if not os.path.exists(local):
             _download(ist, g["key"], local)
             got += 1
+    # Never hold the prune lock during downloads. A publisher may have
+    # seeded files for a manifest it has not committed yet, or completed
+    # a publication while we fetched the previous generation.
+    import fcntl
     freed = 0
-    for f in os.listdir(ist.dir):
-        if f.startswith("idx-") and f.endswith(".sqlite") and f not in keep:
-            fp = os.path.join(ist.dir, f)
-            freed += os.path.getsize(fp)
-            os.remove(fp)
+    with open(os.path.join(ist.dir, ".index-prune.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass  # Leave cleanup to the next prefetch.
+        else:
+            if _load_manifest_cached(ist) == man:
+                for f in os.listdir(ist.dir):
+                    if f.startswith("idx-") and f.endswith(".sqlite") and f not in keep:
+                        fp = os.path.join(ist.dir, f)
+                        freed += os.path.getsize(fp)
+                        os.remove(fp)
     return {"gens": len(man["gens"]), "downloaded": got, "freed_mb": freed >> 20}
 
 
