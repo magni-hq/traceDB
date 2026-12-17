@@ -139,6 +139,32 @@ def test_compact_segment_metadata_cache_boundary(st):
         assert parse.call_count == 515  # separate merges do not retain metadata
 
 
+@pytest.mark.parametrize("first,split", [(65535, False), (65536, True), (65537, True)])
+def test_catalog_compression_batches_complete_rows(st, monkeypatch, first, split):
+    import zlib
+
+    compressor = zlib.compressobj(1)
+    sizes = []
+
+    class Recorder:
+        def compress(self, data):
+            sizes.append(len(data))
+            return compressor.compress(data)
+
+        def flush(self):
+            return compressor.flush()
+
+    monkeypatch.setattr(zlib, "compressobj", lambda level: Recorder())
+    overhead = len(json.dumps({"p": "", "h": "x", "n": 0, "e": [], "m": {}}, separators=(",", ":")))
+    paths = ["a" * (first - overhead), "b" * 70000, "c", "d"]
+    lines = [json.dumps({"p": p, "h": "x", "n": 0, "e": [], "m": {}}, separators=(",", ":")).encode()
+             for p in paths]
+    expected = zlib.compress(b"\n".join(lines), 1)
+    assert st._encode_catalog((p, "x", 0, "{}", "[]") for p in paths) == (len(paths), expected)
+    chunks = [first, 1 + len(lines[1])] if split else [first + 1 + len(lines[1])]
+    assert sizes == chunks + [2 + len(lines[2]) + len(lines[3])]
+
+
 def test_compact_segment_exact_bytes(st, monkeypatch):
     import zlib
     from unittest.mock import Mock
