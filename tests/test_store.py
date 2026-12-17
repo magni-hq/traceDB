@@ -936,3 +936,36 @@ def test_foreign_merge_sweeps_missing_paths_without_second_catalog_scan(tmp_path
     assert all(replica.locate(p) is None for p in missing)
     assert [replica.read(p) for p in ("keep", "edit", "restore", "new")] == [
         b"initial", b"changed", b"back", b"added"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_compact_racing_merge_preserves_suffix(st, tmp_path, monkeypatch, changed):
+    other = Store(LocalBackend(tmp_path / "bucket"), cache_dir=str(tmp_path / "other"), name="other")
+    st.put([("first", b"old", None)])
+    st.put([("second", b"keep", None)])
+    original = st._encode_catalog
+    counts = []
+
+    def race(rows):
+        result = original(rows)
+        counts.append(result[0])
+        if len(counts) == 1:
+            if changed:
+                other.put([("extra", b"extra", None)])
+            other.compact()
+            other.put([("first", b"new", None)])
+            other.delete(["second"], compact=False)
+        return result
+
+    monkeypatch.setattr(st, "_encode_catalog", race)
+    result = st.compact()
+    assert counts == ([2, 2] if changed else [2])
+    assert result["spliced"] == (0 if changed else 2)
+    assert st._segment_ids()[0] == result["segment"]
+    fresh = Store(LocalBackend(tmp_path / "bucket"), cache_dir=str(tmp_path / "fresh"), name="fresh")
+    fresh.sync()
+    for reader in (st, fresh):
+        assert reader.read("first") == b"new"
+        assert reader.locate("second") is None
+        if changed:
+            assert reader.read("extra") == b"extra"
