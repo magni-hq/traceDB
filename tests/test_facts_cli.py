@@ -743,3 +743,43 @@ def test_get_manifest_busy_private_catalog(reader_modules, store, tmp_path):
         writer.put([(path, b"changed", {})])
     assert cli._busy_marker(reader, args) == b"changed"
     assert cli._get_bytes(reader, args) == original
+
+
+def test_get_manifest_busy_one_byte_final_chunk(store, monkeypatch):
+    import zlib
+
+    _, reader = store
+    path = "facts/_manifest.json"
+    # A blank line and a nonmatching row precede a match in the same chunk.
+    # The second chunk contains the last byte of the checksum only.
+    prefix = b'\n{"p":"unrelated"}\n{"p":"facts/_manifest.json","n":17}\n'
+    data = prefix + b'{"p":"padding"}'
+    blob = zlib.compress(data.ljust(65537 - 11), level=0)
+    assert len(blob) == 65537
+    monkeypatch.setattr(reader, "_fetch_segments", lambda ids: {"base": blob})
+    assert reader._latest_row(path, ["base"]) == {"p": path, "n": 17}
+
+
+def test_get_manifest_busy_compacted_replacement(store, monkeypatch):
+    _, reader = store
+    path = "facts/_manifest.json"
+    heads = iter([["old"], ["new"]])
+    monkeypatch.setattr(reader, "_segment_ids", lambda: next(heads))
+    monkeypatch.setattr(reader, "_latest_row", lambda key, ids: {"p": key, "h": ids[0]})
+    assert reader.published_row(path) == {"p": path, "h": "new"}
+
+
+def test_get_manifest_busy_reader_pool(reader_modules, store, monkeypatch):
+    from types import SimpleNamespace
+    _, cli, _, _ = reader_modules
+    _, reader = store
+    path = "facts/_manifest.json"
+    pools = []
+    read = cli._get_bytes
+    def observe(private, args):
+        pools.append(private.workers)
+        return read(private, args)
+    monkeypatch.setattr(cli, "_get_bytes", observe)
+    args = SimpleNamespace(path=path, head=1, tail=None)
+    assert cli._busy_marker(reader, args) == b"{"
+    assert pools == [2]

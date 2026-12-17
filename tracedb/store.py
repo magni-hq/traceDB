@@ -389,10 +389,8 @@ class Store:
             for offset in range(0, len(blob), 65536):
                 data = carry + decoder.decompress(blob[offset:offset + 65536])
                 lines = data.split(b"\n")
-                carry = lines.pop()
-                if decoder.eof and carry:
-                    lines.append(carry)
-                    carry = b""
+                if not decoder.eof:
+                    carry = lines.pop()
                 for line in lines:
                     if not line:
                         continue
