@@ -159,6 +159,39 @@ def test_no_ontology_dir_is_not_cached(tmp_path, monkeypatch):
     assert A._load_onto() is None and A._ONTO == {}
 
 
+def _onto_copy(d, text="{}", mtime=1_700_000_000):
+    d.mkdir()
+    for f in ("ontology.jsonl", "meta.json"):
+        (d / f).write_text(text)
+        os.utime(d / f, (mtime, mtime))
+    return str(d)
+
+
+def test_another_copy_of_the_same_ontology_is_served(server, monkeypatch, tmp_path):
+    """Accounts read synced copies at their own paths; only different content goes to the in-process run."""
+    main_, copy = _onto_copy(tmp_path / "main"), _onto_copy(tmp_path / "copy")
+    newer, other = _onto_copy(tmp_path / "newer", mtime=1_700_000_900), _onto_copy(tmp_path / "other", text="{} ")
+    monkeypatch.delenv("ONTOLAGNI_DIR", raising=False)
+    monkeypatch.setenv("ONTOLOGY_DIR", main_)
+    req = lambda d: (monkeypatch.setenv("ONTOLAGNI_DIR", d),
+                     dict(store="mem://s", text="q", settings=S.settings(), ontology=S.onto_id()),
+                     monkeypatch.delenv("ONTOLAGNI_DIR"))[1]
+    assert "out" in server.answer(req(copy))
+    assert server.answer(req(newer)) == server.answer(req(other)) == {"error": "another ontology"}
+
+
+def test_ops_checkout_reached_through_a_link_and_write_knobs_never_refuse(server, monkeypatch, tmp_path):
+    (tmp_path / "checkout").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "checkout")
+    monkeypatch.setitem(server.settings, "TRACEDB_OPS_LANES_DIR", str(tmp_path / "checkout"))
+    monkeypatch.setenv("TRACEDB_OPS_LANES_DIR", str(tmp_path / "link"))
+    for k in ("TRACEDB_SYNC_TTL", "TRACEDB_INGEST_LOCK", "ONTOLOGY_DESTS"):
+        monkeypatch.setenv(k, "77")
+    assert S.ask_via_server("mem://s", "q", 8, True, False) is not None
+    monkeypatch.setenv("TRACEDB_OPS_LANES_DIR", str(tmp_path))
+    assert S.ask_via_server("mem://s", "q", 8, True, False) is None
+
+
 def test_ontology_settings_refuse_and_client_only_knobs_do_not(server, monkeypatch):
     for k in ("ONTOLAGNI_X", "ONTOLOGY_X"):  # the ontology the answer reads
         monkeypatch.setenv(k, "1")
@@ -463,7 +496,7 @@ def test_busy_queue_refuses_before_starting_work(server, monkeypatch):
     monkeypatch.setattr(log, "flush", Mock(wraps=log.flush))
     monkeypatch.setattr(server, "lock", lock)
     monkeypatch.setattr(server, "log", log)
-    request = dict(store="mem://s", settings=server.settings, text="busy")
+    request = dict(store="mem://s", settings=server.settings, ontology=S.onto_id(), text="busy")
     assert server.answer(request) == {"error": "busy"}
     lock.acquire.assert_called_once_with(timeout=2.0)
     lock.release.assert_not_called()

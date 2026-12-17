@@ -156,7 +156,7 @@ def test_query_schema_and_refresh(store, capfd):
     assert sch["manifest"]["generated"] == "2026-01-01T00:00:00Z"
     st.put([("facts/m/p=a/part.parquet", _parquet([{"k": "a", "v": 9.0}]), {})])
     st.delete(["facts/m/p=b/part.parquet"])
-    assert main(["--store", root, "--json", "facts", "SELECT k, v FROM m ORDER BY k"]) == 0
+    assert main(["--store", root, "--json", "facts", "--fresh", "SELECT k, v FROM m ORDER BY k"]) == 0
     assert json.loads(capfd.readouterr().out) == [{"k": "a", "v": 9.0}]
 
 
@@ -356,149 +356,126 @@ def reader_modules():
     return pkg, *(importlib.import_module(f"{pkg}.{m}") for m in ("cli", "store", "facts"))
 
 
-def test_facts_busy_catalog_reads_fresh_mirror(reader_modules, store, tmp_path, monkeypatch, capfd):
-    import datetime
-    import sqlite3
+def _publish(st, v, generated="2026-01-01T00:00:00Z"):
+    st.put([("facts/m/p=a/part.parquet", _parquet([{"k": "a", "v": v}]), {}),
+            ("facts/_manifest.json", json.dumps({"generated": generated}).encode(), {})])
 
+
+SQL = "SELECT v FROM m WHERE k = 'a'"
+
+
+@pytest.mark.parametrize("age,expected", [(0, "v\n1.0\n"), (3600, "v\n1.0\n")])
+def test_facts_never_waits_for_a_catalog_writer(reader_modules, store, tmp_path, monkeypatch, capfd, age, expected):
+    """Another process rebuilds the shared catalog for minutes: the mirror held answers at once, whatever its age."""
+    import os
+    import sqlite3
+    import time
+    from contextlib import closing
     pkg, _, stores, facts = reader_modules
     root, reader = store
-    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    reader.put([("facts/_manifest.json", json.dumps({"generated": stamp}).encode(), {})])
-    args = ["--store", root, "facts", "SELECT k FROM m ORDER BY k"]
-    assert main(args) == 0
-    expected = capfd.readouterr().out
-    mirror = facts._root("facts/")
-    state = mirror / ".shas.json"
-    version = state.stat().st_ino
-    import fcntl
-    original = facts.recent_mirror
-
-    def verify_locked(st, prefix, path):
-        with (path / ".lock").open("a") as contender:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return original(st, prefix, path)
-
-    monkeypatch.setattr(facts, "recent_mirror", verify_locked)
-    writer = stores.open_store(root, cache_dir=str(tmp_path / "other"))
-    writer.put([("facts/m/p=c/part.parquet", _parquet([{"k": "c", "v": 3.0}]), {})])
+    assert main(["--store", root, "facts", SQL]) == 0
+    capfd.readouterr()
+    with closing(stores.open_store(root, cache_dir=str(tmp_path / "other"))) as writer:
+        _publish(writer, 9.0)                                                # the reader's catalog is now behind
+    state = facts._root("facts/") / ".shas.json"
+    os.utime(state, (time.time() - age,) * 2)
     monkeypatch.setenv(pkg.upper() + "_READ_LOCK_WAIT", "0")
-    monkeypatch.setenv(pkg.upper() + "_LOCK_WAIT", "0.1")
-    db = sqlite3.connect(str(reader.dir) + "/catalog.sqlite")
-    try:
+    monkeypatch.setenv(pkg.upper() + "_LOCK_WAIT", "30")
+    with closing(sqlite3.connect(str(reader.dir) + "/catalog.sqlite")) as db:
         db.execute("BEGIN IMMEDIATE")
-        assert main(args) == 0
-        output = capfd.readouterr()
-        assert "catalog busy, using cached publication within 10 minutes" in output.err
-        assert output.out == expected == "k\na\nb\n"
-        assert state.stat().st_ino == version
-    finally:
-        db.close()
-        writer.close()
-    assert main(args) == 0
-    assert capfd.readouterr().out == expected + "c\n"
+        t = time.time()
+        assert main(["--store", root, "facts", SQL]) == 0
+        assert time.time() - t < 10
+        out = capfd.readouterr()
+        assert out.out == expected
+        assert "min ago" in out.err                                          # the age of old data is always said
+        db.rollback()
+    assert main(["--store", root, "facts", "--fresh", SQL]) == 0
+    assert capfd.readouterr().out == "v\n9.0\n"
 
 
-@pytest.mark.parametrize("offset,valid", [(0, True), (600, True), (601, False), (-60, False)])
-def test_recent_mirror_age(reader_modules, store, offset, valid, monkeypatch):
-    import datetime
-    facts = reader_modules[-1]
-    _, st = store
-    now = datetime.datetime.now(datetime.timezone.utc)
-
-    class Frozen(datetime.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return now.astimezone(tz)
-
-    monkeypatch.setattr(datetime, "datetime", Frozen)
-    when = now - datetime.timedelta(seconds=offset)
-    st.put([("facts/_manifest.json", json.dumps({"generated": when.isoformat()}).encode(), {})])
-    facts.sync(st)
-    assert facts.recent_mirror(st, "facts/", facts._root("facts/")) is valid
+def test_facts_reads_a_mirror_newer_than_the_catalog(reader_modules, store, tmp_path, monkeypatch, capfd):
+    """The warm timer syncs the mirror through its own, newer catalog: that mirror is used, not rejected."""
+    from contextlib import closing
+    _, _, stores, facts = reader_modules
+    root, reader = store
+    with closing(stores.open_store(root, cache_dir=str(tmp_path / "other"))) as warmer:
+        _publish(warmer, 9.0)
+        facts.sync(warmer, warm=True)
+    for name in ("sync", "sync_incremental"):
+        monkeypatch.setattr(stores.Store, name, lambda *a, **k: pytest.fail("a recent mirror needs no catalog"))
+    assert main(["--store", root, "facts", SQL]) == 0
+    assert capfd.readouterr().out == "v\n9.0\n"
 
 
-@pytest.mark.parametrize("change", ["missing", "extra", "modified", "equal_time", "recommit", "manifest", "catalog", "state", "invalid"])
-def test_recent_mirror_rejects_partial_publication(reader_modules, store, change):
-    import datetime
-    facts = reader_modules[-1]
-    _, st = store
-    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    manifest = json.dumps({"generated": stamp}).encode()
-    st.put([("facts/_manifest.json", manifest, {})])
-    facts.sync(st)
-    root = facts._root("facts/")
-    assert facts.recent_mirror(st, "facts/", root)
-    part = root / "m/p=a/part.parquet"
-    if change == "missing":
-        part.unlink()
-    elif change == "extra":
-        part.with_name("extra.parquet").write_bytes(b"other")
-    elif change == "modified":
-        import time
-        time.sleep(0.02)
-        part.write_bytes(b"replacement")
-    elif change in ("equal_time", "recommit"):
-        import os
-        state = root / ".shas.json"
-        stamp = state.stat().st_mtime_ns
-        part.write_bytes(_parquet([{"k": "z", "v": 9.0}]))
-        if change == "equal_time":
-            os.utime(part, ns=(stamp, stamp))
-        else:
-            assert facts.sync(st)["fetched"] == 0
-    elif change == "manifest":
-        (root / "_manifest.json").write_bytes(manifest + b" ")
-    elif change == "catalog":
-        st.delete(["facts/m/p=a/part.parquet"])
-    elif change == "state":
-        (root / ".shas.json").write_bytes(b"{")
-    else:
-        st.put([("facts/_manifest.json", b'{"generated":null}', {})])
-        facts.sync(st)
-    assert facts.recent_mirror(st, "facts/", root) is False
-
-
-def test_recent_mirror_accepts_unchanged_staged_links(reader_modules, store):
-    import datetime
+def test_facts_old_mirror_is_synced_when_the_catalog_is_free(reader_modules, store, capfd):
     import os
     facts = reader_modules[-1]
+    root, st = store
+    assert main(["--store", root, "facts", SQL]) == 0
+    _publish(st, 9.0)
+    assert main(["--store", root, "facts", SQL]) == 0                        # inside the ttl: the mirror as it is
+    os.utime(facts._root("facts/") / ".shas.json", (0, 0))
+    assert main(["--store", root, "facts", SQL]) == 0
+    assert capfd.readouterr().out == "v\n1.0\nv\n1.0\nv\n9.0\n"
+
+
+def test_facts_does_not_wait_for_the_mirror_lock(reader_modules, store, capfd):
+    import fcntl
+    import os
+    import threading
+    facts = reader_modules[-1]
+    root, _ = store
+    assert main(["--store", root, "facts", SQL]) == 0
+    mirror = facts._root("facts/")
+    os.utime(mirror / ".shas.json", (0, 0))
+    rc = []
+    with open(mirror / ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)                                       # a warm sync in flight
+        t = threading.Thread(target=lambda: rc.append(main(["--store", root, "facts", SQL])), daemon=True)
+        t.start(); t.join(10)
+        assert rc == [0]
+    assert capfd.readouterr().out == "v\n1.0\nv\n1.0\n"
+
+
+def test_read_published_drops_a_read_that_overlapped_a_replacement(reader_modules, store):
+    facts = reader_modules[-1]
     _, st = store
-    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    st.put([("facts/_manifest.json", json.dumps({"generated": stamp}).encode(), {})])
     facts.sync(st)
     root = facts._root("facts/")
-    link = root / "staging-link"
-    os.link(root / "m/p=a/part.parquet", link)
-    link.unlink()
-    assert facts.recent_mirror(st, "facts/", root)
+    seen = []
+
+    def read():
+        seen.append(len(seen))
+        if len(seen) == 1:                                                   # replaced start to finish during the read
+            _publish(st, 9.0)
+            facts.sync(st)
+            raise OSError("part vanished")
+        if len(seen) == 2:                                                   # a replacement starts and is still going
+            (root / ".pending").write_text("[]")
+            return "mixed"
+        return "whole"
+
+    real = facts.time.sleep
+    facts.time.sleep = lambda s: ((root / ".pending").unlink(missing_ok=True), real(0))
+    try:
+        assert facts.read_published(root, read) == "whole"
+    finally:
+        facts.time.sleep = real
+    assert seen == [0, 1, 2]
 
 
-def test_facts_busy_catalog_waits_for_stale_and_warm(reader_modules, store, monkeypatch):
-    from argparse import Namespace
-    _, cli, stores, _ = reader_modules
+def test_read_published_gives_up_without_a_complete_mirror(reader_modules, store):
+    facts = reader_modules[-1]
     _, st = store
-    calls = []
-
-    def sync(*, lock_wait=None):
-        calls.append(lock_wait)
-        if lock_wait is None:
-            raise RuntimeError("full sync")
-        return {"behind": 1}
-
-    monkeypatch.setattr(st, "sync", sync)
-    args = Namespace(prefix="facts/", warm=False, schema=False, sql="SELECT 1")
-    with pytest.raises(RuntimeError, match="full sync"):
-        cli._facts(st, args)
-    assert calls == [stores.read_lock_wait(), None]
-    calls.clear()
-    args.warm = True
-    with pytest.raises(RuntimeError, match="full sync"):
-        cli._facts(st, args)
-    assert calls == [None]
+    facts.sync(st)
+    root = facts._root("facts/")
+    (root / ".pending").write_text("[]")
+    with pytest.raises(TimeoutError):
+        facts.read_published(root, lambda: "mixed", tries=2)
 
 
-def test_recent_mirror_catalog_files(reader_modules, store):
+def test_catalog_files(reader_modules, store):
     facts = reader_modules[-1]
     _, st = store
     st.put([("facts/ignore.txt", b"unused", {})])
@@ -510,65 +487,6 @@ def test_recent_mirror_catalog_files(reader_modules, store):
     for row in st.ls("facts/"):
         if row["path"] != "facts/ignore.txt":
             assert entries[row["path"].removeprefix("facts/")] == row["sha"]
-
-
-@pytest.mark.parametrize("schema,sql", [(True, "SELECT 1"), (False, None)])
-def test_busy_catalog_schema_output(reader_modules, store, capfd, schema, sql):
-    from argparse import Namespace
-    _, cli, _, facts = reader_modules
-    _, st = store
-    facts.sync(st)
-    root = facts._root("facts/")
-    assert cli._facts_output(facts, root, Namespace(schema=schema, sql=sql)) == 0
-    assert json.loads(capfd.readouterr().out)["tables"]["m"]["rows"] == 2
-
-
-def test_recent_mirror_checks_manifest_even_at_commit_time(reader_modules, store, monkeypatch):
-    import datetime
-    import hashlib
-    import os
-    facts = reader_modules[-1]
-    _, st = store
-    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    variants = sorted((json.dumps({"generated": stamp, "revision": i}).encode() for i in range(3)),
-                      key=lambda raw: hashlib.sha256(raw).digest())
-    st.put([("facts/_manifest.json", variants[1], {})])
-    facts.sync(st)
-    root = facts._root("facts/")
-    committed = (root / ".shas.json").stat().st_mtime_ns
-    path = root / "_manifest.json"
-    for raw in variants:
-        path.write_bytes(raw)
-        os.utime(path, ns=(committed, committed))
-        if raw == variants[1]:
-            assert facts.recent_mirror(st, "facts/", root) is True
-        else:
-            assert facts.recent_mirror(st, "facts/", root) is False
-    path.write_bytes(variants[1])
-    os.utime(path, ns=(committed, committed))
-    assert facts.recent_mirror(st, "facts/", root) is True
-    # A table absent from discovery cannot be queried even when all files stat successfully.
-    monkeypatch.setattr(facts, "tables", lambda root: [])
-    assert facts.recent_mirror(st, "facts/", root) is False
-
-def test_recent_mirror_verifies_full_part_digest_in_both_directions(reader_modules, store):
-    import datetime
-    import hashlib
-    import shutil
-    facts = reader_modules[-1]
-    _, st = store
-    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    prefix = bytes(shutil.COPY_BUFSIZE)
-    variants = sorted((prefix + bytes([i]) for i in range(3)), key=lambda v: hashlib.sha256(v).digest())
-    st.put([("facts/_manifest.json", json.dumps({"generated": stamp}).encode(), {}),
-            ("facts/m/p=a/part.parquet", variants[1], {})])
-    facts.sync(st)
-    root = facts._root("facts/")
-    part = root / "m/p=a/part.parquet"
-    assert facts.recent_mirror(st, "facts/", root) is True
-    for raw in (variants[0], variants[2]):
-        part.write_bytes(raw)
-        assert facts.recent_mirror(st, "facts/", root) is False
 
 
 @pytest.mark.parametrize("options", [[], ["--head", "1"], ["--tail", "1"], ["--start", "1", "--end", "2"]])

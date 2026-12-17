@@ -30,39 +30,51 @@ def _catalog_files(st, prefix):
             if e["path"].endswith((".parquet", ".json"))}
 
 
-def recent_mirror(st, prefix, root):
-    """Called under the mirror lock. Only serve a completed, recent publication
-    matching the held catalog. Never refresh a shared mirror from a lagging catalog."""
+def _version(root: Path):
+    """Identity of the publication in the mirror; None with no mirror, or while a writer is replacing its parts."""
+    try:
+        if (root / ".pending").exists():
+            return None
+        s = (root / ".shas.json").stat()
+        return s.st_ino, s.st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def mirror_age(root: Path) -> float | None:
+    """Seconds since the mirror was last synced with a catalog; None when there is no complete mirror."""
+    v = _version(root)
+    return None if v is None else max(0.0, time.time() - v[1] / 1e9)
+
+
+def published_age(root: Path) -> float | None:
+    """Seconds since the producer generated the facts in the mirror (its manifest); None when it does not say."""
     from datetime import datetime, timezone
     try:
-        state = root / ".shas.json"
-        known = json.loads(state.read_bytes())
-        raw = (root / "_manifest.json").read_bytes()
-        if hashlib.sha256(raw).hexdigest() != known["_manifest.json"]:
-            return False
-        generated = datetime.fromisoformat(json.loads(raw)["generated"].replace("Z", "+00:00"))
-        age = (datetime.now(timezone.utc) - generated).total_seconds()
-        if not 0 <= age <= 600:
-            return False
-        if known != _catalog_files(st, prefix):
-            return False
-        files = {str(p.relative_to(root)) for table in tables(root)
-                 for p in (root / table).rglob("*.parquet")}
-        expected = {k for k in known if k.endswith(".parquet")}
-        if files != expected:
-            return False
-        # A killed writer can replace a part before committing state. Even a
-        # later no-op sync can then stamp the old inventory over mixed data.
-        for key in expected:
-            digest = hashlib.sha256()
-            with (root / key).open("rb") as part:
-                while block := part.read(shutil.COPY_BUFSIZE):
-                    digest.update(block)
-            if digest.hexdigest() != known[key]:
-                return False
-        return True
+        doc = json.loads((root / "_manifest.json").read_bytes())
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(doc["generated"].replace("Z", "+00:00"))).total_seconds()
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False
+        return None
+
+
+def read_published(root: Path, read, tries: int = 40):
+    """read() over one whole publication, without a lock: a warm sync holds the mirror lock for a minute, but replaces
+    parts only between writing .pending and removing it. A result (or error) that overlapped a replacement is dropped
+    and read again. Raises TimeoutError when no complete mirror shows up."""
+    for _ in range(tries):
+        before = _version(root)
+        if before is not None:
+            out = err = None
+            try:
+                out = read()
+            except Exception as e:
+                err = e
+            if _version(root) == before:
+                if err is not None:
+                    raise err
+                return out
+        time.sleep(0.05)
+    raise TimeoutError("facts mirror is being replaced")
 
 
 def _recover_parts(root, have, pending):

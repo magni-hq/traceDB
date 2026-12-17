@@ -58,7 +58,7 @@ def _facts_remote(host: str, a) -> int:
     """`tracedb facts` on TRACEDB_ASK_HOST: the box next to the store keeps the Parquet cache warm."""
     import shlex, subprocess
     args = ["facts", *([a.sql] if a.sql else []), "--prefix", a.prefix, "--limit", str(a.limit)] + \
-        (["--schema"] if a.schema else []) + (["--json"] if a.json else [])
+        (["--schema"] if a.schema else []) + (["--json"] if a.json else []) + (["--fresh"] if a.fresh else [])
     cmd = ("set -a; [ -f ~/.config/tracedb/env ] && . ~/.config/tracedb/env; set +a; "
            "T=$(command -v tracedb || echo ~/.local/bin/tracedb); exec \"$T\" " + shlex.join(args))
     return subprocess.call(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd])
@@ -72,36 +72,41 @@ def _facts(st, a) -> int:
         db = F.claims_db(root)
         print(json.dumps({"claims_db": str(db) if db else None, "seconds": round(time.time() - t, 2)}))
         return 0 if db else 2
-    from .store import read_lock_wait
-    if st.sync(lock_wait=read_lock_wait()).get("behind"):
-        import fcntl
-        root = F._root(a.prefix)
-        root.mkdir(parents=True, exist_ok=True)
-        with (root / ".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
-            if F.recent_mirror(st, a.prefix, root):
-                print("facts: catalog busy, using cached publication within 10 minutes", file=sys.stderr)
-                return _facts_output(F, root, a)
+    root = F._root(a.prefix)
+    age = F.mirror_age(root)
+    if a.fresh:
         st.sync()
-    return _facts_output(F, F.Path(F.sync(st, a.prefix)["root"]), a)
-
-
-def _facts_output(F, root, a):
-    if a.schema or not a.sql:
-        o = F.schema(root)
-        print(json.dumps(o, indent=1, default=str))
-        return 0
+        F.sync(st, a.prefix)
+    elif age is None or age > float(os.environ.get("TRACEDB_FACTS_TTL", 600)):
+        # A timer (--warm) keeps the mirror current, often from a newer catalog than this process holds, so a recent
+        # mirror is read without touching the catalog. An old one is synced, but never by queueing behind (or running)
+        # a catalog rebuild, which takes minutes: the mirror held answers, with its age on stderr.
+        from .store import read_lock_wait
+        behind = st.sync_incremental(lock_wait=read_lock_wait()).get("behind")
+        if behind and age is None:
+            st.sync()
+        if age is None or not behind:
+            F.sync(st, a.prefix, wait=age is None)
     try:
-        cols, rows = F.query(root, a.sql, a.limit)
+        text = F.read_published(root, lambda: _facts_text(F, root, a))
     except Exception as e:                                    # duckdb.Error and friends: one line, not a traceback
         msg = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
         print(f"facts: {msg} (tables: {', '.join(F.tables(root)) or 'none'}; columns: --schema)", file=sys.stderr)
         return 2
-    if a.json:
-        print(json.dumps([dict(zip(cols, r)) for r in rows], default=str))
-    else:
-        print(F.render(cols, rows))
+    made = F.published_age(root)
+    if made is not None and made > 900:
+        print(f"facts: published {made / 60:.0f} min ago (--fresh waits for the newest)", file=sys.stderr)
+    print(text)
     return 0
+
+
+def _facts_text(F, root, a) -> str:
+    if a.schema or not a.sql:
+        return json.dumps(F.schema(root), indent=1, default=str)
+    cols, rows = F.query(root, a.sql, a.limit)
+    if a.json:
+        return json.dumps([dict(zip(cols, r)) for r in rows], default=str)
+    return F.render(cols, rows)
 
 
 def _ctx(a) -> int:
@@ -172,6 +177,8 @@ def main(argv=None):
     p.add_argument("sql", nargs="?"); p.add_argument("--schema", action="store_true")
     p.add_argument("--prefix", default="facts/"); p.add_argument("--limit", type=int, default=1000)
     p.add_argument("--local", action="store_true", help="never route to $TRACEDB_ASK_HOST")
+    p.add_argument("--fresh", action="store_true", help="sync the catalog and the mirror first, however long it takes "
+                                                        "(default: a mirror synced within TRACEDB_FACTS_TTL, 600 s)")
     p.add_argument("--warm", action="store_true", help="sync facts/ now and build the claims index `ask` reads; exit 2 "
                    "if it cannot be built (no pyarrow / FTS5)")
     p = sp.add_parser("ctx", help="everything about one team or topic in one call (site provider: $TRACEDB_CTX_CMD / tracedb-ctx)")
