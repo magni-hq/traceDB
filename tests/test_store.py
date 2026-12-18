@@ -962,3 +962,72 @@ def test_foreign_merge_sweeps_missing_paths_without_second_catalog_scan(tmp_path
     assert all(replica.locate(p) is None for p in missing)
     assert [replica.read(p) for p in ("keep", "edit", "restore", "new")] == [
         b"initial", b"changed", b"back", b"added"]
+
+
+# A compacted store must be caught up with without expanding the merged segment in memory.
+def _lm_store(tmp_path, name):
+    return Store(LocalBackend(str(tmp_path / "bucket")), cache_dir=str(tmp_path / name))
+
+
+def _rows(st):
+    return sorted(tuple(r) for r in st.db.execute("SELECT path,sha,size FROM entries"))
+
+
+def _big_segment(st, n):
+    """One merged segment of n rows that expands far beyond its compressed size."""
+    import zlib
+    pad = "m" * 2000
+    raw = b"\n".join(json.dumps({"p": f"d/{i:06d}", "h": f"{i:064x}", "n": 1, "k": "a" * 64, "o": i, "c": 1, "b": [1],
+                                 "x": "raw", "m": {"pad": pad}}, separators=(",", ":")).encode() for i in range(n))
+    blob = zlib.compress(raw, 1)
+    sid = sys.modules[Store.__module__]._sha(blob)
+    st.b.put_if_absent(f"segments/{sid}.seg", blob)
+    _, etag = st.b.get_head()
+    st.b.cas_head(json.dumps({"v": 1, "segments": [sid], "ts": 0}).encode(), etag)
+    return len(raw)
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_merged_segment_is_applied_in_bounded_memory(tmp_path, held):
+    import tracemalloc
+    st = _lm_store(tmp_path, "c")
+    if held:  # a catalog that already holds other segments: the rebuild after a compaction
+        st.put([("old/x", b"x", None)])
+        st.sync()
+    size = _big_segment(st, 40000)
+    tracemalloc.start()
+    try:
+        st.sync()
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert st.count() == 40000
+    assert st.locate("d/039999")["sha"] == f"{39999:064x}"
+    assert st.locate("old/x") is None
+    assert size > 80e6 and peak < size / 2
+    st.close()
+
+
+def test_rebuild_keeps_newest_rows_and_drops_deleted(tmp_path):
+    w, r = _lm_store(tmp_path, "w"), _lm_store(tmp_path, "r")
+    w.put([("a", b"1", None), ("b", b"1", None), ("gone \u00e9", b"1", None)])
+    r.sync()
+    w.put([("a", b"2", None)])
+    w.delete(["gone \u00e9"])       # tombstone + compact
+    w.put([("b", b"3", None), ("c", b"1", None)])
+    r.sync()
+    fresh = _lm_store(tmp_path, "f")
+    fresh.sync()
+    assert _rows(r) == _rows(fresh)
+    assert [p for p, *_ in _rows(r)] == ["a", "b", "c"]
+    assert (r.read("a"), r.read("b")) == (b"2", b"3")
+    for s in (w, r, fresh):
+        s.close()
+
+
+def test_truncated_segment_is_refused():
+    import zlib
+    blob = zlib.compress(b"\n".join(b"row %d" % i for i in range(1000)))
+    assert len(list(sys.modules[Store.__module__]._seg_lines(blob))) == 1000
+    with pytest.raises(IOError):
+        list(sys.modules[Store.__module__]._seg_lines(blob[:-20]))
