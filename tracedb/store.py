@@ -97,6 +97,15 @@ CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 _ROW_KEY = re.compile(rb'\{"p":("(?:[^"\\]|\\.)*"),"h":"([0-9a-f]*)","n":\d+,(?:"e":\[\{)?"k":"([^"]*)","o":(\d+)')
 
 
+# a flat row exactly as _wire_row writes it: its columns are cut out of the line instead of parsed and re-encoded
+_FLAT_ROW = re.compile(
+    r'\{"p":("(?:[^"\\]|\\.)*"),"h":"([0-9a-f]*)","n":(\d+),"k":"([0-9a-f]*)","o":(\d+),"c":(\d+),'
+    r'"b":(\[[\d,]*\]),"x":"([^"\\]*)","m":(\{.*\})\}')
+
+# A reader this many segments behind replays them after a compaction; further behind, it reads the merged segment.
+REPLAY_MAX = 5000
+_LINEAGE_STEPS = 200  # compactions a reader looks back through to find the catalog it holds
+
 _APPLY_ROWS = 2000  # rows parsed and written at a time while applying a segment
 
 
@@ -119,6 +128,14 @@ def _seg_lines(blob: bytes):
         raise IOError("segment incomplete")
     if carry:
         yield carry
+
+
+def _line_path(quoted: bytes) -> str:
+    return json.loads(quoted) if b"\\" in quoted else quoted[1:-1].decode()
+
+
+class _Unsorted(Exception):
+    """A segment whose paths are not strictly ascending cannot be merged against the catalog in one pass."""
 
 
 def _sha(b: bytes) -> str:
@@ -159,14 +176,6 @@ class _DB:
         with self._l:
             cur = self._c.execute(sql, args)
             return _Rows(cur.fetchall() if cur.description else [])
-
-    def stream(self, sql):
-        """Rows of a full scan one by one, for scans too big for fetchall. Only for a caller holding the write lock."""
-        cur = self._c.cursor()
-        try:
-            yield from cur.execute(sql)
-        finally:
-            cur.close()
 
     def executemany(self, sql, seq):
         with self._l:
@@ -237,6 +246,7 @@ class Store:
         self._stamp = os.path.join(self.dir, "last_sync")
         self._warmed = False
         self._lock = threading.RLock()
+        self._merged_from: dict = {}  # merged segment id -> ids it merged (immutable)
         self.stats = {"requests": 0, "bytes": 0, "cache_hits": 0}
 
     def close(self):
@@ -292,14 +302,22 @@ class Store:
             if plan is None:
                 self._touch_stamp()
                 return {"segments": len(ids), "new": 0}
-            if defer_rebuild and plan[0]:
-                return {"segments": len(ids), "new": 0, "behind": len(plan[1])}
             # A local compactor may have published HEAD but not yet renamed
             # the catalog segments. This hint only affects prefetch. Recheck
             # under the write lock before trusting any of the cached rows.
             replacing, missing = plan
             pending = replacing and self._local_merge(ids)
-            blobs = self._fetch_segments(ids[1:] if pending else missing)
+            replay = self._replay(ids) if replacing and not pending else None
+            if replay is not None:
+                try:
+                    blobs = self._fetch_segments(replay)
+                except Exception as e:  # gc removed a merged segment: the merge itself still has every row
+                    log.info("sync: cannot replay the segments a compaction merged (%s)", e)
+                    replay = None
+            if defer_rebuild and replacing and replay is None:
+                return {"segments": len(ids), "new": 0, "behind": len(missing)}
+            if replay is None:
+                blobs = self._fetch_segments(ids[1:] if pending else missing)
             try:
                 self.db.begin_write(lock_wait)
             except sqlite3.OperationalError as e:
@@ -321,6 +339,14 @@ class Store:
                     ids = self._segment_ids()
                     plan = self._missing(ids)
                 rebuild, new = plan or (False, [])
+                if rebuild and replay is not None:  # decided again: another process may have moved the catalog
+                    replay = self._replay(ids)
+                    if replay is not None and all(i in blobs or i in ids for i in replay):
+                        rebuild, new = False, replay
+                    else:
+                        replay = None
+                else:
+                    replay = None
                 if rebuild and defer_rebuild:
                     # Another process may have changed the local catalog during the fetch.
                     self.db.rollback()
@@ -329,52 +355,133 @@ class Store:
                     self.db.execute("DELETE FROM segs")
                     self.db.execute("INSERT INTO segs VALUES(?,0)", (ids[0],))
                     rebuild, new = False, ids[1:]
-                known = None
-                if rebuild:
-                    # HEAD is only appended to or compacted, and a compaction keeps every path but deleted ones, so the
-                    # merged segment upserts onto the catalog we hold: write only rows we do not hold, then drop the
-                    # paths HEAD no longer has. DELETE + re-insert of ~1M rows
-                    # took 30-60 s per reader after every compaction (~every 20 min) and stalled every writer sharing it.
-                    # A row is identified by (path, sha, first extent's pack + offset): the same content re-put after
-                    # a change lands in a new pack, so (path, sha) alone is not enough. Matching that key on the raw
-                    # line skips the JSON parse of the ~1M unchanged lines (17 s -> ~5 s); a line the pattern does not
-                    # match is parsed and applied as before.
-                    log.info("sync: compaction replaced segments, upserting changed rows from %d segment(s)", len(ids))
-                    self.db.execute("DELETE FROM segs")
-                    # path -> hash(row held for it), not the row's strings: those took gigabytes at ~3.3M paths.
-                    # A path is dropped the first time HEAD names it, so a newer row later in HEAD (a segment spliced
-                    # after the merge, which this reader may already hold) is applied again after the merge's older one.
-                    known = {json.dumps(p).encode(): hash((h.encode(), (k or "").encode(), str(o).encode()))
-                             for p, h, k, o in self.db.stream("SELECT path,sha,pack,off FROM entries")}
-                late = [i for i in new if i not in blobs]  # a plan built before another process's rebuild
+                late = [i for i in dict.fromkeys(new) if i not in blobs]  # a plan built before another process's rebuild
                 blobs.update(self._fetch_segments(late))
-                for i in new:
-                    batch = []
-                    for l in _seg_lines(blobs.pop(i)):
-                        if known is not None:
-                            m = _ROW_KEY.match(l)
-                            p = m.group(1) if m else json.dumps(json.loads(l)["p"]).encode()
-                            held = known.pop(p, None)
-                            if m is not None and held == hash(m.groups()[1:]):
-                                continue
-                        batch.append(json.loads(l))
-                        if len(batch) >= _APPLY_ROWS:
-                            self._apply(batch)
-                            batch = []
-                    self._apply(batch)
-                    self.db.execute("INSERT OR REPLACE INTO segs VALUES(?,?)", (i, ids.index(i)))
-                if known is not None:  # a compaction drops deleted paths: drop the ones it no longer holds
-                    # Every path HEAD named was popped, so what is left was deleted (no second scan under the lock).
-                    if known:
-                        log.info("sync: %d entr(ies) no longer in HEAD removed", len(known))
-                        self.db.executemany("DELETE FROM entries WHERE path=?", ((json.loads(p),) for p in known))
-                    self.db.execute("INSERT OR REPLACE INTO kv VALUES('gone_sweep','1')")
+                if replay is not None:
+                    log.info("sync: replaying %d segment(s) a compaction merged", len(new))
+                    for i in new:
+                        self._apply_lines(_seg_lines(blobs[i]))
+                    self.db.execute("DELETE FROM segs")
+                    self.db.executemany("INSERT INTO segs VALUES(?,?)", [(i, n) for n, i in enumerate(ids)])
+                elif rebuild:
+                    self._rebuild(new, blobs)
+                else:
+                    for i in new:
+                        self._apply_lines(_seg_lines(blobs.pop(i)))
+                        self.db.execute("INSERT OR REPLACE INTO segs VALUES(?,?)", (i, ids.index(i)))
                 self.db.commit()
             except BaseException:
                 self.db.rollback()
                 raise
             self._touch_stamp()
             return {"segments": len(ids), "new": len(new)}
+
+    def _rebuild(self, ids: list, blobs: dict) -> None:
+        """Bring the catalog to exactly what the segments ids hold, writing only rows it does not hold yet.
+
+        HEAD is only appended to or compacted, so the first segment is (nearly) the whole catalog, in path order like
+        the catalog itself: one pass over both finds the changed rows and the paths HEAD no longer has, and keeps
+        nothing per path. DELETE + re-insert took minutes per reader after every compaction. The segments after it
+        are applied as usual: they may restore a path the merge lacks or hold a newer row than the merge."""
+        log.info("sync: compaction replaced segments, merging changed rows from %d segment(s)", len(ids))
+        self.db.execute("DELETE FROM segs")
+        fresh = not self.db.execute("SELECT 1 FROM entries LIMIT 1")
+        if fresh:  # sorting the index once at the end beats millions of inserts at random places
+            self.db.execute("DROP INDEX IF EXISTS entries_sha")
+        for n, i in enumerate(ids):
+            blob = blobs.pop(i)
+            if n or fresh:
+                self._apply_lines(_seg_lines(blob))
+            else:
+                self.db.execute("SAVEPOINT merge_base")
+                try:
+                    gone = self._merge_base(blob)
+                except _Unsorted:  # only a segment nobody compacted yet, so a small one
+                    self.db.execute("ROLLBACK TO merge_base")
+                    self.db.execute("DELETE FROM entries")
+                    self._apply_lines(_seg_lines(blob))
+                else:
+                    if gone:
+                        log.info("sync: %d entr(ies) not in the merged segment removed", gone)
+                self.db.execute("RELEASE merge_base")
+            self.db.execute("INSERT OR REPLACE INTO segs VALUES(?,?)", (i, n))
+        if fresh:
+            self.db.execute("CREATE INDEX entries_sha ON entries(sha)")
+        self.db.execute("INSERT OR REPLACE INTO kv VALUES('gone_sweep','1')")
+
+    def _merge_base(self, blob: bytes) -> int:
+        """Merge-join a path-ordered segment with the catalog; -> paths dropped. The catalog side is read through its
+        own connection: it sees the state before this transaction, and the caller's write lock keeps that current."""
+        reader = sqlite3.connect(os.path.join(self.dir, "catalog.sqlite"))
+        try:
+            held = iter(reader.execute("SELECT path,sha,pack,off FROM entries ORDER BY path"))
+            cur, prev, gone, batch, dropped = next(held, None), None, 0, [], []
+
+            def drop(row):
+                nonlocal gone
+                gone += 1
+                dropped.append((row[0],))
+                if len(dropped) >= _APPLY_ROWS:
+                    self.db.executemany("DELETE FROM entries WHERE path=?", dropped)
+                    dropped.clear()
+
+            for l in _seg_lines(blob):
+                m = _ROW_KEY.match(l)
+                p = _line_path(m.group(1)) if m else json.loads(l)["p"]
+                if prev is not None and p <= prev:
+                    raise _Unsorted
+                prev = p
+                while cur is not None and cur[0] < p:
+                    drop(cur)
+                    cur = next(held, None)
+                if cur is not None and cur[0] == p:
+                    # (path, sha) is not enough: the same content put again after a change lands in a new pack
+                    same = m is not None and (cur[1].encode(), (cur[2] or "").encode(), cur[3]) == \
+                        (m.group(2), m.group(3), int(m.group(4)))
+                    cur = next(held, None)
+                    if same:
+                        continue
+                batch.append(l)
+                if len(batch) >= _APPLY_ROWS:
+                    self._apply_lines(batch)
+                    batch = []
+            while cur is not None:
+                drop(cur)
+                cur = next(held, None)
+            self._apply_lines(batch)
+            self.db.executemany("DELETE FROM entries WHERE path=?", dropped)
+            return gone
+        finally:
+            reader.close()
+
+    def _lineage(self, sid: str) -> Optional[list]:
+        """The segments a compaction merged into sid, in order, or None when it did not record them."""
+        if sid not in self._merged_from:
+            try:
+                self._merged_from[sid] = json.loads(self.b.get(f"segments/{sid}.from"))
+            except Exception:  # each backend has its own "no such key"; without the record the merge is read instead
+                return None
+            self.stats["requests"] += 1
+        return self._merged_from[sid]
+
+    def _replay(self, ids: list) -> Optional[list]:
+        """After a compaction: the segments to apply to the catalog held to reach HEAD, or None to rebuild.
+
+        HEAD [merge, tail...] holds the same rows as [what it merged..., tail...]. Expanding the first segment back
+        until it is the one this catalog starts with shows which segments it lacks: usually a few small ones, where
+        the merge is hundreds of megabytes."""
+        have = [sid for sid, in self.db.execute("SELECT id FROM segs ORDER BY ord")]
+        if not have or not self.db.execute("SELECT 1 FROM kv WHERE k='gone_sweep' AND v='1'"):
+            return None
+        log_ids = list(ids)
+        for _ in range(_LINEAGE_STEPS):
+            if log_ids[:len(have)] == have:
+                return log_ids[len(have):]
+            merged = self._lineage(log_ids[0])
+            if not merged or len(merged) + len(log_ids) - 1 - len(have) > REPLAY_MAX:
+                return None
+            log_ids = merged + log_ids[1:]
+        return None
 
     def _local_merge(self, ids):
         """Match the exact ordered catalog used to encode this HEAD's first segment."""
@@ -474,12 +581,39 @@ class Store:
                     "b": x["b"], "x": x["x"], "m": r["m"]}
         return {"p": r["p"], "h": r["h"], "n": r["n"], "e": r["e"], "m": r["m"]}
 
+    def _apply_lines(self, lines) -> None:
+        """Apply segment lines in order, a bounded batch at a time."""
+        flat, other = [], []
+        for l in lines:
+            m = _FLAT_ROW.fullmatch(l.decode())
+            if m:
+                if other:
+                    self._apply(other)
+                    other = []
+                p, h, n, k, o, c, b, x, meta = m.groups()
+                flat.append((json.loads(p) if "\\" in p else p[1:-1], h, int(n), k, int(o), int(c), b, x, meta,
+                             f'[{{"k":"{k}","o":{o},"c":{c},"b":{b},"x":"{x}","r":{n}}}]'))
+            else:
+                if flat:
+                    self._insert(flat)
+                    flat = []
+                other.append(json.loads(l))
+            if len(flat) + len(other) >= _APPLY_ROWS:
+                self._insert(flat)
+                self._apply(other)
+                flat, other = [], []
+        self._insert(flat)
+        self._apply(other)
+
+    def _insert(self, rows) -> None:
+        self.db.executemany("INSERT OR REPLACE INTO entries VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
+
     def _apply(self, rows):
         out = []
         for r in rows:
             if r.get("d"):  # tombstone (Store.delete): rows before it in this batch are written first
                 if out:
-                    self.db.executemany("INSERT OR REPLACE INTO entries VALUES(?,?,?,?,?,?,?,?,?,?)", out)
+                    self._insert(out)
                     out = []
                 self.db.execute("DELETE FROM entries WHERE path=?", (r["p"],))
                 continue
@@ -488,7 +622,7 @@ class Store:
             out.append((r["p"], r["h"], r["n"], f["k"], f["o"], f["c"], json.dumps(f["b"], separators=(",", ":")),
                         f["x"], json.dumps(r.get("m") or {}, separators=(",", ":")),
                         json.dumps(ex, separators=(",", ":"))))
-        self.db.executemany("INSERT OR REPLACE INTO entries VALUES(?,?,?,?,?,?,?,?,?,?)", out)
+        self._insert(out)
 
     def count(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
@@ -696,6 +830,8 @@ class Store:
             sid = _sha(seg)
             self.b.put_if_absent(f"segments/{sid}.seg", seg)
             if exact:
+                # Before HEAD names the merge, so every reader that sees it can replay instead of rebuilding.
+                self.b.put_if_absent(f"segments/{sid}.from", json.dumps(snap).encode())
                 # Publish the local mapping before the remote swap, never
                 # holding the catalog writer across the network request.
                 with self._lock:
