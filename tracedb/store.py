@@ -97,6 +97,30 @@ CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 _ROW_KEY = re.compile(rb'\{"p":("(?:[^"\\]|\\.)*"),"h":"([0-9a-f]*)","n":\d+,(?:"e":\[\{)?"k":"([^"]*)","o":(\d+)')
 
 
+_APPLY_ROWS = 2000  # rows parsed and written at a time while applying a segment
+
+
+def _seg_lines(blob: bytes):
+    """Yield a segment's rows without expanding it whole: the merged segment of a store with millions of rows is
+    gigabytes of JSON, and holding it plus its parsed rows could exhaust memory on the first read after a compaction."""
+    d, carry, view = zlib.decompressobj(), b"", memoryview(blob)
+    for a in range(0, len(blob), 65536):
+        data = view[a:a + 65536]
+        while data:  # at most 1 MiB out per step, however well the input compresses
+            lines = (carry + d.decompress(data, 1 << 20)).split(b"\n")
+            data = d.unconsumed_tail
+            carry = lines.pop()
+            yield from (l for l in lines if l)
+    tail = carry + d.flush()
+    lines = tail.split(b"\n")
+    carry = lines.pop()
+    yield from (l for l in lines if l)
+    if not d.eof:
+        raise IOError("segment incomplete")
+    if carry:
+        yield carry
+
+
 def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
@@ -135,6 +159,14 @@ class _DB:
         with self._l:
             cur = self._c.execute(sql, args)
             return _Rows(cur.fetchall() if cur.description else [])
+
+    def stream(self, sql):
+        """Rows of a full scan one by one, for scans too big for fetchall. Only for a caller holding the write lock."""
+        cur = self._c.cursor()
+        try:
+            yield from cur.execute(sql)
+        finally:
+            cur.close()
 
     def executemany(self, sql, seq):
         with self._l:
@@ -309,35 +341,33 @@ class Store:
                     # match is parsed and applied as before.
                     log.info("sync: compaction replaced segments, upserting changed rows from %d segment(s)", len(ids))
                     self.db.execute("DELETE FROM segs")
-                    # path -> the row held for it. A path is dropped once any segment of this pass writes it, so
-                    # a newer row later in HEAD (a segment spliced after the merge, which this reader may already
-                    # hold) is applied again after the merge's older row for that path.
-                    known = {json.dumps(p).encode(): (h.encode(), (k or "").encode(), str(o).encode())
-                             for p, h, k, o in self.db.execute("SELECT path,sha,pack,off FROM entries")}
-                    seen = set()  # every path HEAD holds, as its JSON bytes in the segment line
+                    # path -> hash(row held for it), not the row's strings: those took gigabytes at ~3.3M paths.
+                    # A path is dropped the first time HEAD names it, so a newer row later in HEAD (a segment spliced
+                    # after the merge, which this reader may already hold) is applied again after the merge's older one.
+                    known = {json.dumps(p).encode(): hash((h.encode(), (k or "").encode(), str(o).encode()))
+                             for p, h, k, o in self.db.stream("SELECT path,sha,pack,off FROM entries")}
                 late = [i for i in new if i not in blobs]  # a plan built before another process's rebuild
                 blobs.update(self._fetch_segments(late))
                 for i in new:
-                    lines = zlib.decompress(blobs[i]).splitlines()
-                    if known is not None:
-                        keep = []
-                        for l in lines:
+                    batch = []
+                    for l in _seg_lines(blobs.pop(i)):
+                        if known is not None:
                             m = _ROW_KEY.match(l)
                             p = m.group(1) if m else json.dumps(json.loads(l)["p"]).encode()
-                            seen.add(p)
-                            if m is None or known.get(p) != m.groups()[1:]:
-                                keep.append(l)
-                                known.pop(p, None)
-                        lines = keep
-                    self._apply([json.loads(l) for l in lines])
+                            held = known.pop(p, None)
+                            if m is not None and held == hash(m.groups()[1:]):
+                                continue
+                        batch.append(json.loads(l))
+                        if len(batch) >= _APPLY_ROWS:
+                            self._apply(batch)
+                            batch = []
+                    self._apply(batch)
                     self.db.execute("INSERT OR REPLACE INTO segs VALUES(?,?)", (i, ids.index(i)))
                 if known is not None:  # a compaction drops deleted paths: drop the ones it no longer holds
-                    # Every key popped from known was seen in HEAD. Unseen old keys
-                    # therefore remain here, without a second table scan under the writer lock.
-                    gone = [(json.loads(key),) for key in known if key not in seen]
-                    if gone:
-                        log.info("sync: %d entr(ies) no longer in HEAD removed", len(gone))
-                        self.db.executemany("DELETE FROM entries WHERE path=?", gone)
+                    # Every path HEAD named was popped, so what is left was deleted (no second scan under the lock).
+                    if known:
+                        log.info("sync: %d entr(ies) no longer in HEAD removed", len(known))
+                        self.db.executemany("DELETE FROM entries WHERE path=?", ((json.loads(p),) for p in known))
                     self.db.execute("INSERT OR REPLACE INTO kv VALUES('gone_sweep','1')")
                 self.db.commit()
             except BaseException:

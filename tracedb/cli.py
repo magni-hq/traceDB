@@ -319,6 +319,9 @@ def main(argv=None):
                 skipped = ix.cold_skipped(a.prefix, a.cold if a.cold is not None else os.environ.get("TRACEDB_SEARCH_COLD") == "1")
                 if skipped and len(hits) < (a.limit if a.limit > 0 else 1):
                     print(f"tracedb search: cold prefixes not searched: {' '.join(skipped)} (add --cold)", file=sys.stderr)
+                if ix.skipped:  # [] must not read as "nothing matches" when the index is not downloaded
+                    print(f"search: partial, {len(ix.skipped)} index generation(s) not downloaded here "
+                          "(run `index prefetch`, or use `ask`)", file=sys.stderr)
                 eff = MAX_LIMIT if a.limit <= 0 else min(a.limit, MAX_LIMIT)
                 if eff == MAX_LIMIT and len(hits) >= MAX_LIMIT:  # never a silent cut: say the list may be partial
                     print(f"tracedb search: capped at {MAX_LIMIT} hits (asked {a.limit}); more may exist, "
