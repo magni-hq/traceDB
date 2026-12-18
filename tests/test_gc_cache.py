@@ -62,7 +62,7 @@ def test_gc_after_compact_keeps_reads(tmp_path):
     for k in keys(st, "segments/"):
         age(st, k, 9999)
     r = st.gc(grace_seconds=60, dry_run=False)
-    assert r["deleted"] == 3 and len(keys(st, "segments/")) == 1
+    assert r["deleted"] == 3 and sum(k.endswith(".seg") for k in keys(st, "segments/")) == 1
     assert st.verify(deep=True)["ok"]
 
 

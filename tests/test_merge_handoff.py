@@ -175,6 +175,7 @@ def test_remote_merge_prefetched_before_write_lock(tmp_path, monkeypatch):
     p.put([("a", b"new", None)], compact=False)
     p.delete(["b"], compact=False)
     merged = p.compact()["segment"]
+    p.b.delete(f"segments/{merged}.from")  # not recorded what it merged: q must read the merge itself
     fetch = q._fetch_segments
     calls = []
     def track(ids):

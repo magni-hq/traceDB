@@ -25,6 +25,7 @@ def gc(store, grace_seconds: float = 3600, dry_run: bool = True) -> dict:
     raw, _ = b.get_head()  # after listing, see docstring
     head_segs = list(json.loads(raw)["segments"]) if raw else []
     live = {f"segments/{s}.seg" for s in head_segs}
+    live |= {f"segments/{s}.from" for s in head_segs}  # what a merge merged: readers replay it
     for s in head_segs:
         blob = b.get(f"segments/{s}.seg")
         for line in zlib.decompress(blob).splitlines():

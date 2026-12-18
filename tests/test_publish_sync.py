@@ -28,10 +28,15 @@ class PublishSync(unittest.TestCase):
         pub.sync_catalog(r, True)
         self.assertEqual(r.count(), 2)
         w.put([("three", b"3", None)])
-        w.compact()
-        with self.assertRaisesRegex(SystemExit, "retry"):
+        merged = w.compact()["segment"]
+        record = backend.get(f"segments/{merged}.from")
+        backend.delete(f"segments/{merged}.from")
+        with self.assertRaisesRegex(SystemExit, "retry"):  # only the merge can be read: too long for this caller
             pub.sync_catalog(r, True)
         self.assertEqual(r.count(), 2)
+        backend.put_if_absent(f"segments/{merged}.from", record)
+        pub.sync_catalog(r, True)
+        self.assertEqual(r.count(), 3)
         pub.sync_catalog(r, False)
         pub.sync_catalog(r, True)
         self.assertEqual(r.count(), 3)

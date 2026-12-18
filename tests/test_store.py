@@ -272,8 +272,8 @@ def test_sync_after_foreign_compaction_upserts_only_changes(tmp_path):
         c.put([(p, x, None)])
     c.compact()
     applied = []
-    orig = a._apply
-    a._apply = lambda rows: (applied.extend(r["p"] for r in rows), orig(rows))
+    orig = a._insert
+    a._insert = lambda rows: (applied.extend(r[0] for r in rows), orig(rows))
     a.sync()
     assert sorted(applied) == sorted(p for p, _ in items[8:])
     assert a.count() == 12 and all(a.read(p) == x for p, x in items)
@@ -890,6 +890,12 @@ def test_compact_pins_under_lock_and_encodes_outside(st, monkeypatch):
     assert events == [("select", 1), ("encode", 0)]
 
 
+def _forget_lineage(backend):
+    for k, _ in list(backend.list("segments/")):
+        if k.endswith(".from"):
+            backend.delete(k)
+
+
 def test_incremental_reader_defers_compaction(tmp_path, monkeypatch):
     backend = LocalBackend(tmp_path / "bucket")
     a = Store(backend, cache_dir=str(tmp_path / "a"), name="t")
@@ -901,6 +907,7 @@ def test_incremental_reader_defers_compaction(tmp_path, monkeypatch):
     assert b.read("y") == b"y"
     a.compact()
     a.put([("z", b"z", None)])
+    _forget_lineage(backend)  # a compaction that did not record what it merged
     with monkeypatch.context() as m:
         m.setattr(b, "_fetch_segments", lambda ids: pytest.fail("downloaded rebuild"))
         m.setattr(b, "_touch_stamp", lambda: pytest.fail("marked fresh"))
@@ -950,14 +957,16 @@ def test_foreign_merge_sweeps_missing_paths_without_second_catalog_scan(tmp_path
     replica.sync()
     source.delete(missing + ["restore"])
     source.put([("edit", b"changed", None), ("restore", b"back", None), ("new", b"added", None)])
+    _forget_lineage(backend)
     statements = []
     replica.db._c.set_trace_callback(statements.append)
     try:
         replica.sync()
     finally:
         replica.db._c.set_trace_callback(None)
-    scans = [q for q in statements if " from entries" in q.lower() and " where " not in q.lower()]
-    assert len(scans) == 1
+    scans = [q for q in statements if " from entries" in q.lower() and " where " not in q.lower()
+             and " limit " not in q.lower()]
+    assert scans == []  # the one pass over the catalog runs on its own connection
     assert replica.count() == 4
     assert all(replica.locate(p) is None for p in missing)
     assert [replica.read(p) for p in ("keep", "edit", "restore", "new")] == [
@@ -1031,3 +1040,93 @@ def test_truncated_segment_is_refused():
     assert len(list(sys.modules[Store.__module__]._seg_lines(blob))) == 1000
     with pytest.raises(IOError):
         list(sys.modules[Store.__module__]._seg_lines(blob[:-20]))
+
+
+# After a compaction a reader applies only the segments it lacks, and every route gives the same catalog.
+def _table(st):
+    return [tuple(r) for r in st.db.execute("SELECT * FROM entries ORDER BY path")]
+
+
+def _fetched(st, monkeypatch):
+    got, real = [], st._fetch_segments
+    monkeypatch.setattr(st, "_fetch_segments", lambda ids: (got.extend(ids), real(ids))[1])
+    return got
+
+
+def test_reader_replays_small_segments_instead_of_reading_the_merge(tmp_path, monkeypatch):
+    w, r = _lm_store(tmp_path, "w"), _lm_store(tmp_path, "r")
+    w.put([(f"a/{i}", b"%d" % i, None) for i in range(50)])
+    r.sync()
+    merges = []
+    for n in range(3):  # several compactions behind
+        w.put([(f"b/{n}", b"new", None), ("a/1", b"v%d" % n, None)])
+        w.delete([f"a/{n + 10}"], compact=False)
+        merges.append(w.compact()["segment"])
+    w.put([("tail", b"t", None)])
+    got = _fetched(r, monkeypatch)
+    r.sync()
+    assert len(got) == 7 and not set(got) & set(merges)
+    assert _table(r) == _table(w) == _table(_synced(tmp_path, "fresh"))
+    assert r.read("a/1") == b"v2" and r.locate("a/11") is None and r.read("tail") == b"t"
+    assert r.sync() == {"segments": 2, "new": 0}
+
+
+def _synced(tmp_path, name):
+    st = _lm_store(tmp_path, name)
+    st.sync()
+    return st
+
+
+def test_reader_reads_the_merge_when_a_merged_segment_is_gone(tmp_path):
+    w, r = _lm_store(tmp_path, "w"), _lm_store(tmp_path, "r")
+    w.put([("a", b"1", None), ("b", b"1", None)])
+    r.sync()
+    lost = w.put([("a", b"2", None)])["segment"]
+    w.delete(["b"])
+    w.b.delete(f"segments/{lost}.seg")
+    r.sync()
+    assert _table(r) == _table(w) and r.read("a") == b"2"
+
+
+def test_random_histories_give_one_catalog_by_every_route(tmp_path):
+    import random
+    rnd = random.Random(5)
+    w = _lm_store(tmp_path, "w")
+    names = [f"d/{i}" for i in range(25)] + ["q\"uote", "caf\u00e9/\U0001f600", "back\\slash", "\uffee", "z"]
+    replaying, merging = _lm_store(tmp_path, "r"), _lm_store(tmp_path, "m")
+    merging._lineage = lambda sid: None
+    for step in range(60):
+        for _ in range(rnd.randint(1, 4)):
+            if rnd.random() < 0.25:
+                w.delete(rnd.sample(names, 3), compact=False)
+            else:  # few distinct contents: the same bytes come back under a path that changed in between
+                w.put([(n, b"x" * rnd.randint(0, 3), rnd.choice([None, {"k": "a,\"d\":1}", "f": 1.5}]))
+                       for n in rnd.sample(names, 4)], compact=False)
+        if rnd.random() < 0.5:
+            w.compact()
+        for st in (replaying, merging):
+            if rnd.random() < 0.4:
+                st.sync()
+                assert _table(st) == _table(w), step
+    assert _table(_synced(tmp_path, "fresh")) == _table(w)
+
+
+def test_unsorted_first_segment_is_still_applied_exactly(tmp_path):
+    w, r = _lm_store(tmp_path, "w"), _lm_store(tmp_path, "r")
+    r.put([("old", b"o", None)])
+    w.put([("b", b"1", None), ("a", b"1", None), ("b", b"2", None)])  # one path twice in one segment
+    sid = w._segment_ids()[-1]
+    _, etag = w.b.get_head()
+    w.b.cas_head(json.dumps({"v": 1, "segments": [sid], "ts": 0}).encode(), etag)
+    r.sync()
+    assert [x[0] for x in _table(r)] == ["a", "b"]
+    assert _table(r) == _table(_synced(tmp_path, "fresh"))
+
+
+def test_gc_keeps_what_the_live_merge_merged(tmp_path):
+    w = _lm_store(tmp_path, "w")
+    w.put([("a", b"1", None)])
+    w.put([("b", b"1", None)])
+    sid = w.compact()["segment"]
+    w.gc(grace_seconds=-1, dry_run=False)
+    assert sorted(k for k, _ in w.b.list("segments/")) == [f"segments/{sid}.from", f"segments/{sid}.seg"]

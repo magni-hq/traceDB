@@ -122,7 +122,7 @@ def test_compact_failure_at_every_step(tmp_path_factory):
     probe = tmp_path_factory.mktemp("cp")
     b = FailingBackend(probe / "bucket"); w = setup(probe, b); b.n = 0
     w.compact(); total = b.n
-    assert total == 2
+    assert total == 3  # the merge, the record of what it merged, HEAD
     for after in (False, True):
         for k in range(total):
             tmp = tmp_path_factory.mktemp(f"c{k}{int(after)}")
@@ -278,7 +278,7 @@ class AppendingBackend(LocalBackend):
         self.n, self.race, self.merges = n, race, 0
 
     def put_if_absent(self, key, data):
-        if key.startswith("segments/"):
+        if key.startswith("segments/") and key.endswith(".seg"):
             self.merges += 1
         return super().put_if_absent(key, data)
 
