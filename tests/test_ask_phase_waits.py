@@ -9,7 +9,7 @@ from test_ask_serve import A
 
 @pytest.mark.parametrize("index_failure", [False, True])
 def test_elapsed_phases_and_page_fallback(monkeypatch, index_failure):
-    ticks = [0.0]
+    ticks = [17.0]
 
     def work(cost, value):
         def run(*args, **kwargs):
