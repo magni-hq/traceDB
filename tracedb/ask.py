@@ -314,7 +314,18 @@ def _rank(part: str, onto, ix, limit: int, timing: dict, pool=None) -> tuple[lis
     pending = pool.submit(find) if pool is not None and onto and ix else None
     t = time.time()
     try:
-        hits = ix.search(" ".join(text_terms(words, onto)), limit=limit * 3, per_file=1, snippets=True) if ix else []
+        depth = limit * 3
+        # Search deeper for cited quantities without adding unrelated text votes.
+        budget = depth * 2 if _quantities(part) else depth
+        hits = ix.search(" ".join(text_terms(words, onto)), limit=budget, per_file=1, snippets=True) if ix else []
+        extra = hits[depth:]
+        if extra:
+            hits = hits[:depth]
+            if not measurement_excerpt(part, hits):
+                for candidate in extra:
+                    if measurement_excerpt(part, [candidate]):
+                        hits.append(candidate)
+                        break
     except Exception as e:  # the ontology alone still answers
         hits, timing["search_error"] = [], repr(e)[:200]
     timing["search"] = round(timing.get("search", 0) + time.time() - t, 2)
@@ -575,10 +586,14 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
     return out
 
 
+def _quantities(question):
+    return set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?\s*(?:[a-zA-Z]+/s|[kKMGT]i?B|ms|seconds)\b",
+                                question))
+
+
 def measurement_excerpt(question, hits):
     """Find a cited code or result excerpt with the requested quantity and context."""
-    quantities = set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?\s*(?:[a-zA-Z]+/s|[kKMGT]i?B|ms|seconds)\b",
-                                question))
+    quantities = _quantities(question)
     if not quantities:
         return None
     words = set(re.findall(r"\b[a-z]\w{2,}", question.lower()))
