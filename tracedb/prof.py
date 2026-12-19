@@ -758,6 +758,9 @@ def candidates(db, prefix: str, exclude: Iterable[str]) -> list[tuple[str, str, 
     ex = tuple(exclude)
     return sorted((p, s, z) for p, s, z, known in rows
                   if (known or re.search("trace|prof", os.path.basename(p), re.I))
+                  # Nsight ships Python report definitions named cuda_gpu_kern_*.
+                  # Keep extensionless report output and files below matching directories.
+                  and not p.lower().endswith((".py", ".pyc"))
                   and not p.startswith(ex))
 
 

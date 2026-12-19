@@ -1341,3 +1341,14 @@ def test_request_revision_read_error_is_not_an_owner(split_sample, monkeypatch, 
 ])
 def test_request_revision_content_owner(status, reason, owns):
     assert prof._owns_content(dict(status=status, reason=reason)) is owns
+
+
+def test_prof_candidates_skip_nsight_scripts_keep_reports(store):
+    prefix = "traces/nsys/"
+    scripts = ["reports/cuda_gpu_kern_sum.py", "cuda_gpu_kern_hist/__init__.py",
+               "reports/__pycache__/cuda_gpu_kern_pace.cpython-312.pyc", "cuda_gpu_kern_sum.PY",
+               "per_request_check.py", "trace.json.py"]
+    exports = ["cuda_gpu_kern_sum", "cuda_gpu_kern_sum.csv", "cuda_gpu_kern_hist.txt",
+               "cuda_gpu_kern_sum.py/report.csv", "cuda_gpu_kern_sum.nsys-rep", "per_request.py/requests.jsonl"]
+    store.put([(prefix + name, b"sample", None) for name in scripts + exports])
+    assert [p for p, _, _ in prof.candidates(store.db, prefix, [])] == sorted(prefix + name for name in exports)
