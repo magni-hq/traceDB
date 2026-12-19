@@ -202,14 +202,19 @@ def test_local_registry_avoids_rebuilding_and_downloading_lanes(tmp_path, monkey
         assert out["registry"]["source"] == "live via local"
         assert out["stallwatch"]["source"] == "live via local"
     assert not calls and reads == ["instances", "instances"]
-    for bad in ('{"rows":[]}', '{', None):
+    for bad in ('[]', '{}', '{"rows":[]}', '{', None):
         if bad is None:
             file.unlink()
         else:
             file.write_text(bad)
         assert "lanes" in ask._live_fetch()[0]
-    assert len(calls) == 3
+    assert len(calls) == 5
     file.write_text('{"rows":[{"lane":"a","status":"active"}]}')
     (tmp_path / ".local/state/stallwatch/status.json").write_text("{")
     assert "lanes" in ask._live_fetch()[0]
-    assert len(calls) == 4
+    assert len(calls) == 6
+
+    for got in ({}, {"registry": {"rows": []}}):
+        reads.clear()
+        ask.live_summary(SimpleNamespace(read=read), (got, "local"))
+        assert reads == ["manifest", "instances"]
