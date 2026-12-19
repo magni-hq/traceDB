@@ -13,6 +13,7 @@ only the full-text index answers.
 """
 from __future__ import annotations
 import os, re, subprocess, threading, time
+from time import monotonic
 from concurrent.futures import ThreadPoolExecutor
 
 # question words that only dilute an AND query ("where is the dashboard" -> "dashboard")
@@ -511,16 +512,25 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         cl_t = threading.Thread(target=lambda: cl_box.append(facts_claims(store, question)), daemon=True)
         num_t.start()
         cl_t.start()
+        # Caller phases are disjoint. Search and find overlap inside rank.
+        phase = monotonic()
         onto = _load_onto()
+        timing["ontology"] = round(monotonic() - phase, 3)
+        phase = monotonic()
         try:
             ix = f_ix.result()
         except Exception as e:
             ix, timing["search_error"] = None, repr(e)[:200]
+        timing["index_wait"] = round(monotonic() - phase, 3)
+        phase = monotonic()
         lists, queries = [], []
         for part in parts:
             r, q = _rank(part, onto, ix, limit, timing, ex)
             lists.append(r); queries.append(q)
+        timing["rank"] = round(monotonic() - phase, 3)
+        phase = monotonic()
         extra = f_also.result()
+        timing["also_wait"] = round(monotonic() - phase, 3)
         t = time.time()
         wait = float(os.environ.get("TRACEDB_ASK_FACTS_TIMEOUT", 3))
         num_t.join(wait)
@@ -555,6 +565,7 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
         timing["index_skipped_gens"] = len(ix.skipped)
     if f_live is not None:
         out["live"] = live
+    phase = monotonic()
     if page and len(parts) == 1:
         try:
             complete = prefer_complete_page(store, ranked, q, fallback=True)
@@ -571,6 +582,7 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
                 except Exception:
                     continue
                 break
+    timing["page"] = round(monotonic() - phase, 3)
     out["timing"]["total"] = round(time.time() - t0, 2)
     return out
 
