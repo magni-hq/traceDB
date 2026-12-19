@@ -182,7 +182,7 @@ def test_local_registry_avoids_rebuilding_and_downloading_lanes(tmp_path, monkey
     for path in ("lab/rsi-vis/lanes.py", ".local/state/stallwatch/status.json", "rsi-vis-data/registry.json"):
         file = tmp_path / path
         file.parent.mkdir(parents=True)
-        file.write_text("{}")
+        file.write_text('{"units": []}')
     calls = []
     reads = []
 
@@ -200,6 +200,7 @@ def test_local_registry_avoids_rebuilding_and_downloading_lanes(tmp_path, monkey
         out = ask.live_summary(SimpleNamespace(read=read))
         assert out["registry"]["lanes"][0].startswith(lane + ":")
         assert out["registry"]["source"] == "live via local"
+        assert out["stallwatch"]["source"] == "live via local"
     assert not calls and reads == ["instances", "instances"]
     for bad in ('{"rows":[]}', '{', None):
         if bad is None:
@@ -208,3 +209,7 @@ def test_local_registry_avoids_rebuilding_and_downloading_lanes(tmp_path, monkey
             file.write_text(bad)
         assert "lanes" in ask._live_fetch()[0]
     assert len(calls) == 3
+    file.write_text('{"rows":[{"lane":"a","status":"active"}]}')
+    (tmp_path / ".local/state/stallwatch/status.json").write_text("{")
+    assert "lanes" in ask._live_fetch()[0]
+    assert len(calls) == 4
