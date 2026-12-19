@@ -110,9 +110,15 @@ def _ctx(a) -> int:
     With none of these it answers like `tracedb ask NAME`."""
     import shlex, shutil, subprocess
     args = [*a.name] + (["--json"] if a.json else [])
+    if a.mode:
+        args.insert(0, a.mode)
     prov = os.environ.get("TRACEDB_CTX_CMD") or shutil.which("tracedb-ctx")
     if prov:
         return subprocess.call([*shlex.split(prov), *args])
+    if a.mode:
+        # A different host can have different local posts. Search hits cannot attest status.
+        print("ctx status requires a local provider", file=sys.stderr)
+        return 2
     host = os.environ.get("TRACEDB_ASK_HOST")
     if host:
         cmd = ("set -a; [ -f ~/.config/tracedb/env ] && . ~/.config/tracedb/env; set +a; "
@@ -176,6 +182,10 @@ def main(argv=None):
                    "if it cannot be built (no pyarrow / FTS5)")
     p = sp.add_parser("ctx", help="everything about one team or topic in one call (site provider: $TRACEDB_CTX_CMD / tracedb-ctx)")
     p.add_argument("name", nargs="+"); p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    modes = p.add_mutually_exclusive_group()
+    for flag, label in (("--status", "lane"), ("--seat-status", "seat")):
+        modes.add_argument(flag, dest="mode", action="store_const", const=flag,
+                           help=f"exact {label} status from the local site provider")
     p = sp.add_parser("health", help="sync box heartbeat age (s3://<bucket>/health/heartbeat.json); exit 2 if stale")
     p.add_argument("--max-age-h", type=float, default=3.0)
     p = sp.add_parser("index", help="build/update the v3 sharded search index (reads text from the store, writes index/v3/*)")
