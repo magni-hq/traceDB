@@ -1,4 +1,5 @@
 import hashlib
+from itertools import product
 from pathlib import Path
 import gzip
 import json
@@ -88,6 +89,44 @@ def store(tmp_path):
         ("other/trace.json", torch_bytes + b"  ", None),
     ])
     return st
+
+
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_trace_prefix_bounds(sensitive):
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("CREATE TABLE entries(path TEXT PRIMARY KEY, sha TEXT, size INTEGER) WITHOUT ROWID")
+        db.execute(f"PRAGMA case_sensitive_like={int(sensitive)}")
+        prefixes = ["".join(chars) + "/" for chars in product(*[(c, c.upper()) for c in "traces"])]
+        names = ("requests.jsonl", "a.nsys-rep", "gpu/trace.json.gz", "ignored/request.jsonl")
+        rows = [(p + name, p, len(name)) for p in prefixes for name in names]
+        junk = ["traces0requests.jsonl", "traces.requests.jsonl", "traces/other.json.gz",
+                "xtraces/requests.jsonl", "traceſ/requests.jsonl", "traces/dir/notes.txt"]
+        db.executemany("INSERT INTO entries VALUES(?,?,?)", rows + [(p, "junk", 0) for p in junk])
+        expected = [r for r in rows if (not sensitive or r[1] == "traces/")
+                    and not r[0].startswith("traces/ignored/")]
+        assert prof.candidates(db, "traces/", ["traces/ignored/"]) == sorted(expected)
+        assert prof.candidates(db, "traces/ignored/", []) == sorted(
+            r for r in rows if (not sensitive or r[1] == "traces/") and "ignored/" in r[0])
+    finally:
+        db.close()
+
+
+def test_trace_scan_uses_both_index_bounds():
+    db = sqlite3.connect(":memory:")
+    try:
+        db.execute("CREATE TABLE entries(path TEXT PRIMARY KEY, sha TEXT, size INTEGER) WITHOUT ROWID")
+
+        class Plan:
+            def execute(self, sql, params):
+                steps = [r[-1] for r in db.execute("EXPLAIN QUERY PLAN " + sql, params)]
+                assert not any("SCAN entries" in step for step in steps)
+                assert any("SEARCH entries" in step and "path>? AND path<?" in step for step in steps)
+                return db.execute(sql, params)
+
+        assert prof.candidates(Plan(), "traces/", []) == []
+    finally:
+        db.close()
 
 
 def test_end_to_end(store, tmp_path):

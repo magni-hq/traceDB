@@ -31,6 +31,7 @@ import csv
 import gzip
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -750,11 +751,22 @@ def candidates(db, prefix: str, exclude: Iterable[str]) -> list[tuple[str, str, 
     like = " OR ".join("path LIKE ?" for _ in CANDIDATE_LIKE)
     # Match compressed profiles on the basename only. The directory name
     # "traces/" would otherwise match every gzip JSON object in the store.
-    q = ("SELECT path, sha, size, (%s) AS known FROM entries WHERE path LIKE ? "
-         "AND (known OR path LIKE '%%.json.gz')") % like
+    source = "entries"
+    params = []
+    if prefix == "traces/":
+        # LIKE folds ASCII and cannot seek the binary primary key. Drive
+        # 64 disjoint seeks from a small outer table. Keep LIKE as the
+        # final filter even when the connection uses case-sensitive LIKE.
+        for spelling in itertools.product(*[(c, c.upper()) for c in "traces"]):
+            stem = "".join(spelling)
+            params.extend((stem + "/", stem + "0"))  # '0' follows '/' in ASCII
+        ranges = ",".join(["(?,?)"] * (len(params) // 2))
+        source = (f"(VALUES {ranges}) AS bounds CROSS JOIN entries "
+                  "ON path COLLATE BINARY >= bounds.column1 AND path COLLATE BINARY < bounds.column2")
+    q = (f"SELECT path, sha, size, ({like}) AS known FROM {source} WHERE path LIKE ? ESCAPE '\\' "
+         "AND (known OR path LIKE '%.json.gz')")
     pat = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-    q = q.replace("path LIKE ? AND", "path LIKE ? ESCAPE '\\' AND", 1)
-    rows = db.execute(q, CANDIDATE_LIKE + [pat]).fetchall()
+    rows = db.execute(q, CANDIDATE_LIKE + params + [pat]).fetchall()
     ex = tuple(exclude)
     return sorted((p, s, z) for p, s, z, known in rows
                   if (known or re.search("trace|prof", os.path.basename(p), re.I))
