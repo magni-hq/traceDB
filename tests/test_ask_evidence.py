@@ -109,3 +109,31 @@ def test_rank_retains_eligible_path_and_order_with_identical_snippets(first):
         for i, p in enumerate(paths)]
     hits, _ = A._rank(q, None, ix, 2, {})
     assert [h["path"] for h in hits] == [first, paths[2 if first.startswith("traces/") else 1]]
+
+
+@pytest.mark.parametrize("quantity", ["120 MB/s", "5 seconds", "2.5 ms", "4 GiB"])
+def test_deeper_measurement_only(quantity):
+    from unittest.mock import Mock
+
+    q = "peak worker throughput " + quantity
+    rows = [dict(path=f"code/item{i}/run", cmd="get", snippet="other") for i in range(12)]
+    ix = Mock()
+    ix.search.side_effect = lambda text, **kw: rows[:kw["limit"]]
+
+    def paths(question):
+        hits, _ = A._rank(question, None, ix, 2, {})
+        return [h["path"] for h in hits]
+
+    initial = [h["path"] for h in rows[:2]]
+    assert paths("worker throughput") == initial
+    assert ix.search.call_args.kwargs["limit"] == 6
+    rows[6].update(path="traces/other/run", snippet=q)
+    rows[7].update(snippet=q + "x")
+    assert paths(q) == initial
+    assert ix.search.call_args.kwargs["limit"] == 12
+    rows[11].update(snippet=q)
+    assert paths(q) == [initial[0], rows[11]["path"]]
+    rows[8].update(snippet=q)
+    assert paths(q) == [initial[0], rows[8]["path"]]
+    rows[1].update(snippet=q)
+    assert paths(q) == initial
