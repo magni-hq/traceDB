@@ -169,3 +169,42 @@ def test_overlap_live_opt_in_and_error(monkeypatch):
     assert result["live"] == {"error": "ValueError: unavailable"}
     assert result["hits"] == [{"id": "example"}]
     assert "live" in result["timing"]
+
+
+def test_local_registry_avoids_rebuilding_and_downloading_lanes(tmp_path, monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(ask, "LIVE_HOST", "ops")
+    monkeypatch.setattr(ask, "LIVE_DIR", str(tmp_path))
+    monkeypatch.setattr(ask, "LIVE", {"lanes": "manifest", "other": "instances"})
+    for path in ("lab/rsi-vis/lanes.py", ".local/state/stallwatch/status.json", "rsi-vis-data/registry.json"):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True)
+        file.write_text("{}")
+    calls = []
+    reads = []
+
+    def run(*args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(stdout='@@lanes\n{"lanes": []}\n')
+
+    def read(path, **kwargs):
+        reads.append(path)
+        return "{}"
+
+    monkeypatch.setattr(subprocess, "run", run)
+    for lane in ("alpha", "beta"):
+        file.write_text('{"rows":[{"lane":"' + lane + '","status":"active"}]}')
+        out = ask.live_summary(SimpleNamespace(read=read))
+        assert out["registry"]["lanes"][0].startswith(lane + ":")
+        assert out["registry"]["source"] == "live via local"
+    assert not calls and reads == ["instances", "instances"]
+    for bad in ('{"rows":[]}', '{', None):
+        if bad is None:
+            file.unlink()
+        else:
+            file.write_text(bad)
+        assert "lanes" in ask._live_fetch()[0]
+    assert len(calls) == 3
