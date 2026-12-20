@@ -634,6 +634,7 @@ def test_request_cache(tmp_path, monkeypatch):
         return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
     files = [[name, identity(parts / name)] for name in ("a.parquet", "b.parquet")]
     digest = hashlib.sha256(prof.REQUEST_SCHEMA.serialize())
+    digest.update(prof._REQUEST_FAILURE.encode())
     digest.update(json.dumps([files, identity(out)]).encode())
     assert stamp.read_text() == prof._request_stamp(str(parts), str(out)) == digest.hexdigest()
     # A replacement with identical size and mtime is still a new file.
@@ -1341,3 +1342,20 @@ def test_request_revision_read_error_is_not_an_owner(split_sample, monkeypatch, 
 ])
 def test_request_revision_content_owner(status, reason, owns):
     assert prof._owns_content(dict(status=status, reason=reason)) is owns
+
+
+def test_terminal_errors_override_initial_http_success(tmp_path):
+    cases = [("error:ClientPayloadError", True, False),
+             (" Error:ClientConnectorError", None, False),
+             ("bad:503", True, False), ("completed", True, True),
+             ("other", None, None), (None, True, True)]
+    parts = tmp_path / "parts"
+    parts.mkdir()
+    old = [dict(status=s, ok=o) for s, o, _ in cases]
+    pq.write_table(pa.Table.from_pylist(old, schema=prof.REQUEST_SCHEMA), parts / "old.parquet")
+    out = tmp_path / "requests.parquet"
+    prof._requests(str(parts), str(out))
+    assert pq.read_table(out)["ok"].to_pylist() == [v for _, _, v in cases]
+    for status, ok, expected in cases:
+        assert prof.norm_request(dict(lat_ms=3, status=status, ok=ok))["ok"] is expected
+    assert prof.norm_request(dict(lat_ms=3, status="error:read", http_status=200))["ok"] is False
