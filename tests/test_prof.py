@@ -1357,6 +1357,10 @@ def test_terminal_errors_override_initial_http_success(tmp_path):
     out = tmp_path / "requests.parquet"
     prof._requests(str(parts), str(out))
     assert pq.read_table(out)["ok"].to_pylist() == [v for _, _, v in cases]
+    restored = pq.read_schema(parts / "old.parquet")
+    assert restored == prof.REQUEST_SCHEMA
+    prof._concat(str(parts), str(out), restored)
+    assert pq.read_table(out)["ok"].to_pylist() == [v for _, _, v in cases]
     for status, ok, expected in cases:
         assert prof.norm_request(dict(lat_ms=3, status=status, ok=ok))["ok"] is expected
     assert prof.norm_request(dict(lat_ms=3, status="error:read", http_status=200))["ok"] is False

@@ -808,7 +808,7 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=(), sel
         buf, rows = [], 0
         for f in files:
             t = pq.read_table(f, schema=schema)
-            if schema is REQUEST_SCHEMA:
+            if schema == REQUEST_SCHEMA:
                 status = pc.utf8_ltrim_whitespace(t["status"])
                 failed = pc.fill_null(pc.match_substring_regex(status, _REQUEST_FAILURE), False)
                 if pc.any(failed).as_py():
