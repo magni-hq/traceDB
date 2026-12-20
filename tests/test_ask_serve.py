@@ -478,3 +478,32 @@ def test_busy_queue_refuses_before_starting_work(server, monkeypatch):
     assert "out" in server.answer(request)
     assert lock.release.call_count == 2
     assert [call[1] for call in server.calls] == ["boom", "busy"]
+
+
+def test_queue_seconds_belong_to_one_json_answer(server, monkeypatch):
+    # Advance only the simulated monotonic clock, independently in the lock and ask.
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(S, "time", types.SimpleNamespace(time=time.time, monotonic=lambda: clock.now))
+    answer = {"question": "test", "hits": [], "timing": {"total": 0.25}}
+
+    def ask(*args):
+        clock.now += 0.25
+        return answer
+
+    class Lock:
+        delay = 1.125
+
+        def acquire(self, timeout):
+            assert timeout == 2.0
+            clock.now += self.delay
+            return True
+
+        def release(self):
+            self.delay = 0.0
+
+    monkeypatch.setattr(server, "lock", Lock())
+    monkeypatch.setattr(A, "ask", ask)
+    for wait in (1.125, 0.0):
+        reply = S.ask_via_server("mem://s", "test", 8, True, True)
+        assert json.loads(reply)["timing"] == {"total": 0.25, "server_queue": wait}
+        assert answer["timing"] == {"total": 0.25}

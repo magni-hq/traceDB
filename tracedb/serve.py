@@ -123,15 +123,21 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         t = time.time()
         # A stalled query must not hold every client behind it. Refuse
         # before starting work so the existing local fallback runs once.
+        queued = time.monotonic()
         if not self.lock.acquire(timeout=2.0):
             print("ask-serve: queue timeout", file=self.log, flush=True)
             return {"error": "busy"}
         try:
+            wait = time.monotonic() - queued
             r = ask(self.st, str(req["text"]), int(req.get("limit", 8)), bool(req.get("page", True)))
         finally:
             self.lock.release()
         print(f"ask-serve: {time.time() - t:.2f}s", file=self.log, flush=True)
-        return {"out": json.dumps(r) if req.get("json") else render(r)}
+        if req.get("json"):
+            # Keep ask's internal total separate from waiting for the shared store.
+            timing = {**r["timing"], "server_queue": round(wait, 6)}
+            return {"out": json.dumps({**r, "timing": timing})}
+        return {"out": render(r)}
 
     def code_changed(self) -> bool:
         return code_sig() != self.sig
