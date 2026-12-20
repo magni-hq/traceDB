@@ -491,7 +491,7 @@ def test_queue_seconds_belong_to_one_json_answer(server, monkeypatch):
         return answer
 
     class Lock:
-        delay = 1.125
+        delay = 1.1251237
 
         def acquire(self, timeout):
             assert timeout == 2.0
@@ -503,7 +503,13 @@ def test_queue_seconds_belong_to_one_json_answer(server, monkeypatch):
 
     monkeypatch.setattr(server, "lock", Lock())
     monkeypatch.setattr(A, "ask", ask)
-    for wait in (1.125, 0.0):
+    for wait in (1.125124, 0.0):
         reply = S.ask_via_server("mem://s", "test", 8, True, True)
         assert json.loads(reply)["timing"] == {"total": 0.25, "server_queue": wait}
         assert answer["timing"] == {"total": 0.25}
+
+    # An upstream timing field cannot override the current lock measurement.
+    answer["timing"]["server_queue"] = 0.75
+    response = server.answer(dict(store="mem://s", settings=server.settings, text="test", json=True))
+    assert json.loads(response["out"])["timing"] == {"total": 0.25, "server_queue": 0.0}
+    assert answer["timing"]["server_queue"] == 0.75
