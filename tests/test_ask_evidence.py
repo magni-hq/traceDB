@@ -109,3 +109,91 @@ def test_rank_retains_eligible_path_and_order_with_identical_snippets(first):
         for i, p in enumerate(paths)]
     hits, _ = A._rank(q, None, ix, 2, {})
     assert [h["path"] for h in hits] == [first, paths[2 if first.startswith("traces/") else 1]]
+
+
+@pytest.mark.parametrize("quantity", ["120 MB/s", "5 seconds", "2.5 ms", "4 GiB"])
+def test_deeper_measurement_only(quantity):
+    from unittest.mock import Mock
+
+    q = "peak worker throughput " + quantity
+    rows = [dict(path=f"code/item{i}/run", cmd="get", snippet="other") for i in range(12)]
+    ix = Mock()
+    ix.search.side_effect = lambda text, **kw: rows[:kw["limit"]]
+
+    def paths(question):
+        hits, _ = A._rank(question, None, ix, 2, {})
+        return [h["path"] for h in hits]
+
+    initial = [h["path"] for h in rows[:2]]
+    assert paths("worker throughput") == initial
+    assert ix.search.call_args.kwargs["limit"] == 6
+    rows[6].update(path="traces/other/run", snippet=q)
+    rows[7].update(snippet=q + "x")
+    assert paths(q) == initial
+    assert ix.search.call_args.kwargs["limit"] == 12
+    rows[11].update(snippet=q)
+    assert paths(q) == [initial[0], rows[11]["path"]]
+    rows[8].update(snippet=q)
+    assert paths(q) == [initial[0], rows[8]["path"]]
+    rows[1].update(snippet=q)
+    assert paths(q) == initial
+
+
+def test_quantities_match_whole_valid_units():
+    expected = {"1 kB", "2 KB", "3 MB", "4 GiB", "5 TB", "12.7 tok/s", "7ms", "5 seconds"}
+    assert A._quantities(" ".join(sorted(expected))) == expected
+    assert not A._quantities("5. ms 1.2.3 MiB a4ms 5 secondsx 6 /s 7 PiB")
+
+
+def test_first_extra_hit_and_search_options():
+    from unittest.mock import Mock
+
+    q = "peak worker throughput 120 MB/s"
+    ix = Mock()
+    rows = [dict(path=f"code/task{i}/run", cmd="get", snippet="other") for i in range(7)]
+    rows[-1]["snippet"] = q
+    ix.search.return_value = rows
+    hits, _ = A._rank(q, None, ix, 2, {})
+    assert ix.search.call_args.kwargs == dict(limit=12, per_file=1, snippets=True)
+    assert [h["path"] for h in hits] == [rows[0]["path"], rows[-1]["path"]]
+    rows[6]["snippet"] = "other"
+    assert [h["path"] for h in A._rank(q, None, ix, 2, {})[0]] == [r["path"] for r in rows[:2]]
+
+
+def test_deeper_hits_do_not_fill_unused_slots_or_add_duplicate_evidence():
+    from unittest.mock import Mock
+
+    q = "peak worker throughput 120 MB/s"
+    ix = Mock()
+    ix.search.return_value = [
+        dict(path=f"code/shared/file{i}", cmd="get", snippet="other") for i in range(9)
+    ] + [dict(path=f"code/{topic}/run", cmd="get", snippet=text)
+         for topic, text in [("unrelated", "other"), ("first", q), ("second", q)]]
+    hits, _ = A._rank(q, None, ix, 3, {})
+    assert [h["path"] for h in hits] == ["code/shared/file0", "code/first/run"]
+
+
+def test_deeper_measurement_at_first_extra_index():
+    from unittest.mock import Mock
+
+    q = "peak worker throughput 120 MB/s"
+    rows = [dict(path=f"code/item{i}/run", cmd="get", snippet="other") for i in range(12)]
+    rows[6]["snippet"] = q
+    ix = Mock()
+    ix.search.return_value = rows
+    hits, _ = A._rank(q, None, ix, 2, {})
+    assert [h["path"] for h in hits] == [rows[0]["path"], rows[6]["path"]]
+
+
+def test_no_deeper_vote_when_the_searched_hits_already_measure():
+    from unittest.mock import Mock
+
+    q = "peak worker throughput 120 MB/s"
+    ix = Mock()
+    rows = [dict(path=f"code/shared/file{i}", cmd="get", snippet="other") for i in range(9)] + [
+        dict(path=f"code/{topic}/run", cmd="get", snippet=text)
+        for topic, text in [("unrelated", "other"), ("first", q), ("second", q)]]
+    rows[0]["snippet"] = q
+    ix.search.return_value = rows
+    hits, _ = A._rank(q, None, ix, 3, {})
+    assert [h["path"] for h in hits] == ["code/shared/file0"]
