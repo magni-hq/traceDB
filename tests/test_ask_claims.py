@@ -813,3 +813,49 @@ def test_ask_repairs_interrupted_prof_install(store, facts_module):
     assert facts.sync(store, ttl=300, for_ask=True)["fetched"] == 1
     assert (root / key).read_bytes() == data
     assert not (root / ".pending").exists()
+
+
+def test_ask_prof_scope_and_missing_part(store, facts_module):
+    sync = facts_module.sync
+    key = "facts/prof/a.parquet"
+    sibling = "facts/profile/a.parquet"
+    store.put([(key, b"old", {}), (sibling, b"one", {})])
+    root = _root(store)
+    sync(store, for_ask=True)
+    assert not (root / ".prof-deferred").exists()
+    store.put([(key, b"new", {}), (sibling, b"two", {})])
+    sync(store, for_ask=True)
+    assert (root / "profile/a.parquet").read_bytes() == b"two"
+    assert (root / "prof/a.parquet").read_bytes() == b"old"
+    (root / "prof/a.parquet").unlink()
+    sync(store, for_ask=True)
+    assert (root / "prof/a.parquet").read_bytes() == b"new"
+    assert not (root / ".prof-deferred").exists()
+
+
+def test_ask_never_defers_warm_or_other_prefix(store, facts_module):
+    store.put([("facts/prof/a.parquet", b"x", {}), ("custom/prof/a.parquet", b"y", {})])
+    for prefix, warm, expected in [("facts/", True, b"x"), ("custom/", False, b"y")]:
+        result = facts_module.sync(store, prefix, warm=warm, for_ask=True)
+        assert (Path(result["root"]) / "prof/a.parquet").read_bytes() == expected
+
+
+def test_cached_ask_avoids_prof_marker_lookup(store, facts_module, monkeypatch):
+    root = _root(store)
+    exists = Path.exists
+
+    def check(path):
+        assert path != root / ".prof-deferred"
+        return exists(path)
+
+    monkeypatch.setattr(Path, "exists", check)
+    assert facts_module.sync(store, for_ask=True, ttl=300)["skipped"] == "fresh"
+
+
+def test_zero_ttl_refreshes_despite_clock_rollback(store, facts_module):
+    import os
+    import time
+    root = _root(store)
+    future = time.time() + 60
+    os.utime(root / ".shas.json", (future, future))
+    assert facts_module.sync(store, ttl=0)["files"] is not None

@@ -93,7 +93,7 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
     partial = root / ".prof-deferred"
     defer_prof = for_ask and not warm and prefix == "facts/"
     as_is = {"root": str(root), "files": None, "fetched": 0, "removed": 0}
-    if (ttl is not None and state_p.exists() and time.time() - state_p.stat().st_mtime < ttl
+    if (ttl and state_p.exists() and time.time() - state_p.stat().st_mtime < ttl
             and not journal.exists() and (defer_prof or not partial.exists())):
         return {**as_is, "skipped": "fresh"}
     with open(root / ".lock", "w") as lk, ExitStack() as stack:
