@@ -403,11 +403,16 @@ def _claims_db_locked(root: Path) -> Path | None:
             c.execute("CREATE TABLE ent (term TEXT PRIMARY KEY) WITHOUT ROWID")
             c.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)")
             ents = set()
+            names_seen = set()
             batch = []
             for text, kind, src, names in _claim_rows(root):
                 batch.append((_TRAIL.sub("", text), kind, src))
                 for n in names:  # a name's tokens that carry a digit, or a whole one-word name ("h100", "qwen")
-                    toks = _tok(str(n or ""))
+                    name = str(n or "")
+                    if name in names_seen:
+                        continue
+                    names_seen.add(name)
+                    toks = _tok(name)
                     ents.update(t for t in toks if re.search(r"[a-z]", t) and not _VER.fullmatch(t) and (len(toks) == 1 and len(t) >= 3
                                                                        or len(t) >= 4 and re.search(r"\d", t)))
                 if len(batch) >= 5000:
