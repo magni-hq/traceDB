@@ -166,11 +166,16 @@ def test_resume_skips_journaled_request_cache(store, tmp_path):
     assert r["requests"] == pq.read_metadata(tmp_path / "out" / "requests.parquet").num_rows > 1
     assert "already in the journal" in msgs[0]
     request_file = tmp_path / "out" / "requests.parquet"
-    previous = request_file.stat()
+    # A metadata read may advance atime without rewriting the cache.
+    def cache_identity():
+        st = request_file.stat()
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    previous = cache_identity()
     again = []
     prof.run(store, out, jobs=1, exclude=["traces/cold/"], log=again.append)
     assert again[0].startswith("prof: 0 to process")
-    assert request_file.stat() == previous
+    assert cache_identity() == previous
 
 
 def test_rerun_relabels_parts_from_an_older_classifier(store, tmp_path):
