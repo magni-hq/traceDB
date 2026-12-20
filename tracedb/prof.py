@@ -525,7 +525,7 @@ def _shrink(v):
 
 
 # Streaming bodies can fail after HTTP 200. Also repair immutable cached parts.
-_REQUEST_FAILURE = r"(?i)^\s*(error|bad):"
+_REQUEST_FAILURE = r"(?i)^(error|bad):"
 
 
 def norm_request(o) -> Optional[dict]:
@@ -594,7 +594,7 @@ def norm_request(o) -> Optional[dict]:
     status = next((str(o[k]) for k in ("status", "http_status", "http", "job_state", "outcome")
                    if o.get(k) not in (None, "")), None)
     ok = o.get("ok") if isinstance(o.get("ok"), bool) else None
-    if status and re.match(_REQUEST_FAILURE, status):
+    if status and re.match(_REQUEST_FAILURE, status.lstrip()):
         ok = False
     if ok is None:
         err = o.get("err", o.get("error"))
@@ -809,7 +809,8 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=(), sel
         for f in files:
             t = pq.read_table(f, schema=schema)
             if schema is REQUEST_SCHEMA:
-                failed = pc.fill_null(pc.match_substring_regex(t["status"], _REQUEST_FAILURE), False)
+                status = pc.utf8_ltrim_whitespace(t["status"])
+                failed = pc.fill_null(pc.match_substring_regex(status, _REQUEST_FAILURE), False)
                 if pc.any(failed).as_py():
                     t = t.set_column(schema.get_field_index("ok"), schema.field("ok"),
                                      pc.if_else(failed, False, t["ok"]))

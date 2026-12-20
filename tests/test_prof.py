@@ -1346,6 +1346,7 @@ def test_request_revision_content_owner(status, reason, owns):
 
 def test_terminal_errors_override_initial_http_success(tmp_path):
     cases = [("error:ClientPayloadError", True, False),
+             ("\u00a0error:payload", True, False), ("\vbad:503", True, False),
              (" Error:ClientConnectorError", None, False),
              ("bad:503", True, False), ("completed", True, True),
              ("other", None, None), (None, True, True)]
