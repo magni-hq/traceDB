@@ -86,12 +86,12 @@ def test_repeated_names_are_tokenized_once_per_build(tmp_path, monkeypatch, fact
         calls.append(name)
         return tokenize(name)
 
-    rows = [("alpha q900", "measure", "a", ("alpha", "q900")),
-            ("beta q900", "measure", "b", ("beta", "q900", "beta"))]
+    rows = [("alpha q900", "measure", "a", ("alpha", "q900", None)),
+            ("beta q900", "measure", "b", ("q900", "beta", "beta"))]
     monkeypatch.setattr(facts, "_claim_rows", lambda root: iter(rows))
     monkeypatch.setattr(facts, "_tok", counted)
     db = facts.claims_db(tmp_path)
-    assert calls == ["alpha", "q900", "beta"]
+    assert calls == ["alpha", "q900", "", "beta"]
     with closing(sqlite3.connect(db)) as con:
         assert con.execute("SELECT term FROM ent ORDER BY term").fetchall() == [("alpha",), ("beta",), ("q900",)]
         assert con.execute("SELECT src FROM claims WHERE claims MATCH 'q900' ORDER BY src").fetchall() == [("a",), ("b",)]
