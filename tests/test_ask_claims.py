@@ -757,3 +757,59 @@ def test_stage_claims_reject_absolute_part(tmp_path, facts_module):
     with pytest.raises(ValueError, match="invalid claims input"):
         facts_module._stage_claims(tmp_path / "stage", tmp_path, {part: "sha"}, {part: b"{}"})
     assert not Path(part).exists()
+
+
+@pytest.mark.parametrize("leg", ["facts_numbers", "facts_claims"])
+def test_ask_defers_prof_only_until_full_sync(store, monkeypatch, leg, facts_module):
+    import importlib
+    facts = facts_module
+    ask = importlib.import_module(".ask", facts.__package__)
+    path = "facts/prof/requests.parquet"
+    store.put([("facts/measurements/part.parquet", _parquet([_m(isl=8, osl=4, concurrency=2, ts=1)]), {})])
+    store.put([(path, _parquet([{"n": 1}]), {})])
+    seen = []
+    read = store.read_many
+
+    def track(reqs, **kwargs):
+        seen.extend(p for p, _, _ in reqs)
+        return read(reqs, **kwargs)
+
+    monkeypatch.setattr(store, "read_many", track)
+    answer = getattr(ask, leg)(store, "zeta-9b q900 throughput tok/s")
+    assert answer and "error" not in answer
+    assert "facts/measurements/part.parquet" in seen and path not in seen
+    root = facts._root("facts/")
+    assert facts.sync(store, ttl=300, for_ask=True)["skipped"] == "fresh"
+    assert facts.sync(store, ttl=300)["fetched"] == 1
+    assert path in seen and not (root / ".prof-deferred").exists()
+
+
+def test_ask_keeps_prof_revision_together_until_warm(store, facts_module):
+    facts = facts_module
+    prof = "facts/prof/requests.parquet"
+    meta = "facts/prof/_manifest.json"
+    old = _parquet([{"n": 1}])
+    new = _parquet([{"n": 2}])
+    store.put([(prof, old, {}), (meta, b'{"n":1}', {})])
+    root = _root(store)
+    store.put([(prof, new, {}), (meta, b'{"n":2}', {}),
+               ("facts/measurements/part.parquet", _parquet([_m(value=123.0)]), {})])
+    assert facts.sync(store, ttl=0, for_ask=True)["fetched"] == 1
+    assert (root / "prof/requests.parquet").read_bytes() == old
+    assert (root / "prof/_manifest.json").read_bytes() == b'{"n":1}'
+    assert facts.sync(store, ttl=300, warm=True)["fetched"] == 2
+    assert (root / "prof/requests.parquet").read_bytes() == new
+    assert (root / "prof/_manifest.json").read_bytes() == b'{"n":2}'
+
+
+def test_ask_repairs_interrupted_prof_install(store, facts_module):
+    facts = facts_module
+    key = "prof/requests.parquet"
+    data = _parquet([{"n": 1}])
+    store.put([("facts/" + key, data, {})])
+    root = _root(store)
+    (root / ".pending").write_text(json.dumps([key]))
+    (root / key).write_bytes(b"interrupted")
+    assert facts.sync(store, ttl=300, for_ask=True)["fetched"] == 1
+    assert (root / key).read_bytes() == data
+    assert not (root / ".pending").exists()

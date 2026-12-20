@@ -433,6 +433,7 @@ def facts_numbers(store, question: str) -> dict | None:
         if importlib.util.find_spec("duckdb") is None:
             return None
         root = F.sync(store, os.environ.get("TRACEDB_FACTS_PREFIX", "facts/"),
+                      for_ask=True,
                       ttl=float(os.environ.get("TRACEDB_ASK_FACTS_TTL", 300)), wait=False)["root"]
         return F.numbers(F.Path(root), question)
     except Exception as e:
@@ -447,6 +448,7 @@ def facts_claims(store, question: str) -> dict | None:
         return None
     try:
         root = F.sync(store, os.environ.get("TRACEDB_FACTS_PREFIX", "facts/"),
+                      for_ask=True,
                       ttl=float(os.environ.get("TRACEDB_ASK_FACTS_TTL", 300)), wait=False)["root"]
         return F.claims(F.Path(root), question, stop=STOP)
     except Exception as e:

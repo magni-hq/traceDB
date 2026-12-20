@@ -79,18 +79,22 @@ def _recover_parts(root, have, pending):
         have[key] = digest.hexdigest()
 
 
-def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True, *, warm=False) -> dict:
+def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True, *, warm=False, for_ask=False) -> dict:
     """Mirror <prefix> Parquet + manifest into the cache: fetch changed shas, drop files the store no longer has.
     ttl: a mirror synced less than ttl seconds ago is read as is (no catalog listing). wait=False: if another process
     holds the lock, read the cache as is instead of queuing behind it (ask uses both options).
+    for_ask: defer the prof/ subtree until a full refresh. Keep any previously synced profiler revision.
     warm: sync the catalog and build changed claims while ask can still read the current mirror."""
     root = _root(prefix)
     root.mkdir(parents=True, exist_ok=True)
     state_p = root / ".shas.json"
     state_tmp = root / ".shas.json.tmp"
     journal = root / ".pending"
+    partial = root / ".prof-deferred"
+    defer_prof = for_ask and not warm and prefix == "facts/"
     as_is = {"root": str(root), "files": None, "fetched": 0, "removed": 0}
-    if ttl is not None and state_p.exists() and time.time() - state_p.stat().st_mtime < ttl and not journal.exists():
+    if (ttl is not None and state_p.exists() and time.time() - state_p.stat().st_mtime < ttl
+            and not journal.exists() and (defer_prof or not partial.exists())):
         return {**as_is, "skipped": "fresh"}
     with open(root / ".lock", "w") as lk, ExitStack() as stack:
         try:
@@ -105,6 +109,19 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
         pending = set(json.loads(journal.read_text())) if journal.exists() else set()
         _recover_parts(root, have, pending)
         want = _catalog_files(st, prefix)
+        # Ask reads measurements and levers. Keep the last complete profiler
+        # revision together and leave large downloads to warm or a full sync.
+        # Repair interrupted installs against the complete catalog first.
+        deferred = False
+        if defer_prof and not pending:
+            old_prof = {k: v for k, v in have.items() if k.startswith("prof/")}
+            new_prof = {k: v for k, v in want.items() if k.startswith("prof/")}
+            if old_prof != new_prof and all((root / k).is_file() for k in old_prof):
+                deferred = True
+                partial.touch()
+                for k in new_prof:
+                    del want[k]
+                want.update(old_prof)
         need = [k for k, sha in want.items() if have.get(k) != sha or not (root / k).exists()]
         got = st.read_many([(prefix + k, 0, None) for k in need], max_bytes=MAX_BYTES) if need else {}
         gone = [k for k in have if k not in want]
@@ -145,6 +162,8 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
         os.replace(state_tmp, state_p)
         if staged is not None:
             os.replace(staged, db)
+        if not deferred:
+            partial.unlink(missing_ok=True)
         journal.unlink(missing_ok=True)
     return {"root": str(root), "files": len(want), "fetched": len(need), "removed": len(gone)}
 
