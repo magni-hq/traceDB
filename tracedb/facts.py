@@ -231,7 +231,7 @@ def _measurement_snapshot(root):
 def _vocabulary(root, models):
     snapshot = _measurement_snapshot(root)
     cached = _numeric_vocab.get(models)
-    if snapshot and cached and cached[0] == snapshot:
+    if cached and cached[0] == snapshot:
         return None, cached[1]
     con = connect(root, measurements_only=True)
     # One scan for independent vocabularies. Only hyphenated terms can select a model key.

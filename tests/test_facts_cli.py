@@ -805,13 +805,17 @@ def test_numeric_vocabulary_refresh(tmp_path, monkeypatch, facts):
     connect = facts.connect
 
     def count(*a, **kw):
+        assert kw["measurements_only"]
         calls.append(1)
         return connect(*a, **kw)
 
     monkeypatch.setattr(facts, "connect", count)
     assert facts.numbers(tmp_path, "ttft b200") is None
+    (parts / "incoming.tmp").touch()
     assert facts.numbers(tmp_path, "ttft a100") is None
     assert len(calls) == 1
+    assert facts.numbers(tmp_path, "ttft h100")["rows"]
+    assert len(calls) == 2
     assert facts.numbers(tmp_path, "ttft demo-v1")["filters"]["model_key"] == ["demo-v1"]
     replacement = parts / "new"
     replacement.write_bytes(_parquet([dict(row, chip_id="b200", model="org/demo-v2")]))
@@ -839,10 +843,13 @@ def test_numeric_pending_does_not_populate_or_reuse(store, monkeypatch, facts):
         return connect(*args, **kwargs)
 
     monkeypatch.setattr(facts, "connect", count)
-    for pending in (False, False, False, True):
+    monkeypatch.setattr(facts, "_numeric_vocab", {})
+    for pending in (False, True, False, False, True):
         if pending:
             journal.write_text("[]")
         else:
             journal.unlink(missing_ok=True)
         assert facts.numbers(root, "ttft b200") is None
-    assert len(calls) == 3
+        if len(calls) <= 2:
+            assert not facts._numeric_vocab
+    assert len(calls) == 4
