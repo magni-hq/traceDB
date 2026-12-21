@@ -18,8 +18,13 @@ def _parquet(rows):
 
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
+def facts():
     from tracedb import facts
+    return facts
+
+
+@pytest.fixture
+def store(tmp_path, monkeypatch, facts):
     from tracedb.store import open_store
     monkeypatch.setattr(facts, "CACHE", tmp_path / "cache")
     monkeypatch.delenv("TRACEDB_ASK_HOST", raising=False)
@@ -787,3 +792,57 @@ def test_get_manifest_busy_reader_pool(reader_modules, store, monkeypatch):
     args = SimpleNamespace(path=path, head=1, tail=None)
     assert cli._busy_marker(reader, args) == b"{"
     assert pools == [2]
+
+
+def test_numeric_vocabulary_refresh(tmp_path, monkeypatch, facts):
+    parts = tmp_path / "measurements"
+    parts.mkdir()
+    row = dict(metric="ttft_ms", chip_id="h100", model_family="qwen", model="org/demo-v1",
+               engine="e", n_gpu=1, isl=32, osl=16, concurrency=1, value=1.0, ts="2026-01-01")
+    p = parts / "part.parquet"
+    p.write_bytes(_parquet([row]))
+    calls = []
+    connect = facts.connect
+
+    def count(*a, **kw):
+        calls.append(1)
+        return connect(*a, **kw)
+
+    monkeypatch.setattr(facts, "connect", count)
+    assert facts.numbers(tmp_path, "ttft b200") is None
+    assert facts.numbers(tmp_path, "ttft a100") is None
+    assert len(calls) == 1
+    assert facts.numbers(tmp_path, "ttft demo-v1")["filters"]["model_key"] == ["demo-v1"]
+    replacement = parts / "new"
+    replacement.write_bytes(_parquet([dict(row, chip_id="b200", model="org/demo-v2")]))
+    replacement.replace(p)
+    assert facts.numbers(tmp_path, "ttft b200")["filters"]["chip_id"] == ["b200"]
+    assert facts.numbers(tmp_path, "ttft demo-v1") is None
+    extra = parts / "extra.parquet"
+    extra.write_bytes(_parquet([row]))
+    assert facts.numbers(tmp_path, "ttft h100")["rows"]
+    extra.unlink()
+    assert facts.numbers(tmp_path, "ttft h100") is None
+
+
+def test_numeric_pending_does_not_populate_or_reuse(store, monkeypatch, facts):
+    st = _measurements(store)
+    root = facts.Path(facts.sync(st)["root"])
+    journal = root / ".pending"
+    calls = []
+    connect = facts.connect
+
+    def count(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            journal.write_text("[]")  # refresh began during the first scan
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(facts, "connect", count)
+    for pending in (False, False, False, True):
+        if pending:
+            journal.write_text("[]")
+        else:
+            journal.unlink(missing_ok=True)
+        assert facts.numbers(root, "ttft b200") is None
+    assert len(calls) == 3

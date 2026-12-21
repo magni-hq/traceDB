@@ -209,20 +209,50 @@ def words(q: str) -> list[str]:
     return re.findall(r"[a-z0-9][a-z0-9._-]*", q.lower())
 
 
-def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
-    """Best-matching measurement groups for a numeric question, or None when the question is not numeric or names
-    nothing the facts hold. Returns the SQL so the caller can refine it with `tracedb facts`."""
-    w = words(question)
-    if not (set(w) & NUM_WORDS) or "measurements" not in tables(root):
+# Each slot holds one immutable snapshot and its vocabulary, never a
+# connection or query results. Model-key scans are only needed for hyphens.
+_numeric_vocab = {}
+
+
+def _measurement_snapshot(root):
+    parts = root / "measurements"
+    try:
+        if (root / ".pending").exists():
+            return None
+        files = []
+        for p in sorted(parts.rglob("*.parquet")):
+            st = p.stat()
+            files.append((str(p), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        return tuple(files) if files else None
+    except OSError:
         return None
+
+
+def _vocabulary(root, models):
+    snapshot = _measurement_snapshot(root)
+    cached = _numeric_vocab.get(models)
+    if snapshot and cached and cached[0] == snapshot:
+        return None, cached[1]
     con = connect(root, measurements_only=True)
     # One scan for independent vocabularies. Only hyphenated terms can select a model key.
     fields = ["chip_id", "model_family", "metric"]
-    if any("-" in t for t in w) and "model" in con.table("measurements").columns:
+    if models and "model" in con.table("measurements").columns:
         fields.append(MODEL_KEY)
     expr = ", ".join(f"list(DISTINCT {c})" for c in fields)
     values = con.execute(f"SELECT {expr} FROM measurements").fetchone()
     vocab = {c: set(items or ()) - {None} for c, items in zip(fields, values)}
+    if snapshot and _measurement_snapshot(root) == snapshot:
+        _numeric_vocab[models] = (snapshot, vocab)
+    return con, vocab
+
+
+def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
+    """Best-matching measurement groups for a numeric question, or None when the question is not numeric or names
+    nothing the facts hold. Includes SQL for further refinement."""
+    w = words(question)
+    if not (set(w) & NUM_WORDS) or "measurements" not in tables(root):
+        return None
+    con, vocab = _vocabulary(root, any("-" in t for t in w))
     pick = {c: sorted({v for v in vocab[c] for t in w if t == v.lower() or v.lower().startswith(t + "-")})
             for c in ("chip_id", "model_family")}  # "a100" names a100-40gb and a100-80gb
     pick["metric"] = sorted(({v for v in vocab["metric"] if v.lower() in w} |  # metrics match exactly
@@ -243,6 +273,8 @@ def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
     sql = (f"SELECT {g}, count(*) AS n, round(median(value), 2) AS median, round(min(value), 2) AS min, "
            f"round(max(value), 2) AS max, max(ts) AS last FROM measurements WHERE {where} "
            f"GROUP BY ALL ORDER BY n DESC, last DESC LIMIT {int(limit)}")
+    if con is None:
+        con = connect(root, measurements_only=True)
     cur = con.execute(sql)
     cols = [d[0] for d in cur.description]
     rows = cur.fetchall()
