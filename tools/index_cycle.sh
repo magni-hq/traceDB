@@ -18,8 +18,9 @@ export INDEX_CYCLE_CACHE=1
 if [ "${1:-}" != --ontology-only ]; then
   exec 9>"$W/lock" || exit 1
   flock -n -E 75 9 || { rc=$?; [ "$rc" = 75 ] && exit 0; exit "$rc"; }
+  # update_index syncs before reading the manifest. Standalone sync also counts the full catalog.
   log "index update"
-  $T sync && nice -n 10 $T index update --small "${MERGE_SMALL:-20000}" --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
+  nice -n 10 $T index update --small "${MERGE_SMALL:-20000}" --jobs "${INDEX_JOBS:-8}" || { log "index rc=$?"; fail=1; }
   # Both the ontology build and the merge delay the next index refresh.
   refresh_started=$(date +%s) || { refresh_started=; fail=1; }
 fi
@@ -47,7 +48,7 @@ if ! refresh_ended=$(date +%s); then
   fail=1
 elif [ -n "$refresh_started" ] && [ $((refresh_ended - refresh_started)) -ge 1200 ]; then
   log "index catch-up"
-  $T sync && nice -n 10 $T index update --small "${MERGE_SMALL:-20000}" --jobs "${INDEX_JOBS:-8}" || { log "catch-up rc=$?"; fail=1; }
+  nice -n 10 $T index update --small "${MERGE_SMALL:-20000}" --jobs "${INDEX_JOBS:-8}" || { log "catch-up rc=$?"; fail=1; }
 fi
 rm -f "$W/last-ok" "$W/last-fail"; date -u +%FT%TZ > "$W/last-$( [ $fail = 0 ] && echo ok || echo fail )"
 log "done fail=$fail"; exit $fail
