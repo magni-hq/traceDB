@@ -960,15 +960,15 @@ def _owns_content(row):
     return not (row["status"] == "skipped" and (row.get("reason") or "").startswith("duplicate of"))
 
 
-def _invalidate_requests(done, ordinary, journal):
+def _invalidate_ordinary(done, ordinary, journal, kinds):
     """Forget obsolete owners before reusing their SHA-keyed parts for a different source."""
     live = {path: sha for path, sha, _ in ordinary}
-    stale = {path for path, row in done.items() if row["kind"] == "requests"
+    stale = {path for path, row in done.items() if row["kind"] in kinds and "split" not in row
              and live.get(path, row["sha"] if row["status"] == "error" else None) != row["sha"]}
     # Older bounded passes could journal an alias before processing its owner.
     owners = {("duplicate of " + p, r["sha"]) for p, r in done.items()
               if p not in stale and _owns_content(r)}
-    aliases = {p for p, r in done.items() if r["kind"] == "requests" and r["status"] == "skipped"
+    aliases = {p for p, r in done.items() if r["kind"] in kinds and "split" not in r and r["status"] == "skipped"
                and (r.get("reason") or "").startswith("duplicate of ")
                and (r["reason"], r["sha"]) not in owners}
     # Retire links before owners so an interrupted pass can repeat the cleanup.
@@ -997,7 +997,7 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
     t0 = time.time()
     manifest = candidates(store.db, prefix, exclude)
     ordinary, split_files, limit, current = _split_profiles(store, manifest, done, parts, tmp, record, limit)
-    _invalidate_requests(done, ordinary, journal)
+    _invalidate_ordinary(done, ordinary, journal, {"requests", "torch", "csv", "nsys"})
     individual = (r for r in done.values() if "split" not in r)
     seen_sha = {r["sha"]: r["path"] for r in individual if _owns_content(r)}
     todo, aliases = [], []
@@ -1048,7 +1048,11 @@ def run(store, out: str, jobs: int = 4, prefix: str = "traces/", exclude: Iterab
                     "sha": sha, "size": size, "seconds": 0.0})
     shutil.rmtree(tmp, ignore_errors=True)
 
-    nk = _concat(os.path.join(parts, "kernels"), os.path.join(out, "kernels.parquet"), KERNEL_SCHEMA, _reclass, extra=split_files)
+    # Retired parts stay on disk for recovery. Only current owners contribute.
+    kernels = {_part(parts, "kernels", r["sha"]) for r in done.values()
+               if "split" not in r and r["kind"] != "requests" and r["status"] == "ok" and r["rows_out"]}
+    nk = _concat(os.path.join(parts, "kernels"), os.path.join(out, "kernels.parquet"),
+                 KERNEL_SCHEMA, _reclass, extra=split_files, selected=kernels)
     active = {_part(parts, "requests", r["sha"]) for r in done.values()
               if r["kind"] == "requests" and r["status"] == "ok" and r["rows_out"]}
     nr = _requests(os.path.join(parts, "requests"), os.path.join(out, "requests.parquet"), active)

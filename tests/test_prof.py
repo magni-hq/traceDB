@@ -294,11 +294,15 @@ def test_host_spans_backfill_once(tmp_path):
         rows[4]["reason"] = "duplicate of " + rows[1]["path"]
         rows[5]["python_calls"] = 0
         journal.write_text("".join(json.dumps(r) + "\n" for r in rows))
-        for n in (1, 2, 2):
+        for n in (1, 2, 3, 4, 4):
             prof.run(st, str(out), jobs=1, limit=1)
-            added = prof._read_journal(str(journal))[6:]
+            entries = prof._read_journal(str(journal))[6:]
+            # Both a changed owner and a copy pointing at the wrong digest
+            # need a new parse, even when their earlier rows had no kernels.
+            assert entries[:2] == [dict(rows[i], status="retired") for i in (4, 2)]
+            added = entries[2:]
             assert len(added) == n
-            assert {r["path"] for r in added} <= {r["path"] for r in rows[:2]}
+            assert {r["path"] for r in added} == {rows[i]["path"] for i in (0, 1, 2, 4)[:n]}
             assert len({r["path"] for r in added}) == n
             for r in added:
                 assert r["trace_max_us"] == int(r["path"].split("/")[1])
@@ -1211,7 +1215,7 @@ def test_request_revision_invalidates_changed_errors_only(tmp_path):
     # Keep diagnostic entries for unavailable failures. Retry a new version even
     # after an error, without modifying the independent kernel journal.
     manifest = [("changed", "new", 32), ("same", "old", 32), ("kernel", "new", 32)]
-    prof._invalidate_requests(done, manifest, journal)
+    prof._invalidate_ordinary(done, manifest, journal, {"requests"})
     assert set(done) == {"missing", "same", "kernel"}
     assert json.loads(journal.read_bytes()) == dict(path="changed", kind="requests", status="retired", sha="old")
 
@@ -1268,7 +1272,7 @@ def test_request_revision_orphan_scope(tmp_path):
     done["alias"]["reason"] = "duplicate of owner"
     done["owner"].update(status="ok", reason=None)
     live = [(p, "abc", 42) for p in done]
-    prof._invalidate_requests(done, live, journal)
+    prof._invalidate_ordinary(done, live, journal, {"requests"})
     assert set(done) == {"torch", "error", "skip", "owner", "alias", "unknown", "null"}
     assert json.loads(journal.read_bytes())["path"] == "orphan"
 
@@ -1341,3 +1345,38 @@ def test_request_revision_read_error_is_not_an_owner(split_sample, monkeypatch, 
 ])
 def test_request_revision_content_owner(status, reason, owns):
     assert prof._owns_content(dict(status=status, reason=reason)) is owns
+
+
+@pytest.mark.parametrize("initial", [b'{"metadata":1}', json.dumps(TORCH).encode()])
+def test_torch_revision_rebinds_copy(split_sample, initial):
+    st, run, out = split_sample
+    a, b = ("traces/" + name + "/trace.json" for name in "ab")
+    st.put([(a, initial, None), (b, initial, None)])
+    before, kernels = run()
+    assert before[1]["reason"] == "duplicate of " + a
+    marker = out / "_parts/journal.jsonl"
+    prefix = marker.read_bytes()
+    st.put([(a, b'{"metadata":2}', None)])
+    assert run(limit=0) == [[], []]
+    assert marker.read_bytes().startswith(prefix)
+    rows, updated = run()
+    assert rows[0]["sha"] != before[0]["sha"]
+    assert rows[1]["sha"] == before[1]["sha"]
+    assert rows[1]["status"] == before[0]["status"]
+    assert rows[1]["reason"] == before[0]["reason"]
+    assert len(updated) == len(kernels)
+    assert all(k["src"] == b for k in updated)
+    assert run() == [rows, updated]
+
+
+@pytest.mark.parametrize("name", ["kern.csv", "nsys.sqlite"])
+def test_kernel_revision_drops_orphan_parts(split_sample, tmp_path, name):
+    st, run, out = split_sample
+    path = "traces/lane/" + name
+    blob = KERN_SUM.encode() if name.endswith(".csv") else fake_nsys_sqlite(str(tmp_path / name))
+    st.put([(path, blob, None)])
+    first, data = run()
+    assert data and first[0]["rows_out"] == len(data)
+    st.put([(path, b"unreadable", None)])
+    assert run(limit=0) == [[], []]
+    assert list((out / "_parts/kernels").glob("*.parquet"))
