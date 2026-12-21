@@ -1380,3 +1380,33 @@ def test_kernel_revision_drops_orphan_parts(split_sample, tmp_path, name):
     st.put([(path, b"unreadable", None)])
     assert run(limit=0) == [[], []]
     assert list((out / "_parts/kernels").glob("*.parquet"))
+
+
+def test_revision_split_journal_is_independent(split_sample):
+    st, run, out = split_sample
+    journal = out / "_parts/journal.jsonl"
+    journal.parent.mkdir(parents=True)
+    # Historical groups can disappear from the ordinary input set. Their
+    # leader's output lives under the group token, never the fragment SHA.
+    group = make_parts()
+    leader = dict(path=group[0][0], kind="torch", sha="a"*64, split="group",
+                  status="ok", rows_out=1)
+    copy = dict(leader, path=leader["path"].replace("rank.", "copy."),
+                status="skipped", reason="duplicate of missing", rows_out=0)
+    assert copy["path"] != leader["path"]
+    prefix = "".join(json.dumps(row) + "\n" for row in (leader, copy))
+    journal.write_text(prefix)
+    assert run() == [[], []]
+    assert journal.read_text() == prefix
+
+
+def test_revision_ignores_failed_or_empty_kernel_parts(split_sample):
+    st, run, out = split_sample
+    st.put([(f"traces/{n}/trace.json", str(n).encode(), None) for n in range(2)])
+    journal = out / "_parts/journal.jsonl"
+    journal.parent.mkdir(parents=True)
+    rows = [dict(path=p, kind="torch", sha=h, status="error" if i else "ok", rows_out=i)
+            for i, (p, h, _) in enumerate(prof.candidates(st.db, "traces/", []))]
+    journal.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    sources, kernels = run()
+    assert len(sources) == 2 and not kernels
