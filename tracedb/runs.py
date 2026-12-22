@@ -288,6 +288,14 @@ def headline_kind(metric: str) -> str:
         return "total_tok_s"
     if re.search(r"capacity_rps$|request_throughput$", metric):
         return "req_s"
+    if re.search(r"images_per_s$", metric):
+        return "images_s"
+    if re.search(r"chunks_per_s$", metric):
+        return "chunks_s"
+    if re.search(r"predicted_per_second$", metric):
+        return "user_tok_s"  # llama.cpp: one request's decode rate, not the server's total
+    if re.search(r"(^|[._])(median_decode_tok_s|per_req_decode_tok_s_median|tok_weighted_decode_tok_s|user_tok_s)$", metric):
+        return "user_tok_s"  # a per-request decode rate (median or token-weighted over requests), not the server's total
     return "out_tok_s"
 
 
@@ -340,7 +348,9 @@ def _engine_of(text: str) -> Optional[str]:
 
 def _unit(name: str) -> str:
     n = name.lower()
-    for suf, u in (("tok_s", "tok/s"), ("tokens_per_s", "tok/s"), ("throughput", "tok/s"), ("tok_per_s", "tok/s"),
+    for suf, u in (("images_per_s", "images/s"), ("chunks_per_s", "chunks/s"), ("tokens_per_second", "tok/s"),
+                   ("predicted_per_second", "tok/s"), ("tok_s", "tok/s"), ("tokens_per_s", "tok/s"),
+                   ("throughput", "tok/s"), ("tok_per_s", "tok/s"),
                    ("_rps", "req/s"), ("req_s", "req/s"), ("_ms", "ms"), ("_s", "s"), ("_sec", "s"), ("secs", "s"),
                    ("_pct", "%"), ("_gb", "GB"), ("_gib", "GiB"), ("_usd", "usd"), ("_w", "W"), ("_j", "J")):
         if n.endswith(suf):
@@ -353,7 +363,8 @@ def _unit(name: str) -> str:
 HEADLINE = (r"(^|\.)output_throughput$", r"out_tok_s$", r"agg_out_tok_s$", r"goodput_tok_s$",
             r"mean_output_throughput_tokens_per_s$", r"decode_tok_s(_median)?$", r"tok_weighted_decode_tok_s$",
             r"user_tok_s$", r"tok_s$", r"total_token_throughput$", r"capacity_rps$", r"request_throughput$",
-            r"log\.gen_throughput_max$")
+            r"log\.gen_throughput_max$", r"result_tokens_per_second$", r"predicted_per_second$",
+            r"images_per_s$", r"chunks_per_s$")
 
 
 def _year_hint(path: str, texts: Iterable[str]) -> Optional[str]:

@@ -141,6 +141,81 @@ def test_parquet_roundtrip(store, tmp_path):
     assert sorted(t.column("bottleneck").to_pylist()) == ["boot_fail", "crash", "none_found", "none_found", "oom"]
 
 
+# Headline number, kind and unit for servers whose throughput is not output tokens (images, action chunks,
+# one request's decode rate, MLPerf result tokens).
+HL_SERVED = '127.0.0.1:1 - "POST /v1/completions HTTP/1.1" 200 OK'
+
+
+def hl_row(blobs):
+    files = {rel: len(b) for rel, b in blobs.items()}
+    return runs.summarize("lab/lane/run1", files, {k: v.encode() for k, v in blobs.items()})
+
+
+def hl_head(metrics, **extra):
+    r = hl_row({"server.log": "Application startup complete.\n" + HL_SERVED + "\n",
+                "record.json": json.dumps({"metrics": metrics}), **extra})
+    return r["headline_metric"], r["headline_value"], r["headline_unit"], r["headline_kind"]
+
+
+@pytest.mark.parametrize("name,kind", [
+    ("bench.c1.images_per_s", "images_s"), ("images_per_s", "images_s"),
+    ("r1.chunks_per_s", "chunks_s"), ("chunks_per_s", "chunks_s"),
+    ("serve.predicted_per_second", "user_tok_s"), ("predicted_per_second", "user_tok_s"),
+    ("result_tokens_per_second", "out_tok_s"),
+    ("images_per_sx", "out_tok_s"), ("chunks_per_sx", "out_tok_s"), ("predicted_per_secondx", "out_tok_s"),
+    ("bench.request_throughput", "req_s"), ("bench.total_token_throughput", "total_tok_s"),
+    ("gsm8k.median_decode_tok_s", "user_tok_s"), ("median_decode_tok_s", "user_tok_s"),
+    ("r.c8.per_req_decode_tok_s_median", "user_tok_s"), ("r.c8.tok_weighted_decode_tok_s", "user_tok_s"),
+    ("user_tok_s", "user_tok_s"), ("bench.user_tok_s", "user_tok_s"),
+    ("datasets.gsm8k.decode_tok_s", "out_tok_s"), ("three_gpu.decode_tok_s_median", "out_tok_s"),
+    ("r.c8.agg_out_tok_s", "out_tok_s"), ("xuser_tok_s", "out_tok_s"), ("xmedian_decode_tok_s", "out_tok_s"),
+    ("gsm8k_median_decode_tok_s", "user_tok_s"), ("user_tok_s_p99", "out_tok_s"), ("x:user_tok_s", "out_tok_s"),
+])
+def test_headline_kind_per_unit(name, kind):
+    assert runs.headline_kind(name) == kind
+
+
+@pytest.mark.parametrize("name,unit", [
+    ("bench.c1.images_per_s", "images/s"), ("r1.chunks_per_s", "chunks/s"),
+    ("result_tokens_per_second", "tok/s"), ("serve.predicted_per_second", "tok/s"),
+    ("x_tokens_per_s", "tok/s"), ("e2e_p50_s", "s"), ("images_per_sx", ""), ("chunks_per_sx", ""),
+    ("tokens_per_secondx", ""), ("predicted_per_secondx", ""),
+])
+def test_unit_per_suffix(name, unit):
+    assert runs._unit(name) == unit
+
+
+@pytest.mark.parametrize("key,kind,unit", [
+    ("bench.c1.images_per_s", "images_s", "images/s"),
+    ("r1.chunks_per_s", "chunks_s", "chunks/s"),
+    ("serve.predicted_per_second", "user_tok_s", "tok/s"),
+    ("result_tokens_per_second", "out_tok_s", "tok/s"),
+])
+def test_each_unit_alone_becomes_the_headline(key, kind, unit):
+    assert hl_head({key: 2.5, "bench.e2e_p50_s": 9.0}) == (key, 2.5, unit, kind)
+
+
+def test_token_throughput_outranks_the_new_units():
+    assert hl_head({"bench.c1.images_per_s": 50.0, "out_tok_s": 3.0})[0] == "out_tok_s"
+    assert hl_head({"result_tokens_per_second": 50.0, "log.gen_throughput_max": 3.0})[0] == "log.gen_throughput_max"
+
+
+def test_new_units_rank_in_listed_order():
+    m = {"chunks_per_s": 9.0, "images_per_s": 8.0, "predicted_per_second": 7.0, "result_tokens_per_second": 6.0}
+    assert hl_head(m)[0] == "result_tokens_per_second"
+    del m["result_tokens_per_second"]
+    assert hl_head(m)[0] == "predicted_per_second"
+    del m["predicted_per_second"]
+    assert hl_head(m)[0] == "images_per_s"
+
+
+def test_best_load_of_a_result_jsonl_is_the_headline():
+    lines = [{"load": "c1", "images_per_s": 0.97}, {"load": "c4", "images_per_s": 3.1}, {"load": "c8", "images_per_s": 0}]
+    r = hl_row({"server.log": "Application startup complete.\n" + HL_SERVED + "\n",
+                "bench.jsonl": "\n".join(json.dumps(o) for o in lines)})
+    assert (r["headline_metric"], r["headline_value"], r["headline_kind"]) == ("bench.c4.images_per_s", 3.1, "images_s")
+
+
 def test_model_key_and_headline_kind():
     assert runs.model_key("acme/Tiny-7B-FP8") == "tiny-7b-fp8"
     assert runs.model_key("tiny-7b-fp8") == "tiny-7b-fp8"
