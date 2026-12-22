@@ -132,3 +132,23 @@ echo "$state ${*:2}" >> "$HOME/events"
             st.sync.assert_called_once_with()
             st.sync_incremental.assert_not_called()
             st.put.assert_not_called()
+
+
+class PageBatches(unittest.TestCase):
+    def test_same_descriptions_and_budget_boundaries(self):
+        with TemporaryDirectory() as home:
+            st = Store(LocalBackend(home + "/bucket"), cache_dir=home + "/cache", name="test")
+            st.put([(f"ops/{i}/README.md", body, None)
+                    for i, body in enumerate([b"abc", b"d", b"", b"ef\xff", b"g", b"ij"])])
+            entries = st.ls("ops/")
+            expected = {e["path"].rsplit("/", 1)[0]:
+                        dict(pub.describe_page(st.read(e["path"]).decode(errors="replace")), readme=e["path"])
+                        for e in entries}
+            original = {e["path"]: st.read(e["path"]) for e in entries}
+            for budget, batches in [(4, 3), (-1, 1), (10, 1)]:
+                with self.subTest(budget=budget), patch.object(st, "read_many", wraps=st.read_many) as read:
+                    self.assertEqual(dict(st.read_files(entries, max_bytes=budget)), original)
+                    self.assertEqual(read.call_count, batches)
+            entries.insert(1, {"path": "ops/ignored"})
+            self.assertEqual(pub.page_descriptions(st, entries), expected)
+            self.assertEqual(pub.page_descriptions(st, []), {})

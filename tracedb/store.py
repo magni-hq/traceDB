@@ -1068,6 +1068,26 @@ class Store:
             self._cache_persist()
             return freed
 
+    def read_files(self, entries, max_bytes: Optional[int] = None):
+        """Yield (path, bytes) for a listing in batches. Each read enforces its own raw byte budget."""
+        budget = DEFAULT_BUDGET if max_bytes is None else max_bytes
+
+        def fetch(paths):
+            for (path, _, _), data in self.read_many(paths, max_bytes).items():
+                yield path, data
+
+        batch = []
+        size = 0
+        for e in entries:
+            if batch and budget >= 0 and size + e["size"] > budget:
+                yield from fetch(batch)
+                batch = []
+                size = 0
+            batch.append(e["path"])
+            size += e["size"]
+        if batch:
+            yield from fetch(batch)
+
     def read_many(self, reqs: list, max_bytes: Optional[int] = None) -> dict:
         """Parallel, coalesced, budgeted read. Returns {(path,start,end)->bytes}. Budget applies to raw bytes."""
         budget = DEFAULT_BUDGET if max_bytes is None else max_bytes

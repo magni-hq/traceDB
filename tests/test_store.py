@@ -55,6 +55,9 @@ def test_budget_blocks_big_pull_and_plan_is_free(st):
     assert pl.raw_bytes == 3 << 20 and st.stats["requests"] == before
     with pytest.raises(BudgetExceeded):
         st.read("big.bin", max_bytes=1 << 20)
+    with pytest.raises(BudgetExceeded):
+        list(st.read_files(st.ls(), max_bytes=1 << 20))
+    assert st.stats["requests"] == before
     assert st.read("big.bin", max_bytes=-1) == big
 
 
