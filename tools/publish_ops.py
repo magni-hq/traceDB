@@ -162,6 +162,16 @@ def sync_catalog(st, incremental):
         st.sync()
 
 
+def page_descriptions(st, entries):
+    """Coalesce full README reads within the store's raw byte budget."""
+    desc = {}
+    pages = (e for e in entries if e["path"].endswith("/README.md"))
+    for path, body in st.read_files(pages):
+        d = describe_page(body.decode(errors="replace"))
+        desc[path.rsplit("/", 1)[0]] = dict(d, readme=path)
+    return desc
+
+
 def publish_root(root: str, dry_run: bool, incremental=False):
     src, pattern, words = SOURCES[root]
     pages = sorted(p for p in src.glob(pattern) if p.name != "MEMORY.md")  # MEMORY.md is the index, not a memory
@@ -188,11 +198,7 @@ def publish_root(root: str, dry_run: bool, incremental=False):
     STATE.mkdir(parents=True, exist_ok=True)
     state_file.write_text(json.dumps(last, indent=1, sort_keys=True))
     ents = st.ls(root + "/", limit=10 ** 7)
-    desc = {}
-    for e in ents:
-        if e["path"].endswith("/README.md"):
-            d = describe_page(st.read(e["path"]).decode(errors="replace"))
-            desc[e["path"].rsplit("/", 1)[0]] = dict(d, readme=e["path"])
+    desc = page_descriptions(st, ents)
     lines = [json.dumps({"path": e["path"], "sha": e["sha"], "size": e["size"], "meta": e.get("meta") or {}}) for e in ents]
     nodes, _ = build(lines, max_depth=3, store_label=STORE, describe=desc)
     nodes = [n for n in nodes if n["id"].split("/")[0] == root]
