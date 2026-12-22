@@ -162,3 +162,234 @@ def test_reported_boot_zero_and_legacy_fallback():
     assert r["bottleneck"] == "none_found"
     assert "torch.compile takes" in served("torch.compile takes 125 s in total")["bottleneck_evidence"]
     assert "log.compile_s" not in json.loads(served(prefix + "125 s")["metrics"])
+
+
+# Non-LLM servers (diffusers, VLA, STT, MLPerf) print no OpenAI access lines; their success sits in the harness log
+# and the result jsonl. Each test is one such run that used to be filed failed/boot_fail.
+DIFF_BOOT = '{"event": "ready", "arm": "A1", "boot_s": 29.45}'
+LOAD = '{"kind": "load", "load": "c1", "calls": 24, "ok": 24, "errors": 0, "images_per_s": 0.97, "e2e_p50_s": 1.03}'
+CALL = '{"kind": "call", "load": "c1", "ok": true, "e2e_s": 1.03}'
+
+
+def test_result_jsonl_with_ok_calls_is_served():
+    r = row({"server.log": "Loading pipeline components...\n" + DIFF_BOOT, "bench.jsonl": LOAD + "\n" + CALL})
+    assert (r["status"], r["bottleneck"]) == ("ok", "none_found")
+    m = json.loads(r["metrics"])
+    assert m["bench.c1.images_per_s"]["value"] == 0.97 and m["bench.c1.ok"]["value"] == 24
+    assert "bench.c1.e2e_s" not in m  # per-call lines are summed by the load line, not filed
+
+
+def test_result_jsonl_with_zero_ok_is_not_served():
+    zero = LOAD.replace('"ok": 24', '"ok": 0').replace('"images_per_s": 0.97', '"images_per_s": 0')
+    r = row({"server.log": "Loading pipeline components...\n" + DIFF_BOOT, "bench.jsonl": zero})
+    assert r["status"] != "ok"
+
+
+def test_job_log_result_line_is_served():
+    r = row({"server.log": "Loading weights\n" + DIFF_BOOT, "job.log": "ready after 32 s\n" + LOAD})
+    assert r["status"] == "ok"
+
+
+def test_steps_log_ok_count_is_served():
+    r = row({"server.log": "arm_ctl: started", "steps.log": '{"connections": 128, "ok": 128, "errors": 0}'})
+    assert r["status"] == "ok"
+
+
+def test_mlperf_completed_successfully_is_served():
+    r = row({"server.log": "loading", "client.log": "Result is : VALID\nTEST COMPLETED SUCCESSFULLY"})
+    assert r["status"] == "ok"
+
+
+def test_per_second_metric_is_served():
+    r = row({"server.log": "loading", "summary.json": json.dumps({"result_tokens_per_second": 1234.5})})
+    assert r["status"] == "ok"
+
+
+def test_ok_true_health_reply_is_not_served():
+    r = row({"server.log": 'Loading\nGET /health 200 {"ok": true}'})
+    assert r["status"] == "failed"
+
+
+def test_ready_event_then_crash_is_a_crash_not_boot_fail():
+    r = row({"server.log": DIFF_BOOT + "\nTraceback (most recent call last):\nRuntimeError: boom"})
+    assert (r["status"], r["bottleneck"]) == ("failed", "crash")
+
+
+def test_harness_ready_lines_mean_ready():
+    for line in ("[abx.serve] ready on :8000", "serve-hold: ready=1 after 37s", "ready after 32 s"):
+        r = row({"server.log": line + "\nRuntimeError: boom"})
+        assert r["bottleneck"] == "crash", line
+
+
+def test_result_jsonl_is_read_from_the_top():
+    reqs = runs.plan_reads({"bench.jsonl": 10 << 20, "sub/x/bench.jsonl": 5})
+    assert reqs == [("bench.jsonl", 0, runs.BENCH_CAP)]
+
+
+# Exact key filter for result jsonl lines: every alternative of the pattern, each anchor and each quantifier.
+FILED = ("images_per_s", "result_tokens_per_second", "out_tok_s", "img_throughput_avg", "ok", "errors", "calls",
+         "e2e_p50_s", "p9_s", "lat_p99_ms", "p5_ms")
+NOT_FILED = ("", "img_per_s_avg", "xper_s", "images_per_sec", "per_second_x", "tok_s_x", "tok_sx", "not_ok",
+             "ok_frac", "xok", "errors_x", "xerrors", "calls_x", "ncalls", "p_s", "xp_s", "p50_sx", "pa_s", "p_ms",
+             "xp_ms", "p50_msx", "pa_ms", "p50", "e2e_s", "boot_s")
+
+
+def jsonl_metrics(*lines, name="bench.jsonl"):
+    return json.loads(row({"server.log": "loading", name: "\n".join(lines)})["metrics"])
+
+
+def test_result_jsonl_key_filter_is_exact():
+    m = jsonl_metrics(json.dumps({k: 7 for k in FILED + NOT_FILED}))
+    assert sorted(k for k in m if k.startswith("bench.")) == sorted("bench." + k for k in FILED)
+
+
+def test_result_jsonl_skips_bools_and_strings():
+    m = jsonl_metrics(json.dumps({"ok": True, "errors": "0", "calls": 3}))
+    assert [k for k in m if k.startswith("bench.")] == ["bench.calls"]
+
+
+def test_result_jsonl_tag_order_and_types():
+    m = jsonl_metrics(json.dumps({"phase": "p", "set": "s", "name": "n", "load": "c4", "calls": 1}),
+                      json.dumps({"phase": "warm", "set": "s2", "name": "n2", "calls": 2}),
+                      json.dumps({"phase": "warm", "set": "s3", "calls": 3}),
+                      json.dumps({"phase": "hot", "calls": 4}),
+                      json.dumps({"load": 8, "calls": 5}),
+                      json.dumps({"load": ["x"], "name": 1.5, "calls": 6}))
+    got = {k: v["value"] for k, v in m.items() if k.startswith("bench.")}
+    assert got == {"bench.c4.calls": 1, "bench.n2.calls": 2, "bench.s3.calls": 3, "bench.hot.calls": 4,
+                   "bench.8.calls": 5, "bench.calls": 6}
+
+
+def test_result_jsonl_alone_is_read_and_named_by_its_file():
+    for name in ("serve.jsonl", "results.jsonl", "bench.jsonl"):  # the only file, so it also sorts last
+        r = row({name: json.dumps({"load": "c1", "ok": 3, "calls": 3})})
+        assert json.loads(r["metrics"])[name.split(".")[0] + ".c1.ok"]["value"] == 3, name
+        assert r["status"] == "ok", name
+
+
+def test_result_jsonl_skipped_lines_before_kept_ones():
+    call = '{"kind": "call", "load": "cx", "ok": 1, "calls": 1}'
+    m = jsonl_metrics(call, "not json", "{not json", "[1, 2]", "", LOAD, call)
+    assert m["bench.c1.ok"]["value"] == 24 and m["bench.c1.calls"]["value"] == 24
+    assert not any(k.startswith("bench.cx") for k in m)
+
+
+def test_other_files_sorted_before_the_jsonl_do_not_stop_it():
+    r = row({"server.log": "loading", "arm.json": "{}", "DONE": "", "bench.jsonl": LOAD})
+    assert json.loads(r["metrics"])["bench.c1.ok"]["value"] == 24
+    assert r["status"] == "ok"
+
+
+def test_non_jsonl_file_lines_are_not_parsed_as_results():
+    r = row({"server.log": "loading", "meta.json": LOAD})
+    assert not any(k.startswith("meta.c1") for k in json.loads(r["metrics"]))
+
+
+def test_result_jsonl_reads_200_lines():
+    lines = ['{"kind": "call"}'] * 199 + ['{"load": "a", "ok": 1}', '{"load": "b", "ok": 1}']
+    m = jsonl_metrics(*lines)
+    assert "bench.a.ok" in m and "bench.b.ok" not in m
+
+
+def test_result_jsonl_one_level_down_is_read_whole_when_small():
+    reqs = runs.plan_reads({"sub/serve.jsonl": 5, "results.jsonl": runs.BENCH_CAP + 1, "a/b/results.jsonl": 5,
+                            "weights.bin": 5, "sub/notes.bin": 5})
+    assert sorted(reqs) == [("results.jsonl", 0, runs.BENCH_CAP), ("sub/serve.jsonl", 0, 5)]
+
+
+def test_served_metric_pattern_edges():
+    yes = ("completed", "x.completed", "out_tok_s_avg", "img_throughput", "images_per_s", "tokens_per_second",
+           )
+    no = ("ok", "bench.c1.ok", "steps_ok", "completed_x", "img_per_s_avg", "per_second_x", "okay", "book", "ok_frac", "x:ok", "tok", "e2e_s", "x_", "x.", "")
+    assert [k for k in yes if not runs.SERVED_METRIC.search(k)] == []
+    assert [k for k in no if runs.SERVED_METRIC.search(k)] == []
+
+
+def test_served_metric_counts_any_positive_value():
+    def status(v):
+        return row({"server.log": "loading", "summary.json": json.dumps({"result_tokens_per_second": v})})["status"]
+    assert (status(0.5), status(0)) == ("ok", "failed")
+
+
+def test_served_ok_count_forms():
+    for line in ('{"ok":5, "calls": 5}', '{"successful_requests": 3}', '{"num_completed_requests":  12}',
+                 "test completed successfully"):
+        assert row({"server.log": "Loading\n" + line})["status"] == "ok", line
+    for line in ('{"ok":5}', '{"OK": 2, "calls": 2}', '{"ok": 0}', '{"successful_requests": 0}', '{"num_completed_requests": 0}', '{"not_ok": 4}'):
+        assert row({"server.log": "Loading\n" + line})["status"] == "failed", line
+
+
+def test_ready_pattern_word_edges():
+    for line in ('{"event":"ready"}', '{"event":   "ready", "x": 1}', '{"EVENT": "READY"}', "[svc] ready",
+                 "x ready=1 y", "ready after 9", "Ready After 9"):
+        assert row({"server.log": line + "\nRuntimeError: boom"})["bottleneck"] == "crash", line
+    for line in ('{"event": "readying"}', "[svc] readyz", "xready=1", "ready=10", "already after 9", "ready after x"):
+        assert row({"server.log": line + "\nRuntimeError: boom"})["bottleneck"] == "boot_fail", line
+
+
+# An "ok" anywhere is not served work: only a result load line (int ok > 0, a load key, no error) counts.
+CRASH_ROW = ("failed", "boot_fail")
+CRASH = "Loading weights\nRuntimeError: Engine core initialization failed. See root cause above.\n"
+
+
+def test_crash_alone_is_a_failed_boot():
+    r = row({"server.log": CRASH})
+    assert (r["status"], r["bottleneck"]) == CRASH_ROW
+
+
+def test_crash_with_boot_ok_or_slo_ok_files_stays_a_crash():
+    for extra in ({"boot.json": json.dumps({"boot_ok": 1})}, {"boot.json": json.dumps({"boot": {"ok": 1}})},
+                  {"summary.json": json.dumps({"ttft_slo_ok": 1, "completed": 0})}):
+        r = row({"server.log": CRASH, **extra})
+        assert (r["status"], r["bottleneck"]) == CRASH_ROW, extra
+
+
+def test_crash_with_health_ok_or_error_ok_line_stays_a_crash():
+    for log in ('{"ok": 1}', 'health: {"ok": 1}', '{"ok": 1, "error": "connection refused"}',
+                '{"ok": 1, "calls": 3, "error": "connection refused"}'):
+        r = row({"server.log": CRASH, "job.log": log})
+        assert (r["status"], r["bottleneck"]) == CRASH_ROW, log
+
+
+def test_load_ok_needs_int_count_load_key_and_no_error():
+    assert all(runs.load_ok({"ok": 1, k: 0}) for k in runs.LOAD_KEYS)
+    assert runs.LOAD_KEYS == ("calls", "connections", "requests", "errors")
+    for o in ({"ok": 1}, {"ok": 0, "calls": 1}, {"ok": True, "calls": 1}, {"ok": 1.5, "calls": 1}, {"ok": "3", "calls": 1},
+              {"ok": 1, "calls": 1, "error": "x"}, {"ok": -1, "calls": 1}, {"calls": 1}):
+        assert not runs.load_ok(o), o
+    assert runs.load_ok({"ok": 1, "calls": 1, "error": ""}) and runs.load_ok({"ok": 1, "calls": 1, "error": None})
+
+
+def test_log_load_ok_reads_prefixed_lines_and_skips_the_rest():
+    assert runs.log_load_ok('noise\n[bench] {"ok": 2, "calls": 2}\n')
+    assert runs.log_load_ok('{"ok": 0, "calls": 2}\n{"ok": 2, "calls": 2}')
+    for t in ("", '"ok" no brace', '{"ok": 2, "calls": 2', '["ok", 2]', '"ok": 2 {"calls": 2}', '{"OK": 2, "calls": 2}',
+              '{"ok": 2,\n"calls": 2}'):
+        assert not runs.log_load_ok(t), t
+
+
+def test_result_jsonl_non_object_lines_are_skipped():
+    m = jsonl_metrics('[{"calls": 9}]', "7", '"calls"', "null", json.dumps({"calls": 3}))
+    assert [k for k in m if k.startswith("bench.")] == ["bench.calls"]
+    r = row({"server.log": "loading", "bench.jsonl": '[{"ok": 5, "calls": 5}]\n{"ok": 0, "calls": 0}'})
+    assert r["status"] != "ok"
+    r = row({"server.log": "loading", "bench.jsonl": ' {"ok": 5, "calls": 5}'})
+    assert r["status"] == "ok"
+
+
+def test_log_load_ok_edges():
+    assert runs.log_load_ok('{"ok": 2, "calls": 2}')  # the first line counts too
+    assert runs.log_load_ok('[x] "ok" 7') is False  # no object on an "ok" line: skipped, not a crash
+    assert runs.log_load_ok('{"\\u006fk": 2, "calls": 2, "note": "okay"}') is False  # only a literal "ok" key is read
+    assert runs.load_ok({"ok": 1, "calls": None})  # the load key needs to be present, not set
+
+
+def test_result_jsonl_later_lines_do_not_undo_an_ok_load_line():
+    r = row({"server.log": "loading", "bench.jsonl": '{"ok": 5, "calls": 5}\n{"ok": 0, "calls": 0}\n{"phase": "end"}'})
+    assert r["status"] == "ok"
+
+
+def test_headline_metric_alone_is_served():
+    assert not runs.SERVED_METRIC.search("capacity_rps")
+    r = row({"server.log": "loading", "summary.json": json.dumps({"capacity_rps": 2.5})})
+    assert (r["headline_metric"], r["status"]) == ("capacity_rps", "ok")

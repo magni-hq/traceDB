@@ -20,7 +20,9 @@ HEAD, TAIL = 64 << 10, 256 << 10                           # log bytes read: fir
 JSON_CAP = 256 << 10                                       # small-file read cap
 BENCH_CAP = 64 << 10                                       # bench-result json: scalars sit at the top
 MAX_BENCH = 24
-LOG_NAMES = ("server.log", "client.log", "run.log", "console.log", "docker.log", "boot.log", "serve.log")
+LOG_NAMES = ("server.log", "client.log", "run.log", "console.log", "docker.log", "boot.log", "serve.log",
+             "job.log", "steps.log", "log.txt")  # the last three: harness logs that echo the bench result lines
+RESULT_JSONL = ("bench.jsonl", "serve.jsonl", "results.jsonl")  # one result object per line, read from the top
 SMALL = {"record.json", "summary.json", "meta.json", "job.txt", "serve_cmd.txt", "serve_argv.txt", "launch.cmd",
          "serve.sh", "start.txt", "end.txt", "DONE", "vllm_version.txt", "sglang_version.txt", "version.txt",
          "versions.txt", "env.txt", "env.json", "env_flags.txt", "serve_env.txt", "arm.json", "launch.json",
@@ -59,11 +61,15 @@ NUM = re.compile(r'"([A-Za-z_][\w.]*)"\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\
 
 READY = re.compile(r"Application startup complete|Uvicorn running|The server is fired up|server is listening|"
                    r"HTTP server listening|Started server process|Starting vLLM API server|"
-                   r"main: server is listening|ready to roll|Server started|main: model loaded|all slots are idle", re.I)
+                   r"main: server is listening|ready to roll|Server started|main: model loaded|all slots are idle|"
+                   r'"event":\s*"ready"|\] ready\b|\bready=1\b|\bready after \d', re.I)
 SERVED = re.compile(r'"(?:POST|GET) /v1/(?:chat/)?completions[^"]*" 200|POST /v1/\S+ HTTP/1\.\d"? 200|'
                     r"Avg generation throughput: [1-9]|gen throughput \(token/s\): [1-9]|"
                     r"Successful requests:\s+[1-9]|Output token throughput|slot release|request: POST /v1/\S+ \S+ 200|"
-                    r"SpecDecoding metrics|quality: [1-9]\d*/\d+ correct", re.I)
+                    r"SpecDecoding metrics|quality: [1-9]\d*/\d+ correct|TEST COMPLETED SUCCESSFULLY|"
+                    r'"(?:successful_requests|num_completed_requests)":\s*[1-9]', re.I)
+SERVED_METRIC = re.compile(r"completed$|tok_s|throughput|_per_s$|per_second$")  # > 0: work was served
+LOAD_KEYS = ("calls", "connections", "requests", "errors")  # a result load line has one; a health reply has none
 OOM = re.compile(r"CUDA out of memory|HIP out of memory|OutOfMemoryError|out of memory|"
                  r"No available memory for the cache blocks|larger than the available KV cache memory|"
                  r"Not enough memory|failed to allocate .{0,40}buffer|"
@@ -149,6 +155,8 @@ def plan_reads(files: dict[str, int]) -> list[tuple[str, int, int]]:
             bench.append((rel, size))
         elif re.fullmatch(r"summary\.c\d+\.json", name) and rel.count("/") <= 1:
             bench.append((rel, size))
+        elif name in RESULT_JSONL and rel.count("/") <= 1:
+            reqs.append((rel, 0, min(size, BENCH_CAP)))
     for rel, size in sorted(bench)[:MAX_BENCH]:
         reqs.append((rel, 0, min(size, BENCH_CAP)))
     logs.sort(key=lambda x: (LOG_NAMES.index(x[0].rpartition("/")[2]), x[0].count("/"), x[0]))
@@ -171,6 +179,22 @@ def _json(s: str):
         return json.loads(s)
     except Exception:
         return None
+
+
+def load_ok(o) -> bool:
+    """A result load line that served work: an int ok count > 0, a load key, and no error text."""
+    ok = o.get("ok")
+    return type(ok) is int and ok > 0 and not o.get("error") and any(k in o for k in LOAD_KEYS)
+
+
+def log_load_ok(text: str) -> bool:
+    """Some log line is a json result load line (after any prefix) that served work."""
+    for ln in text.splitlines():
+        if '"ok"' in ln:
+            o = _json(ln[ln.find("{"):])
+            if isinstance(o, dict) and load_ok(o):
+                return True
+    return False
 
 
 def _flat(o, pre="", out=None, depth=0) -> dict:
@@ -547,6 +571,21 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
                   "mean_output_throughput_tokens_per_s", "requests_per_second", "num_completed_requests"):
             if k in kv:
                 put(f"{stem}.{k}", kv[k])
+    jsonl_ok = False
+    for rel in sorted(T):
+        if base(rel) not in RESULT_JSONL:
+            continue
+        stem = base(rel).rsplit(".", 1)[0]
+        for ln in T[rel].splitlines()[:200]:
+            o = _json(ln)
+            if not isinstance(o, dict) or o.get("kind") == "call":  # per-call lines: the load line sums them
+                continue
+            jsonl_ok = jsonl_ok or load_ok(o)
+            tag = next((str(o[k]) for k in ("load", "name", "set", "phase") if isinstance(o.get(k), (str, int))), "")
+            for k, v in o.items():
+                if isinstance(v, (int, float)) and \
+                        re.search(r"_per_s$|per_second$|tok_s$|throughput|^ok$|^errors$|^calls$|p\d+_s$|p\d+_ms$", k):
+                    put(f"{stem}.{tag}.{k}" if tag else f"{stem}.{k}", v)
     done = t_of("DONE")
     dj = _json(done) if done.strip().startswith("{") else None
     if isinstance(dj, dict):
@@ -632,8 +671,8 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
     row["t_start"], row["t_end"] = t_start, t_end
 
     # bottleneck + status
-    served = bool(SERVED.search(alllog)) or bool(head) or any(
-        m["value"] > 0 for k, m in metrics.items() if re.search(r"completed$|tok_s|throughput", k))
+    served = bool(SERVED.search(alllog)) or bool(head) or jsonl_ok or log_load_ok(alllog) or any(
+        m["value"] > 0 for k, m in metrics.items() if SERVED_METRIC.search(k))
     rc = re.search(r"\brc[=:]\s*(-?\d+)", done)
     if rc and rc.group(1) != "0" and not head:
         served = False
