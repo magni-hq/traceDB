@@ -120,7 +120,7 @@ echo "$state ${*:2}" >> "$HOME/events"
             st.sync.assert_not_called()
             st.sync_incremental.assert_called_once_with(lock_wait=5)
 
-    def test_direct_caller_still_refreshes(self):
+    def test_direct_refresh_and_overlay_read_failures_propagate(self):
         (self.home / "example.md").write_text("page")
         sources = {"example": (self.home, "*.md", "")}
         with patch.dict(sys.modules, {"ontolagni.build": Mock(), "ontolagni.publish": Mock()}), \
@@ -131,6 +131,23 @@ echo "$state ${*:2}" >> "$HOME/events"
                 pub.publish_root("example", False)
             st.sync.assert_called_once_with()
             st.sync_incremental.assert_not_called()
+            st.put.assert_not_called()
+
+            # After a successful refresh, the overlay must read the listed
+            # pages and stop publication if any of those reads fails.
+            st.sync.side_effect = None
+            st.ls.return_value = [{"path": "example/one/README.md", "sha": "abc", "size": 4}]
+            def offline(pages):
+                self.assertEqual(list(pages), st.ls.return_value)
+                raise OSError("page unavailable")
+
+            st.read_files.side_effect = offline
+            with patch.object(pub, "STATE", self.home), patch.object(pub, "store_form"), \
+                    patch.object(pub, "guard", return_value=([], {}, self.home / "state", [])), \
+                    patch.object(pub, "gate", return_value=([], [])), \
+                    self.assertRaisesRegex(OSError, "page unavailable"):
+                pub.publish_root("example", False)
+            st.read_files.assert_called_once()
             st.put.assert_not_called()
 
 
@@ -152,3 +169,16 @@ class PageBatches(unittest.TestCase):
             entries.insert(1, {"path": "ops/ignored"})
             self.assertEqual(pub.page_descriptions(st, entries), expected)
             self.assertEqual(pub.page_descriptions(st, []), {})
+
+    def test_batch_plan_zero_exact_and_oversized(self):
+        # Spy on the plan before read_many enforces the per-request limit.
+        for limit, sizes, expected in [(0, [0, 1], [["0"], ["1"]]),
+                                       (4, [3, 2, 2], [["0"], ["1", "2"]]),
+                                       (1, [2], [["0"]])]:
+            with self.subTest(limit=limit):
+                store = Mock()
+                store.read_many.return_value = {}
+                entries = [{"path": str(i), "size": n} for i, n in enumerate(sizes)]
+                list(Store.read_files(store, entries, max_bytes=limit))
+                self.assertEqual([c.args for c in store.read_many.call_args_list],
+                                 [(batch, limit) for batch in expected])
