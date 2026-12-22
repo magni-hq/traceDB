@@ -792,6 +792,19 @@ def _parts_in(directory):
     return sorted(os.path.join(directory, f) for f in os.listdir(directory) if f.endswith(".parquet"))
 
 
+def _read_part(path, schema):
+    # Request shards are individual local files. Avoid a dataset scan and
+    # threaded decoding per shard. Older schemas still need column alignment.
+    if schema is REQUEST_SCHEMA:
+        with pq.ParquetFile(path) as part:
+            # The dataset reader splits at row groups and batch boundaries.
+            # Preserve these chunks for reproducible Parquet page boundaries.
+            if (part.num_row_groups == 1 and part.metadata.num_rows <= 131072
+                    and part.schema_arrow.equals(schema, check_metadata=True)):
+                return part.read(use_threads=False)
+    return pq.read_table(path, schema=schema)
+
+
 def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=(), selected=None) -> int:
     files = sorted(selected) if selected is not None else _parts_in(parts_dir)
     files.extend(extra)
@@ -800,7 +813,7 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=(), sel
     with pq.ParquetWriter(tmp, schema, compression="zstd", compression_level=6) as w:
         buf, rows = [], 0
         for f in files:
-            t = pq.read_table(f, schema=schema)
+            t = _read_part(f, schema)
             # Older builds sometimes indexed a truncated first member alone.
             if fix is _reclass and f not in extra:
                 t = t.filter(pa.array([not _SPLIT.fullmatch(src) for src in t["src"].to_pylist()],

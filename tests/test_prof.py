@@ -1341,3 +1341,53 @@ def test_request_revision_read_error_is_not_an_owner(split_sample, monkeypatch, 
 ])
 def test_request_revision_content_owner(status, reason, owns):
     assert prof._owns_content(dict(status=status, reason=reason)) is owns
+
+
+def test_read_part_request_shards(tmp_path, monkeypatch):
+    current = tmp_path / "current.parquet"
+    old = tmp_path / "old.parquet"
+    tagged = tmp_path / "tagged.parquet"
+    kernels = tmp_path / "kernels.parquet"
+    rows = pa.Table.from_pylist([{"src": "one", "ok": False}, {"src": "two"}], schema=prof.REQUEST_SCHEMA)
+    pq.write_table(rows, current)
+    multi = tmp_path / "multi.parquet"
+    pq.write_table(rows, multi, row_group_size=1)
+    pq.write_table(rows.select(["src"]), old)
+    pq.write_table(rows.replace_schema_metadata({"extra": "tag"}), tagged)
+    pq.write_table(pa.Table.from_pylist([{"src": "three"}], schema=prof.KERNEL_SCHEMA), kernels)
+    expected = [pq.read_table(path, schema=prof.REQUEST_SCHEMA) for path in (current, old, tagged)]
+    reads = []
+    scan = pq.read_table
+    decode = pq.ParquetFile.read
+
+    def record_scan(path, schema):
+        reads.append(path)
+        return scan(path, schema=schema)
+
+    def record_decode(self, *, use_threads):
+        assert use_threads is False
+        return decode(self, use_threads=use_threads)
+
+    monkeypatch.setattr(pq, "read_table", record_scan)
+    monkeypatch.setattr(pq.ParquetFile, "read", record_decode)
+    for path, reference in zip((current, old, tagged), expected):
+        assert prof._read_part(path, prof.REQUEST_SCHEMA).equals(reference, check_metadata=True)
+    assert prof._read_part(kernels, prof.KERNEL_SCHEMA)["src"].to_pylist() == ["three"]
+    # Equal fields do not imply equal metadata. Preserve the caller's schema.
+    custom = prof.REQUEST_SCHEMA.with_metadata({"caller": "audit"})
+    assert prof._read_part(current, custom).schema.equals(custom, check_metadata=True)
+    assert prof._read_part(multi, prof.REQUEST_SCHEMA)["src"].num_chunks == 2
+    assert reads == [old, tagged, kernels, current, multi]
+    for count in (131071, 131072, 131073):
+        large = tmp_path / f"{count}.parquet"
+        table = pa.Table.from_arrays([pa.nulls(count, field.type) for field in prof.REQUEST_SCHEMA],
+                                     schema=prof.REQUEST_SCHEMA)
+        pq.write_table(table, large)
+        reads.clear()
+        assert prof._read_part(large, prof.REQUEST_SCHEMA).equals(table)
+        assert reads == ([large] if count > 131072 else [])
+    reads.clear()
+    out = tmp_path / "requests.parquet"
+    assert prof._concat(str(tmp_path), str(out), prof.REQUEST_SCHEMA, selected=[old, current]) == 4
+    assert reads == [old]
+    assert scan(out).equals(pa.concat_tables(expected[:2]), check_metadata=True)
