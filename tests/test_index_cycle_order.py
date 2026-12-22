@@ -63,6 +63,17 @@ def test_the_merge_runs_last_whether_or_not_the_ontology_is_due(tmp_path, onto_d
     assert (cyc / "last-ok").exists() and not (cyc / "last-fail").exists()
 
 
+@pytest.mark.parametrize("published, stamped", [(True, True), (False, False)])
+def test_a_failed_store_copy_waits_for_the_next_due_time_only_when_published(tmp_path, published, stamped):
+    pub = tmp_path / "work" / "onto-build" / "pub" / "meta.json"
+    pub.parent.mkdir(parents=True)
+    pub.write_text("{}")
+    os.utime(pub, (time.time() - 60 if not published else time.time() + 60,) * 2)  # refilled during the build, or left from before
+    rc, steps, cyc = _run(tmp_path, onto_due=True, build_rc=3)
+    assert (rc, steps) == (1, ["sync", "index update", "ontology", "index merge"])
+    assert (cyc / "last-fail").exists() and (cyc / "last-ontology").exists() is stamped
+
+
 def test_a_failed_merge_marks_the_cycle_failed(tmp_path):
     rc, steps, cyc = _run(tmp_path, onto_due=False, merge_rc=3)
     assert (rc, steps) == (1, ["sync", "index update", "index merge"])

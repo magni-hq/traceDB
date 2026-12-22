@@ -31,7 +31,13 @@ LASTO=$W/last-ontology; NOW=$(date +%s)
 if [ ! -f "$LASTO" ] || [ $((NOW - $(cat "$LASTO"))) -gt "${ONTOLOGY_EVERY_S:-3600}" ]; then
   log "ontology rebuild"
   $PY "$TL/tls13_client.py" get "${TRACEDB_STORE%/*}/setup/describe.json" describe.json 2>/dev/null || true
-  if DESCRIBE=$W/describe.json nice -n 10 bash "$TL/rebuild_ontology.sh"; then echo "$NOW" > "$LASTO"; else log "ontology rc=$?"; fail=1; fi
+  touch "$W/ontology-start"
+  if DESCRIBE=$W/describe.json nice -n 10 bash "$TL/rebuild_ontology.sh"; then echo "$NOW" > "$LASTO"; else
+    log "ontology rc=$?"; fail=1
+    # pub/ is refilled only after the publish worked: then only the store copy failed, and a build at once would fail the
+    # same way. Count it as built, so it runs when next due instead of back to back. The cycle still fails.
+    if [ "${ONTO_WORK:-$TW/onto-build}/pub/meta.json" -nt "$W/ontology-start" ]; then echo "$NOW" > "$LASTO"; log "ontology published, store copy failed: next build when due"; fi
+  fi
 fi
 exit "$fail"
 ) || fail=$?
