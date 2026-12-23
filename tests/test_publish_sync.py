@@ -182,3 +182,16 @@ class PageBatches(unittest.TestCase):
                 list(Store.read_files(store, entries, max_bytes=limit))
                 self.assertEqual([c.args for c in store.read_many.call_args_list],
                                  [(batch, limit) for batch in expected])
+
+    def test_default_budget_splits_batches_and_only_readme_pages_count(self):
+        # No max_bytes: page_descriptions must batch under the store's default budget, and a
+        # file that only ends in README.md (no slash before it) is not a page.
+        store_mod = sys.modules[Store.__module__]
+        with TemporaryDirectory() as home:
+            st = Store(LocalBackend(home + "/bucket"), cache_dir=home + "/cache", name="test")
+            st.put([(f"ops/{i}/README.md", b"abcd", None) for i in range(5)] + [("ops/9/OLDREADME.md", b"zz", None)])
+            with patch.object(store_mod, "DEFAULT_BUDGET", 8), \
+                    patch.object(st, "read_many", wraps=st.read_many) as read:
+                desc = pub.page_descriptions(st, st.ls("ops/"))
+            self.assertEqual(sorted(desc), [f"ops/{i}" for i in range(5)])
+            self.assertEqual([len(c.args[0]) for c in read.call_args_list], [2, 2, 1])
