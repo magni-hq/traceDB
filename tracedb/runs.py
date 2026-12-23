@@ -8,7 +8,7 @@ or truncated file makes a field null, never a crash.
 
     python -m tracedb.runs --prefix traces/ --exclude traces/old/ --out runs.parquet --jobs 8
 """
-import argparse, json, os, re, sqlite3, sys, time
+import argparse, json, math, os, re, sqlite3, sys, time
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
@@ -216,9 +216,16 @@ def _num(v) -> Optional[float]:
     if isinstance(v, bool) or v is None:
         return None
     if isinstance(v, (int, float)):
-        return float(v) if v == v and abs(v) != float("inf") else None
-    m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*([kK])?\s*", str(v))
-    return float(m.group(1)) * (1024 if m.group(2) else 1) if m else None
+        try:
+            n = float(v)
+        except OverflowError:  # an int too large for a float is not a number we can file
+            return None
+    else:
+        m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*([kK])?\s*", str(v))
+        if not m:
+            return None
+        n = float(m.group(1)) * (1024 if m.group(2) else 1)
+    return n if math.isfinite(n) else None
 
 
 def _int(v) -> Optional[int]:
@@ -360,6 +367,10 @@ def _unit(name: str) -> str:
     return ""
 
 
+# speech sweep rows; throughput_x is not read: its wall is the slowest single request while the audio sums every
+# sequential round, so it scales with the round count and one outlier (2.18 vs 331 at c=1 on one setup)
+TTS_SWEEP = (("ttfa_p50", "ms"), ("ttfa_p99", "ms"), ("rtf_p50", ""), ("rtf_p99", ""), ("errors", "count"),
+             ("samples", "count"))
 HEADLINE = (r"(^|\.)output_throughput$", r"out_tok_s$", r"agg_out_tok_s$", r"goodput_tok_s$",
             r"mean_output_throughput_tokens_per_s$", r"decode_tok_s(_median)?$", r"tok_weighted_decode_tok_s$",
             r"user_tok_s$", r"tok_s$", r"total_token_throughput$", r"capacity_rps$", r"request_throughput$",
@@ -568,6 +579,15 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
                         re.search(r"tok|thr|ttft|tpot|itl|lat|rps|req_s|_ms$|_s$|goodput|capacity|completed|failed|boot|"
                                   r"accept|steps|score|acc", k, re.I) and not re.search(r"(^|\.)args\.|seed|port", k):
                     put(k, v)
+    sweep = j_of("bench.json")
+    if isinstance(sweep, list):  # speech sweep: one row per concurrency (ttfa in ms, rtf a ratio)
+        for s in sweep[:16]:
+            c = s.get("concurrency") if isinstance(s, dict) else None
+            if not isinstance(c, (int, float)) or isinstance(c, bool) or \
+                    not (isinstance(c, int) or math.isfinite(c)) or c != int(c) or c < 1:
+                continue  # a row named c{N} must be a whole count of at least 1, so a bad row never takes a good row's name
+            for k, unit in TTS_SWEEP:
+                put(f"bench.c{int(c)}.{k}", s.get(k), unit)
     for rel, o, txt in bench:
         stem = base(rel).rsplit(".", 1)[0]
         if isinstance(o, dict) and isinstance(o.get("sets"), list):

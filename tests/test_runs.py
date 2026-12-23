@@ -223,3 +223,114 @@ def test_model_key_and_headline_kind():
     assert runs.headline_kind("bench.total_token_throughput") == "total_tok_s"
     assert runs.headline_kind("bench.output_throughput") == "out_tok_s"
     assert runs.headline_kind("bench.request_throughput") == "req_s"
+
+
+# Speech sweep bench.json: a list with one row per concurrency (ttfa ms, rtf ratio); throughput_x is never read.
+TT_SERVED = '127.0.0.1:1 - "POST /v1/completions HTTP/1.1" 200 OK'
+TT_ROW = {"concurrency": 1.0, "samples": 20.0, "errors": 0.0, "ttfa_p50": 23.5, "ttfa_p90": 25.5, "ttfa_p99": 27.4,
+          "rtf_p50": 0.044, "rtf_p90": 0.046, "rtf_p99": 0.68, "total_p50": 261.5, "throughput_x": 2.18}
+TT_FILED = {"bench.c1.ttfa_p50": {"value": 23.5, "unit": "ms"}, "bench.c1.ttfa_p99": {"value": 27.4, "unit": "ms"},
+            "bench.c1.rtf_p50": {"value": 0.044, "unit": ""}, "bench.c1.rtf_p99": {"value": 0.68, "unit": ""},
+            "bench.c1.errors": {"value": 0.0, "unit": "count"}, "bench.c1.samples": {"value": 20.0, "unit": "count"}}
+
+
+def tt_sweep(rows, name="bench.json", **extra):
+    blobs = {"server.log": "Application startup complete.\n" + TT_SERVED + "\n", name: json.dumps(rows), **extra}
+    r = runs.summarize("lab/lane/run1", {k: len(v) for k, v in blobs.items()}, {k: v.encode() for k, v in blobs.items()})
+    return r, json.loads(r["metrics"])
+
+
+def tt_bench(m):
+    return {k: v for k, v in m.items() if k.startswith("bench.")}
+
+
+def test_each_listed_field_is_filed_with_its_unit():
+    r, m = tt_sweep([TT_ROW])
+    assert tt_bench(m) == TT_FILED
+
+
+def test_throughput_x_is_never_filed_nor_a_headline():
+    # its wall is one request while its audio sums every sequential round: a broken measurement
+    r, m = tt_sweep([dict(TT_ROW), dict(TT_ROW, concurrency=8, throughput_x=331.0)])
+    assert not any("throughput_x" in k for k in m)
+    assert r["headline_metric"] is None and r["headline_kind"] is None
+    assert runs.headline_kind("bench.c8.throughput_x") == "out_tok_s"  # the plain default; nothing maps it
+
+
+def test_rows_are_filed_per_concurrency():
+    r, m = tt_sweep([dict(TT_ROW), dict(TT_ROW, concurrency=8, ttfa_p50=40.0), dict(TT_ROW, concurrency=16, ttfa_p50=90.0)])
+    assert (m["bench.c1.ttfa_p50"]["value"], m["bench.c8.ttfa_p50"]["value"], m["bench.c16.ttfa_p50"]["value"]) == \
+        (23.5, 40.0, 90.0)
+
+
+@pytest.mark.parametrize("bad", [dict(TT_ROW, concurrency=True), dict(TT_ROW, concurrency=False), dict(TT_ROW, concurrency="4"),
+                                 {k: v for k, v in TT_ROW.items() if k != "concurrency"}, "row", 7, None])
+def test_rows_without_a_numeric_concurrency_are_skipped_before_kept_ones(bad):
+    r, m = tt_sweep([bad, dict(TT_ROW, concurrency=4)])
+    assert sorted(tt_bench(m)) == sorted(f"bench.c4.{k}" for k, _ in runs.TTS_SWEEP)
+
+
+@pytest.mark.parametrize("c", [1.5, 0.999, 0, 0.0, -1, -2.0, float("inf"), float("-inf"), float("nan"), 1e309])
+def test_non_whole_or_non_positive_concurrency_rows_are_skipped_and_never_take_a_good_rows_name(c):
+    r, m = tt_sweep([dict(TT_ROW, concurrency=c, samples=1.0), dict(TT_ROW, concurrency=1, samples=22.0)])
+    assert sorted(tt_bench(m)) == sorted(f"bench.c1.{k}" for k, _ in runs.TTS_SWEEP)
+    assert m["bench.c1.samples"]["value"] == 22.0
+
+
+@pytest.mark.parametrize("c, name", [(8.0, "c8"), (1, "c1"), (10 ** 30, "c" + "1" + "0" * 30), (10 ** 400, "c" + "1" + "0" * 400)])
+def test_a_whole_concurrency_keeps_its_name(c, name):
+    r, m = tt_sweep([dict(TT_ROW, concurrency=c)])
+    assert f"bench.{name}.ttfa_p50" in m
+
+
+@pytest.mark.parametrize("big", [10 ** 400, -(10 ** 400)])
+def test_a_sweep_value_too_large_for_a_float_is_skipped_and_the_run_keeps_its_metrics(big):
+    r, m = tt_sweep([dict(TT_ROW, concurrency=1, ttfa_p50=big), dict(TT_ROW, concurrency=2)])
+    assert "bench.c1.ttfa_p50" not in m and m["bench.c1.samples"]["value"] == TT_ROW["samples"]
+    assert m["bench.c2.ttfa_p50"]["value"] == TT_ROW["ttfa_p50"]
+    assert r["status"] == "ok"
+
+
+@pytest.mark.parametrize("v", [10 ** 400, -(10 ** 400), "1" * 400, "-" + "9" * 400 + ".5", "9" * 400 + "k",
+                               float("inf"), float("nan"), True, None, "x", "3 tok", "1.", "2 kb"])
+def test_num_gives_none_for_a_value_that_is_not_a_finite_float(v):
+    assert runs._num(v) is None
+
+
+@pytest.mark.parametrize("v, n", [(10 ** 300, 1e300), (-(10 ** 300), -1e300), ("2k", 2048.0), ("2K", 2048.0), (" -1.5 ", -1.5), (3, 3.0)])
+def test_num_keeps_a_large_but_finite_value(v, n):
+    assert runs._num(v) == n
+
+
+def test_a_huge_int_in_summary_json_does_not_lose_the_run():
+    blobs = {"server.log": b"loading", "summary.json": json.dumps({"ttft_ms": 10 ** 400, "out_tok_s": 5.0}).encode()}
+    r = runs.summarize("lab/lane/run1", {k: len(v) for k, v in blobs.items()}, blobs)
+    m = json.loads(r["metrics"])
+    assert "ttft_ms" not in m and (r["status"], r["headline_metric"], r["headline_value"]) == ("ok", "out_tok_s", 5.0)
+
+
+def test_only_the_first_16_rows_are_read():
+    r, m = tt_sweep([dict(TT_ROW, concurrency=i) for i in range(1, 18)])
+    assert "bench.c16.ttfa_p50" in m and "bench.c17.ttfa_p50" not in m
+
+
+def test_missing_fields_are_not_filed():
+    r, m = tt_sweep([{"concurrency": 2, "rtf_p50": 0.5}])
+    assert list(tt_bench(m)) == ["bench.c2.rtf_p50"]
+
+
+@pytest.mark.parametrize("name", ["bench_tts.json", "b1.json"])
+def test_only_bench_json_is_read_as_a_sweep(name):
+    r, m = tt_sweep([TT_ROW], name=name)
+    assert not any(".c1." in k for k in m)
+
+
+def test_a_dict_bench_json_is_not_read_as_a_sweep():
+    r, m = tt_sweep(dict(TT_ROW))
+    assert not any(".c1." in k for k in m)
+
+
+def test_a_token_rate_beside_a_sweep_is_still_the_headline():
+    r, m = tt_sweep([TT_ROW], **{"summary.json": json.dumps({"out_tok_s": 3.0})})
+    assert (r["headline_metric"], r["headline_kind"]) == ("out_tok_s", "out_tok_s")
+    assert tt_bench(m) == TT_FILED
