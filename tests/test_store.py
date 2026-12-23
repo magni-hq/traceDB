@@ -1133,3 +1133,15 @@ def test_gc_keeps_what_the_live_merge_merged(tmp_path):
     sid = w.compact()["segment"]
     w.gc(grace_seconds=-1, dry_run=False)
     assert sorted(k for k, _ in w.b.list("segments/")) == [f"segments/{sid}.from", f"segments/{sid}.seg"]
+
+
+def test_fetch_span_population_is_per_request(st):
+    span = ("sample", 1, 4)
+    st.b.put_if_absent("packs/sample.pack", b"01234")
+    assert st._fetch_span(span, populate=False) == b"123"
+    assert not st._cached(span)
+    assert st._fetch_span(span) == b"123"
+    assert st._cached(span)
+    assert st._fetch_span(span, populate=False) == b"123"
+    assert st.stats["requests"] == 2
+    assert st.stats["cache_hits"] == 1
