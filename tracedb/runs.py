@@ -69,6 +69,14 @@ SERVED = re.compile(r'"(?:POST|GET) /v1/(?:chat/)?completions[^"]*" 200|POST /v1
                     r"SpecDecoding metrics|quality: [1-9]\d*/\d+ correct|TEST COMPLETED SUCCESSFULLY|"
                     r'"(?:successful_requests|num_completed_requests)":\s*[1-9]', re.I)
 SERVED_METRIC = re.compile(r"completed$|tok_s|throughput|_per_s$|per_second$")  # > 0: work was served
+# a rate of failed work is not served work, and never a headline
+NOT_SERVED_METRIC = re.compile(r"(?:^|[._])(?:errs?|errors?|fail(?:s|ed|ures?)?|reject(?:s|ed)?|drop(?:s|ped)?|"
+                               r"timeouts?|abort(?:s|ed)?)(?=[._]|$)", re.I)
+
+
+def not_served(key: str) -> bool:
+    """A failed-work rate, judged on the metric name alone (the last part of the key), never on a set or load tag."""
+    return bool(NOT_SERVED_METRIC.search(key.rpartition(".")[2]))
 LOAD_KEYS = ("calls", "connections", "requests", "errors")  # a result load line has one; a health reply has none
 OOM = re.compile(r"CUDA out of memory|HIP out of memory|OutOfMemoryError|out of memory|"
                  r"No available memory for the cache blocks|larger than the available KV cache memory|"
@@ -603,6 +611,7 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
             if k in kv:
                 put(f"{stem}.{k}", kv[k])
     jsonl_ok = False
+    idle = set()  # metric keys whose value came from a load line that served nothing (int ok <= 0)
     for rel in sorted(T):
         if base(rel) not in RESULT_JSONL:
             continue
@@ -612,11 +621,16 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
             if not isinstance(o, dict) or o.get("kind") == "call":  # per-call lines: the load line sums them
                 continue
             jsonl_ok = jsonl_ok or load_ok(o)
+            zero = type(o.get("ok")) is int and o["ok"] <= 0 and any(k in o for k in LOAD_KEYS)
             tag = next((str(o[k]) for k in ("load", "name", "set", "phase") if isinstance(o.get(k), (str, int))), "")
             for k, v in o.items():
                 if isinstance(v, (int, float)) and \
                         re.search(r"_per_s$|per_second$|tok_s$|throughput|^ok$|^errors$|^calls$|p\d+_s$|p\d+_ms$", k):
-                    put(f"{stem}.{tag}.{k}" if tag else f"{stem}.{k}", v)
+                    key = f"{stem}.{tag}.{k}" if tag else f"{stem}.{k}"
+                    filed = key not in metrics
+                    put(key, v)
+                    if zero and filed and key in metrics:  # idle only when this line filed the value (put keeps the first)
+                        idle.add(key)
     done = t_of("DONE")
     dj = _json(done) if done.strip().startswith("{") else None
     if isinstance(dj, dict):
@@ -649,6 +663,7 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
     for rx in HEADLINE:
         cand = [(k, m) for k, m in metrics.items() if re.search(rx, k) and m["value"] > 0 and
                 not re.search(r"ttft|tpot|itl|lat|baseline|stock|ref|delta", k)]
+        cand = [(k, m) for k, m in cand if not not_served(k) and k not in idle]
         if cand:
             head = max(cand, key=lambda km: km[1]["value"])
             break
@@ -703,7 +718,8 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
 
     # bottleneck + status
     served = bool(SERVED.search(alllog)) or bool(head) or jsonl_ok or log_load_ok(alllog) or any(
-        m["value"] > 0 for k, m in metrics.items() if SERVED_METRIC.search(k))
+        m["value"] > 0 for k, m in metrics.items()
+        if SERVED_METRIC.search(k) and not not_served(k) and k not in idle)
     rc = re.search(r"\brc[=:]\s*(-?\d+)", done)
     if rc and rc.group(1) != "0" and not head:
         served = False
