@@ -480,3 +480,17 @@ def test_not_served_reads_only_the_last_part_of_the_key():
 def test_one_completed_request_alone_is_served(v, status):
     r = row({"server.log": "loading", "summary.json": json.dumps({"completed": v})})
     assert (r["status"], r["headline_metric"]) == (status, None)
+
+
+def test_a_bool_ok_line_is_not_an_idle_load_line():
+    # ok must be an int count to mark a load line idle: a bool ok keeps its served rate (kills type() -> isinstance)
+    r = row({"server.log": "loading", "bench.jsonl": '{"ok": false, "calls": 4, "tok_s": 50}'})
+    assert (r["status"], r["headline_metric"], r["headline_value"]) == ("ok", "bench.tok_s", 50.0)
+
+
+@pytest.mark.parametrize("k", ["timeout_per_s", "failures_per_s", "failure_tok_s", "throughput_dropped",
+                               "throughput_failed", "throughput_timeout"])
+def test_singular_plural_and_end_of_name_failure_rates_are_not_served(k):
+    assert runs.not_served(k) and runs.not_served("bench.a." + k), k
+    r = row({"server.log": "loading", "summary.json": json.dumps({k: 3.0})})
+    assert (r["status"], r["headline_metric"]) == ("failed", None), k
