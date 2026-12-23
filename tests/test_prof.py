@@ -1362,6 +1362,9 @@ def test_terminal_errors_override_initial_http_success(tmp_path):
     cases.extend((chr(n) + " Error:read", True, False)
                  for n in range(0x3001) if chr(n).isspace())
     cases.append(("\u200berror:read", True, True))
+    # Visually similar letters from other scripts are distinct status labels.
+    for label in ("err\u043er", "b\u0430d", "\u0435rror", "e\u0440ror", "ｅrror", "ＢＡＤ"):
+        cases.append((label + ":x", True, True))
     # Test both sides of the delimiter. A longer label can itself end in a colon.
     for label in ("error", "BAD"):
         for sep in map(chr, range(128)):
@@ -1389,7 +1392,8 @@ def test_terminal_errors_override_status_aliases():
     keys = ("status", "http_status", "http", "job_state", "outcome")
     for i, key in enumerate(keys):
         for text, expected in ((" Error:x", False), ("BAD:", False),
-                               ("error-:x", True), ("bad-:x", True), ("ok", True)):
+                               ("error-:x", True), ("bad-:x", True),
+                               ("err\u043er:x", True), ("b\u0430d:x", True), ("ok", True)):
             for empty in (None, ""):
                 # Earlier empty fields are skipped. Later conflicting fields lose.
                 fields = dict.fromkeys(keys[:i], empty)
