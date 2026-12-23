@@ -68,7 +68,7 @@ SERVED = re.compile(r'"(?:POST|GET) /v1/(?:chat/)?completions[^"]*" 200|POST /v1
                     r"Successful requests:\s+[1-9]|Output token throughput|slot release|request: POST /v1/\S+ \S+ 200|"
                     r"SpecDecoding metrics|quality: [1-9]\d*/\d+ correct|TEST COMPLETED SUCCESSFULLY|"
                     r'"(?:successful_requests|num_completed_requests)":\s*[1-9]', re.I)
-SERVED_METRIC = re.compile(r"completed$|tok_s|throughput|_per_s$|per_second$")  # > 0: work was served
+SERVED_METRIC = re.compile(r"completed\Z|tok_s|throughput|_per_s\Z|per_second\Z")  # > 0: work was served
 # a rate of failed work is not served work, and never a headline
 NOT_SERVED_METRIC = re.compile(r"(?:^|[._])(?:errs?|errors?|fail(?:s|ed|ures?)?|reject(?:s|ed)?|drop(?:s|ped)?|"
                                r"timeouts?|abort(?:s|ed)?)(?=[._]|$)", re.I)
@@ -77,6 +77,11 @@ NOT_SERVED_METRIC = re.compile(r"(?:^|[._])(?:errs?|errors?|fail(?:s|ed|ures?)?|
 def not_served(key: str) -> bool:
     """A failed-work rate, judged on the metric name alone (the last part of the key), never on a set or load tag."""
     return bool(NOT_SERVED_METRIC.search(key.rpartition(".")[2]))
+
+
+def served_metric(key: str) -> bool:
+    """A served-work rate: a printable name (no newline or other control character) that names a rate of done work."""
+    return key.isprintable() and bool(SERVED_METRIC.search(key)) and not not_served(key)
 LOAD_KEYS = ("calls", "connections", "requests", "errors")  # a result load line has one; a health reply has none
 OOM = re.compile(r"CUDA out of memory|HIP out of memory|OutOfMemoryError|out of memory|"
                  r"No available memory for the cache blocks|larger than the available KV cache memory|"
@@ -663,7 +668,7 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
     for rx in HEADLINE:
         cand = [(k, m) for k, m in metrics.items() if re.search(rx, k) and m["value"] > 0 and
                 not re.search(r"ttft|tpot|itl|lat|baseline|stock|ref|delta", k)]
-        cand = [(k, m) for k, m in cand if not not_served(k) and k not in idle]
+        cand = [(k, m) for k, m in cand if k.isprintable() and not not_served(k) and k not in idle]
         if cand:
             head = max(cand, key=lambda km: km[1]["value"])
             break
@@ -719,7 +724,7 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
     # bottleneck + status
     served = bool(SERVED.search(alllog)) or bool(head) or jsonl_ok or log_load_ok(alllog) or any(
         m["value"] > 0 for k, m in metrics.items()
-        if SERVED_METRIC.search(k) and not not_served(k) and k not in idle)
+        if served_metric(k) and k not in idle)
     rc = re.search(r"\brc[=:]\s*(-?\d+)", done)
     if rc and rc.group(1) != "0" and not head:
         served = False

@@ -306,6 +306,39 @@ def test_served_metric_pattern_edges():
     assert [k for k in no if runs.SERVED_METRIC.search(k)] == []
 
 
+@pytest.mark.parametrize("name", ["completed", "tokens_per_second", "images_per_s", "mean_output_throughput_tokens_per_s",
+                                  "out_tok_s_avg", "img_throughput"])
+@pytest.mark.parametrize("junk", ["\n", "\r", "\t", "\x00", "\u2028", "\x85", "\nx", "\r\n"])
+def test_served_metric_name_with_a_control_character_is_not_served(name, junk):
+    k = name + junk
+    assert not runs.served_metric(k)
+    assert runs.served_metric(name)
+    for blob in ({"summary.json": json.dumps({k: 1234.5})},
+                 {"results.jsonl": json.dumps({"ok": 3, "x" + k: 5.0})}):
+        assert row({"server.log": "loading", **blob})["status"] != "ok", (blob, k)
+    ok = [{"summary.json": json.dumps({name: 1234.5})}]
+    if name not in ("completed", "out_tok_s_avg"):  # the results.jsonl rate filter files only these ends
+        ok.append({"results.jsonl": json.dumps({"ok": 3, "x" + name: 5.0})})
+    for blob in ok:
+        assert row({"server.log": "loading", **blob})["status"] == "ok", blob
+
+
+@pytest.mark.parametrize("src", ["summary.json", "results.jsonl"])
+@pytest.mark.parametrize("cc", ["\n", "\t", "\x00", "\r", "\u2028"])
+def test_headline_key_with_an_embedded_control_character_is_not_served(src, cc):
+    k = "x" + cc + "out_tok_s"
+    r = row({"server.log": "loading", src: json.dumps({k: 25})})
+    assert (r["status"], r["headline_metric"]) == ("failed", None), (r["status"], r["headline_metric"])
+    r = row({"server.log": "loading", src: json.dumps({"x_out_tok_s": 25})})
+    assert (r["status"], r["headline_metric"]) == ("ok", ("results." if src == "results.jsonl" else "") + "x_out_tok_s")
+
+
+def test_served_metric_pattern_end_anchors_skip_a_trailing_newline():
+    for k in ("completed\n", "x.completed\n", "images_per_s\n", "tokens_per_second\n"):
+        assert not runs.SERVED_METRIC.search(k), repr(k)
+    assert not runs.served_metric("x.tok_s_failed") and not runs.served_metric("throughput_errors")
+
+
 def test_served_metric_counts_any_positive_value():
     def status(v):
         return row({"server.log": "loading", "summary.json": json.dumps({"result_tokens_per_second": v})})["status"]
