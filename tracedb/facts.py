@@ -115,13 +115,24 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
         # A prior refresh can install every part but stop before the database
         # rename. Even an intervening ordinary sync cannot repair that index.
         db = root / ".claims.sqlite"
-        if warm and db.is_file() and (
-                any(k.startswith(CLAIM_INPUTS) for k in need + gone)
-                or not _claims_current(db, _claims_key(want))):
+        rebuild = warm and db.is_file() and (
+            any(k.startswith(CLAIM_INPUTS) for k in need + gone)
+            or not _claims_current(db, _claims_key(want)))
+        if need or rebuild:
             changes = {p[len(prefix):]: data for (p, _, _), data in got.items()}
             if set(changes) != set(need):
-                raise ValueError("missing claims input")
+                raise ValueError("missing claims input" if rebuild else "missing mirror input")
             stage = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root, prefix=".warm-")))
+            for key in need:
+                if any(part in ("", ".", "..") for part in key.split("/")):
+                    raise ValueError("invalid mirror input")
+                (root / key).parent.mkdir(parents=True, exist_ok=True)
+                if not rebuild:
+                    # Keep the committed mirror available during large writes.
+                    dest = stage / key
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(changes[key])
+        if rebuild:
             staged = _stage_claims(stage, root, want, changes)
             if staged is None:
                 raise RuntimeError("claims index unavailable during warm")
@@ -133,15 +144,8 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
         if pending:
             state_tmp.write_text(json.dumps(sorted(pending)))
             os.replace(state_tmp, journal)
-        for (path, _, _), data in got.items():
-            dst = root / path[len(prefix):]
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if staged is not None:
-                tmp = stage / path[len(prefix):]
-            else:
-                tmp = dst.with_name(dst.name + ".tmp")
-                tmp.write_bytes(data)
-            os.replace(tmp, dst)
+        for key in need:
+            os.replace(stage / key, root / key)
         for k in gone:
             (root / k).unlink(missing_ok=True)
         state_tmp.write_text(json.dumps(want, sort_keys=True))
@@ -343,7 +347,7 @@ def _stage_claims(stage, root, want, changes):
     for key in want:
         if key not in changes and not key.startswith(CLAIM_INPUTS):
             continue
-        if Path(key).is_absolute() or ".." in key.split("/"):
+        if any(part in ("", ".", "..") for part in key.split("/")):
             raise ValueError("invalid claims input")
         dest = stage / key
         dest.parent.mkdir(parents=True, exist_ok=True)
