@@ -757,3 +757,55 @@ def test_stage_claims_reject_absolute_part(tmp_path, facts_module):
     with pytest.raises(ValueError, match="invalid claims input"):
         facts_module._stage_claims(tmp_path / "stage", tmp_path, {part: "sha"}, {part: b"{}"})
     assert not Path(part).exists()
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_stage_before_pending(store, facts_module, monkeypatch, warm):
+    import os
+
+    part = "prof/session/requests.parquet"
+    store.put([("facts/" + part, b"old", {})])
+    root = _root(store)
+    assert facts_module.claims_db(root)
+    state = (root / ".shas.json").read_bytes()
+    journal = root / ".pending"
+    store.put([("facts/" + part, b"new", {})])
+    write, replace = Path.write_bytes, os.replace
+    events = []
+
+    def check_write(path, data):
+        if data == b"new":
+            assert not journal.exists()
+            assert (root / part).read_bytes() == b"old"
+            events.append("write")
+            if len(events) == 1:
+                raise OSError("staging failed")
+        return write(path, data)
+
+    def check_replace(src, dst):
+        if dst == root / part:
+            assert part in json.loads(journal.read_text())
+            events.append("publish")
+        return replace(src, dst)
+
+    monkeypatch.setattr(Path, "write_bytes", check_write)
+    monkeypatch.setattr(os, "replace", check_replace)
+    with pytest.raises(OSError, match="staging failed"):
+        facts_module.sync(store, warm=warm)
+    assert not journal.exists()
+    assert (root / ".shas.json").read_bytes() == state
+    assert facts_module.sync(store, warm=warm)["fetched"] == 1
+    assert events == ["write", "write", "publish"]
+    assert (root / part).read_bytes() == b"new"
+    assert not journal.exists()
+
+
+def test_stage_before_pending_incomplete_read(store, facts_module, monkeypatch):
+    root = _root(store)
+    state = (root / ".shas.json").read_bytes()
+    store.put([("facts/prof/new.parquet", b"new", {})])
+    monkeypatch.setattr(store, "read_many", lambda *args, **kwargs: {})
+    with pytest.raises(ValueError, match="missing mirror input"):
+        facts_module.sync(store)
+    assert not (root / ".pending").exists()
+    assert (root / ".shas.json").read_bytes() == state
