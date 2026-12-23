@@ -1,6 +1,7 @@
 """Status, bottleneck and field rules of tracedb.runs.summarize, one behaviour per test (each one kills a mutant
 that the first suite left alive)."""
 import json
+import pytest
 from tracedb import runs
 
 SERVED = '127.0.0.1:1 - "POST /v1/completions HTTP/1.1" 200 OK'
@@ -393,3 +394,89 @@ def test_headline_metric_alone_is_served():
     assert not runs.SERVED_METRIC.search("capacity_rps")
     r = row({"server.log": "loading", "summary.json": json.dumps({"capacity_rps": 2.5})})
     assert (r["headline_metric"], r["status"]) == ("capacity_rps", "ok")
+
+
+def test_failed_work_rates_are_not_served():
+    for k in ("errors_per_s", "error_rate_per_s", "failed_per_s", "rejected_per_second", "timeouts_per_s",
+              "dropped_tok_s", "aborted_throughput", "load.err_per_s"):
+        assert runs.NOT_SERVED_METRIC.search(k), k
+        r = row({"server.log": "loading", "summary.json": json.dumps({k: 3.0})})
+        assert r["status"] == "failed", k
+    for k in ("inferred_tok_s", "interrupt_free_per_s", "terror_per_s", "dropout_rate"):
+        assert not runs.NOT_SERVED_METRIC.search(k), k  # a word inside a segment is not a failure count
+
+
+def test_rates_of_a_load_line_that_served_nothing_are_not_served():
+    r = row({"server.log": "loading", "bench.jsonl": '{"ok": 0, "calls": 9, "calls_per_s": 4.5}'})
+    assert r["status"] == "failed"
+    assert json.loads(r["metrics"])["bench.calls_per_s"]["value"] == 4.5  # still filed, just not counted as served
+    r = row({"server.log": "loading", "bench.jsonl": '{"ok": -1, "errors": 9, "tok_s": 4.5}'})
+    assert r["status"] == "failed"
+
+
+def test_zero_ok_without_a_load_key_or_with_a_float_count_still_counts_its_rate():
+    for line in ('{"ok": 0, "tok_s": 4.5}', '{"ok": 0.0, "calls": 9, "tok_s": 4.5}', '{"ok": 3, "calls": 3, "tok_s": 4.5}'):
+        assert row({"server.log": "loading", "bench.jsonl": line})["status"] == "ok", line
+
+
+def test_idle_rate_does_not_hide_a_served_rate_filed_first():
+    r = row({"server.log": "loading", "bench.jsonl": '{"name": "a", "tok_s": 4.5}\n{"name": "a", "ok": 0, "calls": 1, "tok_s": 0.5}'})
+    assert r["status"] == "ok"  # the first value of bench.a.tok_s (4.5, a line with no ok) is the one kept
+    r = row({"server.log": "loading", "bench.jsonl": '{"name": "a", "ok": 0, "calls": 1, "tok_s": 0.5}\n{"name": "a", "tok_s": 4.5}'})
+    assert r["status"] == "failed"  # the kept value is the idle one
+
+
+def test_idle_rate_in_one_set_does_not_hide_another_set():
+    r = row({"server.log": "loading", "bench.jsonl": '{"set": "a", "ok": 0, "calls": 1, "tok_s": 0.5}\n{"set": "b", "tok_s": 4.5}'})
+    assert r["status"] == "ok"
+
+
+def test_failed_or_idle_rate_is_never_the_headline():
+    r = row({"server.log": "loading", "summary.json": json.dumps({"dropped_tok_s": 9.0, "out_tok_s": 2.0})})
+    assert (r["headline_metric"], r["headline_value"]) == ("out_tok_s", 2.0)
+    r = row({"server.log": "loading", "bench.jsonl": '{"set": "a", "ok": 0, "calls": 1, "tok_s": 9.0}\n{"set": "b", "tok_s": 2.0}'})
+    assert (r["headline_metric"], r["headline_value"]) == ("bench.b.tok_s", 2.0)
+
+
+def test_rate_of_a_load_line_that_served_one_call_is_the_headline():
+    r = row({"server.log": "loading", "bench.jsonl": '{"ok": 1, "calls": 1, "tok_s": 4.5}'})
+    assert (r["status"], r["headline_metric"], r["headline_value"]) == ("ok", "bench.tok_s", 4.5)
+
+
+def test_a_present_but_unset_load_key_still_marks_an_ok_0_line_idle():
+    r = row({"server.log": "loading", "bench.jsonl": '{"ok": 0, "calls": null, "tok_s": 4.5}'})
+    assert (r["status"], r["headline_metric"]) == ("failed", None)
+
+
+@pytest.mark.parametrize("bad", ["NaN", "Infinity", "-Infinity", '"x"', "null"])
+def test_an_idle_line_that_files_no_rate_does_not_hide_a_later_served_rate(bad):
+    r = row({"server.log": "loading", "bench.jsonl": '{"ok": 0, "calls": 9, "tok_s": %s}\n{"tok_s": 3}' % bad})
+    assert (r["status"], r["headline_metric"], r["headline_value"]) == ("ok", "bench.tok_s", 3.0)
+
+
+@pytest.mark.parametrize("tag", ['"set": "drop"', '"name": "timeouts"', '"load": "errors"', '"phase": "fail"',
+                                 '"set": "a.rejected"'])
+def test_a_failure_word_in_a_set_or_load_tag_does_not_hide_its_rate(tag):
+    r = row({"server.log": "loading", "bench.jsonl": '{%s, "calls": 5, "ok": 5, "tok_s": 50}' % tag})
+    assert r["status"] == "ok"
+    assert r["headline_value"] == 50.0 and r["headline_metric"].endswith(".tok_s")
+    r = row({"server.log": "loading", "bench.jsonl": '{%s, "tok_s": 50}' % tag})
+    assert (r["status"], r["headline_value"]) == ("ok", 50.0)
+
+
+@pytest.mark.parametrize("k", ["ERRORS_per_s", "Failed_tok_s", "load.DROPPED_throughput"])
+def test_an_upper_case_failure_rate_is_not_served(k):
+    assert runs.not_served(k)
+    r = row({"server.log": "loading", "summary.json": json.dumps({k: 3.0})})
+    assert (r["status"], r["headline_metric"]) == ("failed", None)
+
+
+def test_not_served_reads_only_the_last_part_of_the_key():
+    assert not runs.not_served("bench.drop.tok_s") and not runs.not_served("errors.tok_s")
+    assert runs.not_served("bench.ok.errors_per_s") and runs.not_served("errors_per_s")
+
+
+@pytest.mark.parametrize("v, status", [(1, "ok"), (0.5, "ok"), (0, "failed")])
+def test_one_completed_request_alone_is_served(v, status):
+    r = row({"server.log": "loading", "summary.json": json.dumps({"completed": v})})
+    assert (r["status"], r["headline_metric"]) == (status, None)
