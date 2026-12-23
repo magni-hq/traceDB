@@ -291,17 +291,17 @@ def model_key(model: Optional[str]) -> Optional[str]:
 
 def headline_kind(metric: str) -> str:
     """What the headline number counts, so output tok/s is never compared with in+out tok/s or req/s."""
-    if re.search(r"total_token_throughput$", metric):
+    if re.search(r"total_token_throughput\Z", metric):
         return "total_tok_s"
-    if re.search(r"capacity_rps$|request_throughput$", metric):
+    if re.search(r"capacity_rps\Z|request_throughput\Z", metric):
         return "req_s"
-    if re.search(r"images_per_s$", metric):
+    if re.search(r"images_per_s\Z", metric):
         return "images_s"
-    if re.search(r"chunks_per_s$", metric):
+    if re.search(r"chunks_per_s\Z", metric):
         return "chunks_s"
-    if re.search(r"predicted_per_second$", metric):
+    if re.search(r"predicted_per_second\Z", metric):
         return "user_tok_s"  # llama.cpp: one request's decode rate, not the server's total
-    if re.search(r"(^|[._])(median_decode_tok_s|per_req_decode_tok_s_median|tok_weighted_decode_tok_s|user_tok_s)$", metric):
+    if re.search(r"(^|[._])(median_decode_tok_s|per_req_decode_tok_s_median|tok_weighted_decode_tok_s|user_tok_s)\Z", metric):
         return "user_tok_s"  # a per-request decode rate (median or token-weighted over requests), not the server's total
     return "out_tok_s"
 
@@ -371,11 +371,11 @@ def _unit(name: str) -> str:
 # sequential round, so it scales with the round count and one outlier (2.18 vs 331 at c=1 on one setup)
 TTS_SWEEP = (("ttfa_p50", "ms"), ("ttfa_p99", "ms"), ("rtf_p50", ""), ("rtf_p99", ""), ("errors", "count"),
              ("samples", "count"))
-HEADLINE = (r"(^|\.)output_throughput$", r"out_tok_s$", r"agg_out_tok_s$", r"goodput_tok_s$",
-            r"mean_output_throughput_tokens_per_s$", r"decode_tok_s(_median)?$", r"tok_weighted_decode_tok_s$",
-            r"user_tok_s$", r"tok_s$", r"total_token_throughput$", r"capacity_rps$", r"request_throughput$",
-            r"log\.gen_throughput_max$", r"result_tokens_per_second$", r"predicted_per_second$",
-            r"images_per_s$", r"chunks_per_s$")
+HEADLINE = (r"(^|\.)output_throughput\Z", r"out_tok_s\Z", r"agg_out_tok_s\Z", r"goodput_tok_s\Z",
+            r"mean_output_throughput_tokens_per_s\Z", r"decode_tok_s(_median)?\Z", r"tok_weighted_decode_tok_s\Z",
+            r"user_tok_s\Z", r"tok_s\Z", r"total_token_throughput\Z", r"capacity_rps\Z", r"request_throughput\Z",
+            r"log\.gen_throughput_max\Z", r"result_tokens_per_second\Z", r"predicted_per_second\Z",
+            r"images_per_s\Z", r"chunks_per_s\Z")
 
 
 def _year_hint(path: str, texts: Iterable[str]) -> Optional[str]:

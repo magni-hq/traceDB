@@ -195,6 +195,26 @@ def test_each_unit_alone_becomes_the_headline(key, kind, unit):
     assert hl_head({key: 2.5, "bench.e2e_p50_s": 9.0}) == (key, 2.5, unit, kind)
 
 
+HL_KEYS = ["output_throughput", "out_tok_s", "agg_out_tok_s", "goodput_tok_s", "mean_output_throughput_tokens_per_s",
+           "decode_tok_s", "decode_tok_s_median", "tok_weighted_decode_tok_s", "user_tok_s", "tok_s",
+           "total_token_throughput", "capacity_rps", "request_throughput", "log.gen_throughput_max",
+           "result_tokens_per_second", "predicted_per_second", "images_per_s", "chunks_per_s"]
+
+
+@pytest.mark.parametrize("key", HL_KEYS)
+def test_a_headline_key_with_a_trailing_newline_is_not_a_headline(key):
+    assert hl_head({key: 2.5})[0] == key
+    assert hl_head({key + "\n": 2.5}) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("name", ["total_token_throughput", "capacity_rps", "request_throughput", "images_per_s",
+                                  "chunks_per_s", "predicted_per_second", "median_decode_tok_s",
+                                  "per_req_decode_tok_s_median", "tok_weighted_decode_tok_s", "user_tok_s"])
+def test_headline_kind_ignores_a_trailing_newline(name):
+    assert runs.headline_kind(name) != "out_tok_s"
+    assert runs.headline_kind(name + "\n") == "out_tok_s"
+
+
 def test_token_throughput_outranks_the_new_units():
     assert hl_head({"bench.c1.images_per_s": 50.0, "out_tok_s": 3.0})[0] == "out_tok_s"
     assert hl_head({"result_tokens_per_second": 50.0, "log.gen_throughput_max": 3.0})[0] == "log.gen_throughput_max"
