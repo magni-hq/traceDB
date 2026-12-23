@@ -844,3 +844,11 @@ def test_stage_refuses_extra_read(store, facts_module, monkeypatch):
         facts_module.sync(store)
     assert not (root / ".pending").exists()
     assert not (root / "prof/session/extra.parquet").exists()
+
+
+@pytest.mark.parametrize("key", ["", ".", "./"])
+def test_stage_claims_reject_empty_part(tmp_path, facts_module, key):
+    stage = tmp_path / "stage"
+    with pytest.raises(ValueError, match="invalid claims input"):
+        facts_module._stage_claims(stage, tmp_path, {key: "sha"}, {key: b"{}"})
+    assert not stage.exists()
