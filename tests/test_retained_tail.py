@@ -99,3 +99,30 @@ def test_tail_writers_use_configured_limit(tmp_path, monkeypatch, writer):
             assert merge_deltas(st, work=work, jobs=1, small=2)["mode"] == "merged"
     finally:
         st.close()
+
+
+@pytest.mark.parametrize("size, mode", [(4, "merged"), (5, "merged-tail")])
+def test_oversized_tail_preserves_larger_first_fold(tmp_path, monkeypatch, size, mode):
+    monkeypatch.setenv("MERGE_RETAIN_TAIL", "1")
+    st, work = mk(tmp_path)
+    try:
+        build_index(st, st, jobs=1, work=work)
+        for keys, word in [("abcde"[:size], "original"), ("af", "middle"), ("fg", "latest")]:
+            st.put([(f"repos/{k}.md", word.encode(), {}) for k in keys])
+            update_index(st, work=work, small=1)
+        result = merge_deltas(st, work=work, jobs=1, small=1)
+        assert result["mode"] == mode
+        assert result["folded"] == (2 if size == 5 else 3)
+        st.sync()
+        ix = IndexSet.open(st)
+        try:
+            assert len(ix.man["gens"]) == (3 if size == 5 else 2)
+            assert len(ix.search("original")) == size - 1
+            assert len(ix.search("middle")) == 1
+            assert len(ix.search("latest")) == 2
+        finally:
+            for conn, _ in ix._conns.values():
+                conn.close()
+        assert update_index(st, work=work, small=1)["mode"] == "noop"
+    finally:
+        st.close()
