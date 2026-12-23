@@ -215,6 +215,18 @@ def test_headline_kind_ignores_a_trailing_newline(name):
     assert runs.headline_kind(name + "\n") == "out_tok_s"
 
 
+@pytest.mark.parametrize("key", ["x\noutput_throughput", "\noutput_throughput", "OUT_TOK_S", "OUTPUT_THROUGHPUT",
+                                 "IMAGES_PER_S"])
+def test_headline_match_is_case_sensitive_and_start_anchored_to_the_whole_name(key):
+    assert hl_head({key: 2.5}) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("name", ["x\nuser_tok_s", "\nmedian_decode_tok_s", "TOTAL_TOKEN_THROUGHPUT", "CAPACITY_RPS",
+                                  "IMAGES_PER_S", "CHUNKS_PER_S", "PREDICTED_PER_SECOND", "X.USER_TOK_S"])
+def test_headline_kind_is_case_sensitive_and_start_anchored_to_the_whole_name(name):
+    assert runs.headline_kind(name) == "out_tok_s"
+
+
 def test_token_throughput_outranks_the_new_units():
     assert hl_head({"bench.c1.images_per_s": 50.0, "out_tok_s": 3.0})[0] == "out_tok_s"
     assert hl_head({"result_tokens_per_second": 50.0, "log.gen_throughput_max": 3.0})[0] == "log.gen_throughput_max"
