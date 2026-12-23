@@ -43,6 +43,7 @@ import time
 from typing import Iterable, Iterator, Optional
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 try:
@@ -523,6 +524,10 @@ def _shrink(v):
     return v
 
 
+# Streaming bodies can fail after HTTP 200. Also repair immutable cached parts.
+_REQUEST_FAILURE = r"(?i)^(error|bad):"
+
+
 def norm_request(o) -> Optional[dict]:
     """One log line -> the request columns, or None when it carries no latency metric (markers, phases)."""
     if not isinstance(o, dict):
@@ -589,6 +594,8 @@ def norm_request(o) -> Optional[dict]:
     status = next((str(o[k]) for k in ("status", "http_status", "http", "job_state", "outcome")
                    if o.get(k) not in (None, "")), None)
     ok = o.get("ok") if isinstance(o.get("ok"), bool) else None
+    if status and re.match(_REQUEST_FAILURE, status.lstrip()):
+        ok = False
     if ok is None:
         err = o.get("err", o.get("error"))
         if err not in (None, "", False, "None"):
@@ -801,6 +808,12 @@ def _concat(parts_dir: str, out: str, schema: pa.Schema, fix=None, extra=(), sel
         buf, rows = [], 0
         for f in files:
             t = pq.read_table(f, schema=schema)
+            if schema == REQUEST_SCHEMA:
+                status = pc.utf8_ltrim_whitespace(t["status"])
+                failed = pc.fill_null(pc.match_substring_regex(status, _REQUEST_FAILURE), False)
+                if pc.any(failed).as_py():
+                    t = t.set_column(schema.get_field_index("ok"), schema.field("ok"),
+                                     pc.if_else(failed, False, t["ok"]))
             # Older builds sometimes indexed a truncated first member alone.
             if fix is _reclass and f not in extra:
                 t = t.filter(pa.array([not _SPLIT.fullmatch(src) for src in t["src"].to_pylist()],
@@ -827,6 +840,7 @@ def _request_stamp(parts_dir: str, out: str, selected=None) -> str:
     files = selected if selected is not None else _parts_in(parts_dir)
     parts = sorted((os.path.basename(path), identity(path)) for path in files)
     digest = hashlib.sha256(REQUEST_SCHEMA.serialize())
+    digest.update(_REQUEST_FAILURE.encode())
     digest.update(json.dumps([parts, identity(out)]).encode())
     return digest.hexdigest()
 
