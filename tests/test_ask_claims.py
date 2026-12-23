@@ -757,3 +757,146 @@ def test_stage_claims_reject_absolute_part(tmp_path, facts_module):
     with pytest.raises(ValueError, match="invalid claims input"):
         facts_module._stage_claims(tmp_path / "stage", tmp_path, {part: "sha"}, {part: b"{}"})
     assert not Path(part).exists()
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_stage_before_pending(store, facts_module, monkeypatch, warm):
+    import os
+
+    part = "prof/session/requests.parquet"
+    store.put([("facts/" + part, b"old", {})])
+    root = _root(store)
+    assert facts_module.claims_db(root)
+    state = (root / ".shas.json").read_bytes()
+    journal = root / ".pending"
+    store.put([("facts/" + part, b"new", {})])
+    write, replace = Path.write_bytes, os.replace
+    events = []
+
+    def check_write(path, data):
+        if data == b"new":
+            assert not journal.exists()
+            assert (root / part).read_bytes() == b"old"
+            events.append("write")
+            if len(events) == 1:
+                raise OSError("staging failed")
+        return write(path, data)
+
+    def check_replace(src, dst):
+        if dst == root / part:
+            assert part in json.loads(journal.read_text())
+            events.append("publish")
+        return replace(src, dst)
+
+    monkeypatch.setattr(Path, "write_bytes", check_write)
+    monkeypatch.setattr(os, "replace", check_replace)
+    with pytest.raises(OSError, match="staging failed"):
+        facts_module.sync(store, warm=warm)
+    assert not journal.exists()
+    assert (root / ".shas.json").read_bytes() == state
+    assert facts_module.sync(store, warm=warm)["fetched"] == 1
+    assert events == ["write", "write", "publish"]
+    assert (root / part).read_bytes() == b"new"
+    assert not journal.exists()
+
+
+def test_stage_before_pending_incomplete_read(store, facts_module, monkeypatch):
+    root = _root(store)
+    state = (root / ".shas.json").read_bytes()
+    store.put([("facts/prof/new.parquet", b"new", {})])
+    monkeypatch.setattr(store, "read_many", lambda *args, **kwargs: {})
+    with pytest.raises(ValueError, match="missing mirror input"):
+        facts_module.sync(store)
+    assert not (root / ".pending").exists()
+    assert (root / ".shas.json").read_bytes() == state
+
+
+def test_stage_literal_dots_in_filename(store, facts_module, monkeypatch):
+    root = _root(store)
+    key = "prof/a..b.parquet"
+    monkeypatch.setattr(facts_module, "_catalog_files", lambda *_: {key: "sha"})
+    monkeypatch.setattr(store, "read_many", lambda *a, **kw: {("facts/" + key, 0, None): b"test"})
+    facts_module.sync(store)
+    assert (root / key).read_bytes() == b"test"
+    assert not (root / ".pending").exists()
+
+
+@pytest.mark.parametrize("key", [
+    "prof/../session/data.parquet", None, "", ".", "./", "prof/..", "prof/./x.parquet",
+    "prof//x.parquet", "prof/x.parquet/", "prof/.", "./prof/x.parquet",
+])
+def test_stage_rejects_invalid_mirror_path(store, facts_module, monkeypatch, tmp_path, key):
+    root = _root(store)
+    if key is None:
+        key = str(tmp_path / "outside.parquet")
+    monkeypatch.setattr(facts_module, "_catalog_files", lambda *_: {key: "sha"})
+    monkeypatch.setattr(store, "read_many", lambda *a, **kw: {("facts/" + key, 0, None): b"test"})
+    with pytest.raises(ValueError, match="invalid mirror input"):
+        facts_module.sync(store)
+    assert not (root / ".pending").exists()
+
+
+def test_stage_siblings_reuse_current_index(store, facts_module, monkeypatch):
+    root = _root(store)
+    assert facts_module.claims_db(root)
+    monkeypatch.setattr(facts_module, "_stage_claims", lambda *a: pytest.fail("unexpected rebuild"))
+    store.put([("facts/prof/session/" + name, name.encode(), {})
+               for name in ("requests.parquet", "kernels.parquet")])
+    assert facts_module.sync(store, warm=True)["fetched"] == 2
+    for name in ("requests.parquet", "kernels.parquet"):
+        assert (root / "prof/session" / name).read_bytes() == name.encode()
+
+
+def test_stage_refuses_extra_read(store, facts_module, monkeypatch):
+    root = _root(store)
+    key = "prof/session/data.parquet"
+    monkeypatch.setattr(facts_module, "_catalog_files", lambda *_: {key: "sha"})
+    monkeypatch.setattr(store, "read_many", lambda *a, **kw: {("facts/" + key, 0, None): b"test",
+                                                              ("facts/prof/session/extra.parquet", 0, None): b"x"})
+    with pytest.raises(ValueError, match="missing mirror input"):
+        facts_module.sync(store)
+    assert not (root / ".pending").exists()
+    assert not (root / "prof/session/extra.parquet").exists()
+
+
+@pytest.mark.parametrize("key", ["", ".", "./", "prof/..", "prof/./x", "prof//x", "/prof/x"])
+def test_stage_claims_reject_empty_part(tmp_path, facts_module, key):
+    stage = tmp_path / "stage"
+    with pytest.raises(ValueError, match="invalid claims input"):
+        facts_module._stage_claims(stage, tmp_path, {key: "sha"}, {key: b"{}"})
+    assert not stage.exists()
+
+
+def test_warm_literal_dots_in_measurement_name(store, facts_module):
+    root = _root(store)
+    assert facts_module.claims_db(root)
+    key = "measurements/a..b.parquet"
+    data = _parquet([_m(model="Kappa-1B", model_family="kappa")])
+    store.put([("facts/" + key, data, {})])
+    assert facts_module.sync(store, warm=True)["fetched"] == 1
+    assert (root / key).read_bytes() == data
+    assert facts_module.claims_db(root)
+
+
+def test_invalid_key_leaves_parent_absent(store, facts_module, monkeypatch, tmp_path):
+    root = _root(store)
+    parent = tmp_path / "unused"
+    key = str(parent / "part.parquet")
+    monkeypatch.setattr(facts_module, "_catalog_files", lambda *_: {key: "sha"})
+    monkeypatch.setattr(store, "read_many", lambda *a, **kw: {("facts/" + key, 0, None): b"test"})
+    with pytest.raises(ValueError, match="invalid mirror input"):
+        facts_module.sync(store)
+    assert not parent.exists()
+    assert not (root / ".pending").exists()
+
+
+def test_same_count_wrong_name_keeps_snapshot(store, facts_module, monkeypatch):
+    root = _root(store)
+    state = (root / ".shas.json").read_bytes()
+    store.put([("facts/prof/session/expected.parquet", b"new", {})])
+    monkeypatch.setattr(store, "read_many", lambda *a, **kw: {
+        ("facts/prof/session/other.parquet", 0, None): b"new"})
+    with pytest.raises(ValueError, match="missing mirror input"):
+        facts_module.sync(store)
+    assert (root / ".shas.json").read_bytes() == state
+    assert not (root / ".pending").exists()
