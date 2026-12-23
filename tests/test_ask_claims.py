@@ -809,3 +809,25 @@ def test_stage_before_pending_incomplete_read(store, facts_module, monkeypatch):
         facts_module.sync(store)
     assert not (root / ".pending").exists()
     assert (root / ".shas.json").read_bytes() == state
+
+
+@pytest.mark.parametrize("relative", [True, False])
+def test_stage_rejects_invalid_mirror_path(store, facts_module, monkeypatch, tmp_path, relative):
+    root = _root(store)
+    key = "prof/../session/data.parquet" if relative else str(tmp_path / "outside.parquet")
+    monkeypatch.setattr(facts_module, "_catalog_files", lambda *_: {key: "sha"})
+    monkeypatch.setattr(store, "read_many", lambda *a, **kw: {("facts/" + key, 0, None): b"test"})
+    with pytest.raises(ValueError, match="invalid mirror input"):
+        facts_module.sync(store)
+    assert not (root / ".pending").exists()
+
+
+def test_stage_siblings_reuse_current_index(store, facts_module, monkeypatch):
+    root = _root(store)
+    assert facts_module.claims_db(root)
+    monkeypatch.setattr(facts_module, "_stage_claims", lambda *a: pytest.fail("unexpected rebuild"))
+    store.put([("facts/prof/session/" + name, name.encode(), {})
+               for name in ("requests.parquet", "kernels.parquet")])
+    assert facts_module.sync(store, warm=True)["fetched"] == 2
+    for name in ("requests.parquet", "kernels.parquet"):
+        assert (root / "prof/session" / name).read_bytes() == name.encode()
