@@ -169,3 +169,48 @@ def test_overlap_live_opt_in_and_error(monkeypatch):
     assert result["live"] == {"error": "ValueError: unavailable"}
     assert result["hits"] == [{"id": "example"}]
     assert "live" in result["timing"]
+
+
+def test_local_registry_skips_unused_lane_build_and_store_read(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import types
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(ask, "LIVE_HOST", "ops-a")
+    monkeypatch.setattr(ask, "LIVE_DIR", str(tmp_path))
+    monkeypatch.setattr(ask, "LIVE", {"lanes": "raw", "other": "instances"})
+    for name in ("lab/rsi-vis/lanes.py", ".local/state/stallwatch/status.json", "rsi-vis-data/registry.json"):
+        file = tmp_path / name
+        file.parent.mkdir(parents=True)
+        file.touch()
+    watch = tmp_path / ".local/state/stallwatch/status.json"
+    watch.write_text(json.dumps(_units()))
+    reg = tmp_path / "rsi-vis-data/registry.json"
+    registry = {"rows": [{"status": "active", "lane": "demo", "priority": 1}]}
+    reg.write_text(json.dumps(registry))
+    calls = []
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return types.SimpleNamespace(stdout='@@lanes\n{"lanes": []}\n')
+    monkeypatch.setattr(subprocess, "run", run)
+    reads = []
+    class Store:
+        def read(self, path, **kw):
+            reads.append(path)
+            return "{}"
+    fetched = ask._live_fetch()
+    assert fetched == ({"registry": registry, "stallwatch": _units()}, "local")
+    assert not calls
+    summary = ask.live_summary(Store(), fetched)
+    assert reads == ["instances"]
+    assert summary["registry"]["active"] == 1
+    assert "a.service: success" not in summary["stallwatch"]["failed_units"]
+    for raw in ("{}", "bad", "[]", '{"rows":[]}', '{"rows":true}'):
+        reg.write_text(raw)
+        assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
+    assert len(calls) == 5
+    reg.unlink()
+    ask._live_fetch()
+    assert len(calls) == 6
+    assert ask.live_summary(Store(), ({}, "local")) == {}
+    assert reads[-2:] == ["raw", "instances"]
