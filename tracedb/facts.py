@@ -106,7 +106,10 @@ def sync(st, prefix: str = "facts/", ttl: float | None = None, wait: bool = True
         _recover_parts(root, have, pending)
         want = _catalog_files(st, prefix)
         need = [k for k, sha in want.items() if have.get(k) != sha or not (root / k).exists()]
-        got = st.read_many([(prefix + k, 0, None) for k in need], max_bytes=MAX_BYTES) if need else {}
+        # The mirror stores the complete files. Caching their ranges again can
+        # trigger a full eviction walk while the exclusive mirror lock is held.
+        got = st.read_many([(prefix + k, 0, None) for k in need],
+                           max_bytes=MAX_BYTES, populate=False) if need else {}
         gone = [k for k in have if k not in want]
         staged = None
         # A prior refresh can install every part but stop before the database

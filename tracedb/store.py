@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib, json, logging, os, random, re, sqlite3, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import Iterable, Optional
 
 from .backend import Backend, CASConflict, LocalBackend, S3Backend
@@ -982,7 +982,7 @@ class Store:
     def _cached(self, x):
         return os.path.exists(self._cpath(*x))
 
-    def _fetch_span(self, x):
+    def _fetch_span(self, x, *, populate=True):
         pk, a, b = x
         cp = self._cpath(pk, a, b)
         try:
@@ -998,6 +998,8 @@ class Store:
             pass
         data = self.b.get(f"packs/{pk}.pack", a, b)
         self.stats["requests"] += 1; self.stats["bytes"] += len(data)
+        if not populate:
+            return data
         os.makedirs(os.path.dirname(cp), exist_ok=True)
         tmp = cp + f".{threading.get_ident()}.tmp"
         with open(tmp, "wb") as f:
@@ -1088,8 +1090,11 @@ class Store:
         if batch:
             yield from fetch(batch)
 
-    def read_many(self, reqs: list, max_bytes: Optional[int] = None) -> dict:
-        """Parallel, coalesced, budgeted read. Returns {(path,start,end)->bytes}. Budget applies to raw bytes."""
+    def read_many(self, reqs: list, max_bytes: Optional[int] = None, *, populate=True) -> dict:
+        """Parallel, coalesced, budgeted read. Returns {(path,start,end)->bytes}. Budget applies to raw bytes.
+
+        Set populate=False to reuse hits without storing new ranges in the block cache.
+        """
         budget = DEFAULT_BUDGET if max_bytes is None else max_bytes
         pl = self.plan(reqs)
         if budget >= 0 and pl.raw_bytes > budget:
@@ -1105,7 +1110,8 @@ class Store:
         if len(merged) >= 8 and not self._warmed:  # parallel TLS handshakes once; metadata-only commands never pay for them
             self._warmed = True
             self.b.warm(min(self.workers, len(merged)))
-        blobs = dict(zip(map(tuple, merged), self._pool.map(self._fetch_span, map(tuple, merged))))
+        fetch = self._fetch_span if populate else partial(self._fetch_span, populate=False)
+        blobs = dict(zip(map(tuple, merged), self._pool.map(fetch, map(tuple, merged))))
 
         import bisect
         by_pack: dict = {}

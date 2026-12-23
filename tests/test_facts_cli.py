@@ -787,3 +787,33 @@ def test_get_manifest_busy_reader_pool(reader_modules, store, monkeypatch):
     args = SimpleNamespace(path=path, head=1, tail=None)
     assert cli._busy_marker(reader, args) == b"{"
     assert pools == [2]
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_mirror_uses_existing_blocks_without_populating_cache(reader_modules, store, warm, monkeypatch):
+    _, _, _, facts = reader_modules
+    _, st = store
+    # A separate pack keeps the primed range distinct after read coalescing.
+    key = "facts/m/p=c/part.parquet"
+    st.put([(key, _parquet([{"k": "c", "v": 3.0}]), {})])
+    req = [(key, 0, None)]
+    original = st.read_many(req)
+    assert st._cache_walk()
+    before = st.stats.copy()
+
+    def unexpected_write(size):
+        raise AssertionError("mirror must not trigger block cache eviction")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(st, "_cache_added", unexpected_write)
+        facts.sync(st, warm=warm)
+    assert st.stats["requests"] > before["requests"]
+    assert st.stats["cache_hits"] > before["cache_hits"]
+    assert (facts._root("facts/") / "m/p=c/part.parquet").read_bytes() == next(iter(original.values()))
+    cold = [("facts/m/p=b/part.parquet", 0, None)]
+    count = st.stats["requests"]
+    st.read_many(cold)
+    assert st.stats["requests"] > count
+    count = st.stats["requests"]
+    st.read_many(cold)
+    assert st.stats["requests"] == count
