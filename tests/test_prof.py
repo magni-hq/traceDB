@@ -1405,3 +1405,20 @@ def test_terminal_errors_override_status_aliases():
         for ok in (False, None):
             row = prof.norm_request(dict(lat_ms=3, ok=ok, **{key: "error:read"}))
             assert row["ok"] is False
+
+
+def test_terminal_errors_in_every_selected_request_part(tmp_path):
+    parts = tmp_path / "requests"
+    parts.mkdir()
+    out = tmp_path / "requests.parquet"
+    selected = set()
+    for name in ("a", "b", "inactive"):
+        path = parts / (name + ".parquet")
+        rows = [dict(src=name, status=status, ok=ok) for status, ok in
+                [("error:read", None), ("bad:stream", True), ("200", True), ("pending", None)]]
+        pq.write_table(pa.Table.from_pylist(rows, schema=prof.REQUEST_SCHEMA), path)
+        if name != "inactive":
+            selected.add(str(path))
+    assert prof._requests(str(parts), str(out), selected=selected) == 8
+    assert [(r["src"], r["ok"]) for r in pq.read_table(out).to_pylist()] == [
+        (name, ok) for name in ("a", "b") for ok in (False, False, True, None)]
