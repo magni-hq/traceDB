@@ -1362,6 +1362,12 @@ def test_terminal_errors_override_initial_http_success(tmp_path):
     cases.extend((chr(n) + " Error:read", True, False)
                  for n in range(0x3001) if chr(n).isspace())
     cases.append(("\u200berror:read", True, True))
+    # Test both sides of the delimiter. A longer label can itself end in a colon.
+    for label in ("error", "BAD"):
+        for sep in map(chr, range(128)):
+            cases.append((label + sep + "x", True, sep != ":"))
+        for suffix in ("s", "ge", "ed", "_1", "0", "-x", " ", "：", "é"):
+            cases.append((label + suffix + ":read", True, True))
     parts = tmp_path / "parts"
     parts.mkdir()
     old = [dict(status=s, ok=o) for s, o, _ in cases]
