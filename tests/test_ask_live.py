@@ -178,7 +178,7 @@ def test_local_registry_avoids_unused_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(ask.os, "environ", {"HOME": str(tmp_path)})
     monkeypatch.setattr(ask, "LIVE_HOST", "ops")
     monkeypatch.setattr(ask, "LIVE_DIR", str(tmp_path))
-    monkeypatch.setattr(ask, "LIVE", dict(ask.LIVE, lanes="lanes"))
+    monkeypatch.setattr(ask, "LIVE", {"lanes": "lanes", **ask.LIVE})
     remaining = {k: v for k, v in ask.LIVE.items() if k not in ("registry", "stallwatch", "lanes")}
     script = tmp_path / "lab/rsi-vis/lanes.py"
     watch = tmp_path / ".local/state/stallwatch/status.json"
