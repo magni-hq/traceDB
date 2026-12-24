@@ -207,13 +207,17 @@ def test_local_registry_avoids_unused_manifest(tmp_path, monkeypatch):
     assert out["registry"]["active"] == 1
     assert out["stallwatch"]["failed_units"] == ["b.service: failed", "org-sync status: already-sent"]
     assert all(out[key]["source"] == path for key, path in remaining.items())
-    for raw in ("{", "null", "{}", '{"rows":[]}', '{"rows":true}'):
+    for raw in ("{", "[]", "null", "{}", '{"rows":[]}', '{"rows":true}'):
         registry.write_text(raw)
         assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
     registry.write_text(json.dumps({"rows": rows}))
     watch.write_text("{")
     assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
-    assert len(calls) == 7
+    watch.write_text("[]")
+    assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
+    registry.unlink()
+    assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
+    assert len(calls) == 10
 
 
 def test_empty_registry_still_reads_lane_snapshot(monkeypatch):
@@ -223,5 +227,6 @@ def test_empty_registry_still_reads_lane_snapshot(monkeypatch):
         def read(self, path, **kwargs):
             return b'{"lanes":[]}'
 
-    out = ask.live_summary(Store(), ({"registry": {"rows": []}}, "local"))
-    assert out["lanes"]["source"] == "fallback"
+    for data in ({}, {"registry": []}, {"registry": {}}, {"registry": {"rows": []}}):
+        out = ask.live_summary(Store(), (data, "local"))
+        assert out["lanes"]["source"] == "fallback"
