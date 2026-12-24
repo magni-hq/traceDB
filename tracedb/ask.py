@@ -134,6 +134,19 @@ def _live_fetch() -> tuple[dict, str]:
         return {}, "no live host set (TRACEDB_OPS_HOST + TRACEDB_OPS_LANES_DIR)"
     here = os.path.exists(os.path.expanduser("~/.local/state/stallwatch/status.json")) and \
         os.path.exists(os.path.join(os.path.expanduser(LIVE_DIR), "lab/rsi-vis/lanes.py"))
+    if here:
+        # The registry takes precedence in live_summary. Avoid rebuilding the
+        # discarded manifest, but retain the original fetch on incomplete input.
+        try:
+            with open(os.path.expanduser("~/rsi-vis-data/registry.json"), encoding="utf-8") as stream:
+                registry = _j.load(stream)
+            if isinstance(registry, dict) and isinstance(registry.get("rows"), list) and registry["rows"]:
+                with open(os.path.expanduser("~/.local/state/stallwatch/status.json"), encoding="utf-8") as stream:
+                    watch = _j.load(stream)
+                if isinstance(watch, dict):
+                    return {"registry": registry, "stallwatch": watch}, "local"
+        except (OSError, ValueError):
+            pass
     sh = _live_sh(LIVE_HOST, LIVE_DIR)
     cmd = ["bash", "-c", sh] if here else \
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", LIVE_HOST, sh]
@@ -160,6 +173,8 @@ def live_summary(store, fetched=None) -> dict:
     got, how = _live_fetch() if fetched is None else fetched
     src = {k: f"live via {how}" for k in got}
     for k, path in LIVE.items():
+        if k == "lanes" and isinstance(got.get("registry"), dict) and got["registry"].get("rows"):
+            continue
         if k not in got:
             try:
                 got[k] = _j.loads(store.read(path, max_bytes=-1))

@@ -169,3 +169,59 @@ def test_overlap_live_opt_in_and_error(monkeypatch):
     assert result["live"] == {"error": "ValueError: unavailable"}
     assert result["hits"] == [{"id": "example"}]
     assert "live" in result["timing"]
+
+
+def test_local_registry_avoids_unused_manifest(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    import types
+    monkeypatch.setattr(ask.os, "environ", {"HOME": str(tmp_path)})
+    monkeypatch.setattr(ask, "LIVE_HOST", "ops")
+    monkeypatch.setattr(ask, "LIVE_DIR", str(tmp_path))
+    monkeypatch.setattr(ask, "LIVE", dict(ask.LIVE, lanes="lanes"))
+    remaining = {k: v for k, v in ask.LIVE.items() if k not in ("registry", "stallwatch", "lanes")}
+    script = tmp_path / "lab/rsi-vis/lanes.py"
+    watch = tmp_path / ".local/state/stallwatch/status.json"
+    registry = tmp_path / "rsi-vis-data/registry.json"
+    for path in (script, watch, registry):
+        path.parent.mkdir(parents=True)
+    script.touch()
+    watch.write_text(json.dumps(_units()))
+    rows = [{"lane": "a", "status": "active", "priority": 2}]
+    registry.write_text(json.dumps({"rows": rows}))
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return types.SimpleNamespace(stdout='@@lanes\n{"lanes": []}\n')
+
+    class Store:
+        def read(self, path, **kwargs):
+            calls.append(path)
+            return b'{"instances":[]}'
+
+    monkeypatch.setattr(subprocess, "run", run)
+    out = ask.live_summary(Store())
+    assert remaining and calls == list(remaining.values())
+    assert out["registry"]["source"] == "live via local"
+    assert out["registry"]["active"] == 1
+    assert out["stallwatch"]["failed_units"] == ["b.service: failed", "org-sync status: already-sent"]
+    assert all(out[key]["source"] == path for key, path in remaining.items())
+    for raw in ("{", "null", "{}", '{"rows":[]}', '{"rows":true}'):
+        registry.write_text(raw)
+        assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
+    registry.write_text(json.dumps({"rows": rows}))
+    watch.write_text("{")
+    assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
+    assert len(calls) == 7
+
+
+def test_empty_registry_still_reads_lane_snapshot(monkeypatch):
+    monkeypatch.setattr(ask, "LIVE", {"lanes": "fallback"})
+
+    class Store:
+        def read(self, path, **kwargs):
+            return b'{"lanes":[]}'
+
+    out = ask.live_summary(Store(), ({"registry": {"rows": []}}, "local"))
+    assert out["lanes"]["source"] == "fallback"
