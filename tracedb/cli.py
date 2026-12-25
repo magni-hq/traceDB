@@ -54,6 +54,17 @@ def _ask_remote(host: str, a) -> int:
     return subprocess.call(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd])
 
 
+ROUTED = {"search", "get", "ls", "locate", "summary"}  # reads that print their answer and touch no local file
+
+
+def _run_remote(host: str, args) -> int:
+    """Run `tracedb <args>` on TRACEDB_ASK_HOST (the box next to the store, index prefetched)."""
+    import shlex, subprocess
+    cmd = ("set -a; [ -f ~/.config/tracedb/env ] && . ~/.config/tracedb/env; set +a; "
+           "T=$(command -v tracedb || echo ~/.local/bin/tracedb); exec \"$T\" " + shlex.join(args))
+    return subprocess.call(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, cmd])
+
+
 def _facts_remote(host: str, a) -> int:
     """`tracedb facts` on TRACEDB_ASK_HOST: the box next to the store keeps the Parquet cache warm."""
     import shlex, subprocess
@@ -204,6 +215,14 @@ def main(argv=None):
         # before open_store: the local catalog's write lock (held while a slow-link sync runs) must not delay a remote ask
         rc = _ask_remote(os.environ["TRACEDB_ASK_HOST"], a)
         if rc != 255:  # 255 = ssh itself failed: answer locally instead
+            return rc
+    if a.cmd in ROUTED and os.environ.get("TRACEDB_ASK_HOST") and not getattr(a, "index_store", None) \
+            and a.store == os.environ.get("TRACEDB_STORE"):
+        # On a slow link a search reads the index block by block (6-10 s), and after each compaction any read first
+        # rebuilds the local catalog (minutes).
+        av = list(sys.argv[1:] if argv is None else argv)
+        rc = _run_remote(os.environ["TRACEDB_ASK_HOST"], (["--json"] if a.json else []) + av[av.index(a.cmd):])
+        if rc != 255:  # 255 = ssh itself failed: read locally instead
             return rc
     if a.cmd == "facts" and os.environ.get("TRACEDB_ASK_HOST") and not (a.local or a.warm):  # --warm warms this box
         rc = _facts_remote(os.environ["TRACEDB_ASK_HOST"], a)

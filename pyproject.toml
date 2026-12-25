@@ -9,8 +9,10 @@ s3 = ["boto3"]
 zstd = ["zstandard"]
 lazy = ["apsw"]
 test = ["pytest"]
+recall = ["numpy", "scikit-learn"]
 [project.scripts]
 tracedb = "tracedb.cli:main"
+tracedb-recall = "tracedb.recall:main"
 [build-system]
 requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
