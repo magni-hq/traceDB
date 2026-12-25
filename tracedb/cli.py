@@ -1,5 +1,5 @@
 """tracedb CLI. Store from --store or $TRACEDB_STORE (dir or s3://bucket/prefix)."""
-import argparse, json, os, sys, time
+import argparse, contextlib, json, os, sys, tempfile, time
 
 
 def __getattr__(name):  # `from tracedb.cli import open_store` (tools/ingest.py in older checkouts) without the eager import
@@ -67,10 +67,16 @@ def _get_many(st, a) -> int:
         real = os.path.realpath(parent)
         if real != dest and not real.startswith(dest + os.sep):
             raise ValueError("resolves outside --dest")
-        tmp = os.path.join(real, f".{os.path.basename(full)}.{os.getpid()}.tmp")
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.replace(tmp, os.path.join(real, os.path.basename(full)))
+        # a short private temp name: a 255-byte basename plus a suffix would pass NAME_MAX
+        fd, tmp = tempfile.mkstemp(prefix=".gm-", suffix=".tmp", dir=real)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, os.path.join(real, os.path.basename(full)))
+        except BaseException:
+            with contextlib.suppress(OSError):  # a failed cleanup must not hide why the write failed
+                os.unlink(tmp)
+            raise
 
     def one(n, e):  # alone: the busy facts marker as `get` reads it, and the retry that isolates a failed batch
         p = a.prefix + n

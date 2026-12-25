@@ -176,3 +176,59 @@ def test_get_many_refuses_a_symlink_out_of_dest(tmp_path, monkeypatch, capfd):
     got = _gm_lines(capfd.readouterr().out)
     assert got == [{"name": "sub/x.json", "error": "ValueError: resolves outside --dest"}]
     assert list(outside.iterdir()) == []
+
+
+def test_get_many_writes_a_255_byte_basename(tmp_path, monkeypatch, capfd):
+    name = "a" * 255
+    root = _gm_store(tmp_path, monkeypatch, {name: b"long"})
+    dest = tmp_path / "out"
+    capfd.readouterr()
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), name]) == 0
+    assert (dest / name).read_bytes() == b"long"
+    assert [p.name for p in dest.iterdir()] == [name]
+
+
+def test_get_many_failed_replace_leaves_no_temp(tmp_path, monkeypatch, capfd):
+    root = _gm_store(tmp_path, monkeypatch, {"dir": b"bad", "ok": b"good"})
+    dest = tmp_path / "out"
+    (dest / "dir").mkdir(parents=True)
+    capfd.readouterr()
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "dir", "ok"]) == 1
+    got = _gm_lines(capfd.readouterr().out)
+    assert [g["name"] for g in got] == ["dir", "ok"] and "error" in got[0] and got[1]["bytes"] == 4
+    assert (dest / "ok").read_bytes() == b"good"
+    assert sorted(p.name for p in dest.iterdir()) == ["dir", "ok"]
+
+
+def test_get_many_reports_the_write_error_when_cleanup_fails(tmp_path, monkeypatch, capfd):
+    import importlib
+    import os as real_os
+    cli_mod = importlib.import_module(main.__module__)
+
+    class FailingOs:
+        def __getattr__(self, k):
+            return getattr(real_os, k)
+
+        def replace(self, *a):
+            raise OSError("replace failed")
+
+        def unlink(self, *a):
+            raise OSError("unlink failed")
+
+    root = _gm_store(tmp_path, monkeypatch, {"x.json": b"x"})
+    dest = tmp_path / "out"
+    capfd.readouterr()
+    monkeypatch.setattr(cli_mod, "os", FailingOs())
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "x.json"]) == 1
+    assert _gm_lines(capfd.readouterr().out) == [{"name": "x.json", "error": "OSError: replace failed"}]
+
+
+def test_bad_name_each_way_in_alone():
+    import importlib
+    bad = importlib.import_module(main.__module__)._bad_name
+    for n in ("", "a\0b", "/abs"):
+        assert bad(n) == "not a relative name", n
+    for n in ("a//b", "a/", "./a", "a/./b", "../a", "a/../b", ".."):
+        assert bad(n) == "empty, '.' or '..' segment", n
+    for n in ("a", "a/b.json", ".hidden", "a/..b", "...", "b./c"):
+        assert bad(n) is None, n
