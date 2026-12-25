@@ -21,6 +21,10 @@ def _bad_name(n: str):
     """why a get-many name cannot be a file under --dest, else None: no absolute path, no '', '.' or '..' segment."""
     if not n or "\0" in n or n.startswith("/"):
         return "not a relative name"
+    try:
+        n.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate: bytes that were not UTF-8 on the way in
+        return "not valid UTF-8"
     if any(seg in ("", ".", "..") for seg in n.split("/")):
         return "empty, '.' or '..' segment"
     return None
@@ -35,22 +39,34 @@ def _get_many(st, a) -> int:
     from types import SimpleNamespace
     from .store import DEFAULT_BUDGET
     names = list(a.names)
-    if a.from_file:
-        src = sys.stdin if a.from_file == "-" else open(a.from_file)
-        try:
-            names += [l.rstrip("\n") for l in src if l.strip()]
-        finally:
-            if src is not sys.stdin:
-                src.close()
+    try:
+        if "\0" in a.prefix or "\0" in a.dest:
+            raise ValueError("NUL in --prefix or --dest")
+        a.prefix.encode("utf-8")
+        if a.from_file:
+            # bytes, so a line that is not UTF-8 fails only its own name (a lone surrogate, refused by _bad_name)
+            src = getattr(sys.stdin, "buffer", sys.stdin) if a.from_file == "-" else open(a.from_file, "rb")
+            try:
+                names += [(l.decode("utf-8", "surrogateescape") if isinstance(l, bytes) else l).rstrip("\n")
+                          for l in src if l.strip()]
+            finally:
+                if a.from_file != "-":
+                    src.close()
+        dest = os.path.realpath(a.dest)
+        os.makedirs(dest, exist_ok=True)
+    except (OSError, ValueError) as ex:  # UnicodeError is a ValueError
+        print(f"get-many: {type(ex).__name__}: {ex}", file=sys.stderr)
+        return 2
     names = list(dict.fromkeys(names))
-    dest = os.path.realpath(a.dest)
-    os.makedirs(dest, exist_ok=True)
     budget = DEFAULT_BUDGET if a.max_bytes is None else a.max_bytes
     sync = st.sync_if_stale()
     status, todo = {}, []
     for n in names:
         why = _bad_name(n)
-        e = None if why else st.locate(a.prefix + n)
+        try:
+            e = None if why else st.locate(a.prefix + n)
+        except Exception as ex:
+            why = f"{type(ex).__name__}: {ex}"
         if why:
             status[n] = {"name": n, "error": why}
         elif e is None:

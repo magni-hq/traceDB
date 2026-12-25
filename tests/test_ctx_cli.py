@@ -1,4 +1,5 @@
 import sys
+import pytest
 from tracedb.cli import main
 
 
@@ -232,3 +233,95 @@ def test_bad_name_each_way_in_alone():
         assert bad(n) == "empty, '.' or '..' segment", n
     for n in ("a", "a/b.json", ".hidden", "a/..b", "...", "b./c"):
         assert bad(n) is None, n
+
+
+@pytest.mark.parametrize("bad", ["x\udcff.json", "a\x00b", "/etc/x", "../x", "a/./b", "a//b", "a/"])
+def test_get_many_refuses_a_bad_name_and_writes_the_rest(tmp_path, monkeypatch, capfd, bad):
+    root = _gm_store(tmp_path, monkeypatch, {"a.json": b"A", "b.json": b"BB"})
+    capfd.readouterr()
+    dest = tmp_path / "out"
+    rc = main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "--", "a.json", bad, "b.json"])
+    assert rc == 1
+    got = _gm_lines(capfd.readouterr().out)
+    assert [d["name"] for d in got] == ["a.json", bad, "b.json"]
+    assert "error" in got[1] and "bytes" not in got[1]
+    assert (dest / "a.json").read_bytes() == b"A" and (dest / "b.json").read_bytes() == b"BB"
+
+
+def test_get_many_from_file_not_utf8_fails_only_that_line(tmp_path, monkeypatch, capfd):
+    root = _gm_store(tmp_path, monkeypatch, {"a.json": b"A", "b.json": b"BB"})
+    capfd.readouterr()
+    lst = tmp_path / "l.txt"
+    lst.write_bytes(b"a.json\n\xff\xfe.json\nb.json\n")
+    dest = tmp_path / "out"
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "--from", str(lst)]) == 1
+    got = _gm_lines(capfd.readouterr().out)
+    assert [d.get("bytes") for d in got] == [1, None, 2]
+    assert got[1]["error"] == "not valid UTF-8"
+    assert (dest / "b.json").read_bytes() == b"BB"
+
+
+@pytest.mark.parametrize("kind", ["file", "nul_dest", "nul_prefix", "surrogate_prefix", "missing_from"])
+def test_get_many_bad_arguments_exit_2_without_writing(tmp_path, monkeypatch, capfd, kind):
+    root = _gm_store(tmp_path, monkeypatch, {"a.json": b"A"})
+    capfd.readouterr()
+    dest, prefix, extra = str(tmp_path / "out"), "t/run1/", []
+    if kind == "file":
+        (tmp_path / "f").write_bytes(b"keep")
+        dest = str(tmp_path / "f")
+    elif kind == "nul_dest":
+        dest = str(tmp_path / "o\x00x")
+    elif kind == "nul_prefix":
+        prefix = "t/run1/\x00"
+    elif kind == "surrogate_prefix":
+        prefix = "t/run1/\udcff"
+    else:
+        extra = ["--from", str(tmp_path / "no-such-list")]
+    rc = main(["--store", root, "get-many", "--prefix", prefix, "--dest", dest, *extra, "a.json"])
+    assert rc == 2
+    cap = capfd.readouterr()
+    assert cap.out == "" and cap.err.startswith("get-many: ")
+    assert not (tmp_path / "out").exists()
+    if kind == "file":
+        assert (tmp_path / "f").read_bytes() == b"keep"
+
+
+def test_get_many_replaces_a_symlink_at_the_target_without_following_it(tmp_path, monkeypatch, capfd):
+    root = _gm_store(tmp_path, monkeypatch, {"a.json": b"A"})
+    capfd.readouterr()
+    dest = tmp_path / "out"
+    dest.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"untouched")
+    (dest / "a.json").symlink_to(outside)
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "a.json"]) == 0
+    assert not (dest / "a.json").is_symlink() and (dest / "a.json").read_bytes() == b"A"
+    assert outside.read_bytes() == b"untouched"
+
+
+def test_get_many_a_failed_lookup_fails_only_its_name(tmp_path):
+    import io
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+
+    class St:  # a catalog whose row for one name cannot be read
+        def sync_if_stale(self):
+            return None
+
+        def locate(self, path):
+            if path.endswith("a.json"):
+                raise RuntimeError("catalog row unreadable")
+            return {"path": path, "size": 2}
+
+        def read_many(self, keys, max_bytes):
+            return {k: b"BB" for k in keys}
+
+    get_many = main.__globals__["_get_many"]  # the module `main` lives in
+    dest = tmp_path / "out"
+    a = SimpleNamespace(names=["a.json", "b.json"], from_file=None, prefix="t/run1/", dest=str(dest), max_bytes=None)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert get_many(St(), a) == 1
+    got = _gm_lines(buf.getvalue())
+    assert got == [{"name": "a.json", "error": "RuntimeError: catalog row unreadable"}, {"name": "b.json", "bytes": 2}]
+    assert (dest / "b.json").read_bytes() == b"BB" and not (dest / "a.json").exists()
