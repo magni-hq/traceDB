@@ -62,3 +62,117 @@ def test_ctx_status_help(capfd):
     text = " ".join(capfd.readouterr().out.split())
     assert "--status exact lane status from the local site provider" in text
     assert "--seat-status exact seat status from the local site provider" in text
+
+
+def _gm_store(tmp_path, monkeypatch, files):
+    """a local store holding files under t/run1/; returns its path"""
+    import os
+    src = tmp_path / "src"
+    for n, data in files.items():
+        (src / n).parent.mkdir(parents=True, exist_ok=True)
+        (src / n).write_bytes(data)
+    root = str(tmp_path / "store")
+    assert main(["--store", root, "put", str(src), "--prefix", "t/run1/"]) == 0
+    assert os.path.isdir(root)
+    return root
+
+
+def _gm_lines(out):
+    import json
+    return [json.loads(l) for l in out.splitlines() if l.strip()]
+
+
+def test_get_many_writes_every_name_like_get(tmp_path, monkeypatch, capfd):
+    files = {"a.json": b'{"k": 1}\n', "b.log": b"x" * 300_000, "sub/c.txt": b"", "d.bin": bytes(range(256)) * 9}
+    root = _gm_store(tmp_path, monkeypatch, files)
+    capfd.readouterr()
+    dest = tmp_path / "out"
+    names = ["b.log", "a.json", "sub/c.txt", "d.bin", "a.json"]
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "--", *names]) == 0
+    got = _gm_lines(capfd.readouterr().out)
+    assert got == [{"name": n, "bytes": len(files[n])} for n in ["b.log", "a.json", "sub/c.txt", "d.bin"]]
+    for n, data in files.items():
+        assert (dest / n).read_bytes() == data
+    for n in ("a.json", "b.log"):                          # the same bytes `get` prints
+        assert main(["--store", root, "get", "--max-bytes", str(10 ** 7), "t/run1/" + n]) == 0
+        assert capfd.readouterr().out.encode() == files[n]
+    assert sorted(p.name for p in dest.iterdir()) == ["a.json", "b.log", "d.bin", "sub"]  # no temp file left
+
+
+def test_get_many_fails_only_the_bad_names(tmp_path, monkeypatch, capfd):
+    files = {"ok.json": b"1\n", "big.log": b"y" * 5000}
+    root = _gm_store(tmp_path, monkeypatch, files)
+    capfd.readouterr()
+    dest = tmp_path / "out"
+    names = ["ok.json", "gone.json", "big.log", "../escape", "/abs", "a//b", "./ok.json", ""]
+    rc = main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "--max-bytes", "4999", "--",
+               *names])
+    assert rc == 1
+    got = {d["name"]: d for d in _gm_lines(capfd.readouterr().out)}
+    assert got["ok.json"] == {"name": "ok.json", "bytes": 2}
+    assert got["gone.json"]["error"] == "not found"
+    assert got["big.log"]["error"] == "5000 bytes over budget 4999"
+    for n in ("../escape", "a//b", "./ok.json"):
+        assert got[n]["error"] == "empty, '.' or '..' segment"
+    for n in ("/abs", ""):
+        assert got[n]["error"] == "not a relative name"
+    assert sorted(p.name for p in dest.iterdir()) == ["ok.json"]
+    assert not (tmp_path / "escape").exists()
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "--max-bytes", "5000",
+                 "big.log"]) == 0
+    assert (dest / "big.log").read_bytes() == files["big.log"]
+
+
+def test_get_many_reads_names_from_a_file_and_stdin(tmp_path, monkeypatch, capfd):
+    import io
+    import sys as _sys
+    files = {"r1.json": b"r1", "r2.json": b"r2", "r3.json": b"r3"}
+    root = _gm_store(tmp_path, monkeypatch, files)
+    capfd.readouterr()
+    lst = tmp_path / "names.txt"
+    lst.write_text("r2.json\n\nr3.json\n")
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(tmp_path / "o1"), "--from", str(lst),
+                 "r1.json"]) == 0
+    assert [d["name"] for d in _gm_lines(capfd.readouterr().out)] == ["r1.json", "r2.json", "r3.json"]
+    monkeypatch.setattr(_sys, "stdin", io.StringIO("r3.json\nr1.json\n"))
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(tmp_path / "o2"), "--from", "-"]) == 0
+    assert [d["name"] for d in _gm_lines(capfd.readouterr().out)] == ["r3.json", "r1.json"]
+    assert not _sys.stdin.closed                           # stdin belongs to the caller
+    assert (tmp_path / "o2" / "r1.json").read_bytes() == b"r1"
+
+
+def test_get_many_isolates_a_failed_batch(tmp_path, monkeypatch, capfd):
+    import importlib
+    store_mod = importlib.import_module(main.__module__.rpartition(".")[0] + ".store")
+    files = {f"f{i}.json": f"v{i}".encode() for i in range(6)}
+    root = _gm_store(tmp_path, monkeypatch, files)
+    capfd.readouterr()
+    real, calls = store_mod.Store.read_many, []
+
+    def flaky(self, reqs, max_bytes=None, **kw):
+        calls.append(len(reqs))
+        if len(reqs) > 1 or reqs[0][0] == "t/run1/f3.json":
+            raise store_mod.CorruptBlock("synthetic bad block")
+        return real(self, reqs, max_bytes, **kw)
+    monkeypatch.setattr(store_mod.Store, "read_many", flaky)
+    dest = tmp_path / "out"
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), *files]) == 1
+    got = {d["name"]: d for d in _gm_lines(capfd.readouterr().out)}
+    assert calls[0] == 6                                   # one batch first, then one read per name
+    assert got["f3.json"]["error"] == "CorruptBlock: synthetic bad block"
+    for n, data in files.items():
+        if n != "f3.json":
+            assert got[n] == {"name": n, "bytes": len(data)} and (dest / n).read_bytes() == data
+    assert not (dest / "f3.json").exists()
+
+
+def test_get_many_refuses_a_symlink_out_of_dest(tmp_path, monkeypatch, capfd):
+    root = _gm_store(tmp_path, monkeypatch, {"sub/x.json": b"x"})
+    capfd.readouterr()
+    dest, outside = tmp_path / "out", tmp_path / "outside"
+    dest.mkdir(); outside.mkdir()
+    (dest / "sub").symlink_to(outside)
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "sub/x.json"]) == 1
+    got = _gm_lines(capfd.readouterr().out)
+    assert got == [{"name": "sub/x.json", "error": "ValueError: resolves outside --dest"}]
+    assert list(outside.iterdir()) == []
