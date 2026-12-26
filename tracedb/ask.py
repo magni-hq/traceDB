@@ -145,7 +145,7 @@ def _live_fetch() -> tuple[dict, str]:
                 data = _j.loads(registry.read_bytes())
                 rows = data.get("rows") if isinstance(data, dict) else None
                 if isinstance(rows, list) and rows and all(
-                    isinstance(row, dict) and isinstance(row.get("lane"), str) and row["lane"]
+                    isinstance(row, dict) and type(row.get("lane")) is str and row["lane"]
                     for row in rows
                 ):
                     units = _j.loads(watch.read_bytes())

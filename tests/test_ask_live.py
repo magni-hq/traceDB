@@ -177,7 +177,7 @@ def test_local_governed_registry_skips_manifest_builder(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACEDB_ASK_LIVE", "1")
     monkeypatch.setattr(ask, "LIVE_HOST", "ops-a")
     monkeypatch.setattr(ask, "LIVE_DIR", str(tmp_path))
-    monkeypatch.setattr(ask, "LIVE", {**ask.LIVE, "lanes": "raw-lanes"})
+    monkeypatch.setattr(ask, "LIVE", {"lanes": "raw-lanes", **ask.LIVE})
     script = tmp_path / "lab/rsi-vis/lanes.py"
     registry = tmp_path / "rsi-vis-data/registry.json"
     watch = tmp_path / ".local/state/stallwatch/status.json"
@@ -204,7 +204,8 @@ def test_local_governed_registry_skips_manifest_builder(tmp_path, monkeypatch):
     registry.write_text('{"rows": [{"lane": "beta", "status": "done"}]}')
     assert ask.live_summary(None)["registry"]["active"] == 0
     assert calls == []
-    for bad in ('{', 'null', '{}', '{"rows": []}', '{"rows": [null]}', '{"rows": "bad"}'):
+    for bad in ('{', 'null', '[]', '{"rows":[1]}', '{"rows":[{}]}',
+                '{"rows":[{"lane":3}]}', '{"rows":[{"lane":"ok"},{"lane":""}]}', '{}', '{"rows": []}', '{"rows": [null]}', '{"rows": "bad"}'):
         registry.write_text(bad)
         assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
         assert calls.pop()[0] == "bash"
@@ -213,6 +214,37 @@ def test_local_governed_registry_skips_manifest_builder(tmp_path, monkeypatch):
     assert ask._live_fetch()[0] == {"lanes": {"lanes": []}}
     assert calls.pop()[0] == "bash"
     watch.write_text(json.dumps(_units()))
+    from pathlib import Path
+    watch.write_text("[]")
+    assert ask._live_fetch()[0] == {"lanes": {"lanes": []}}
+    assert calls.pop()[0] == "bash"
+    watch.write_text(json.dumps(_units()))
+    for unavailable in (registry, watch):
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "is_file", lambda path: path != unavailable)
+            assert ask._live_fetch()[0] == {"lanes": {"lanes": []}}
+            assert calls.pop()[0] == "bash"
+    with monkeypatch.context() as patch:
+        def denied(path):
+            raise PermissionError(path)
+        patch.setattr(Path, "read_bytes", denied)
+        assert ask._live_fetch()[0] == {"lanes": {"lanes": []}}
+        assert calls.pop()[0] == "bash"
     registry.unlink()
     assert ask._live_fetch()[0] == {"lanes": {"lanes": []}}
     assert len(calls) == 1
+
+
+def test_raw_lanes_read_without_governed_rows(monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.setattr(ask, "LIVE", {"lanes": "raw", "ec2": "other"})
+    for got in ({}, {"registry": []}, {"registry": {"meta": {}}}, {"registry": {"rows": []}}):
+        store = Mock()
+        store.read.side_effect = ['{"lanes":[{"lane":"alpha"}]}', '{}']
+        result = ask.live_summary(store, (got, "local"))
+        assert result["lanes"]["source"] == "raw"
+        assert [c.args[0] for c in store.read.call_args_list] == ["raw", "other"]
+    store = Mock()
+    store.read.side_effect = [OSError(), '{}']
+    assert "lanes" not in ask.live_summary(store, ({}, "local"))
+    assert store.read.call_count == 2
