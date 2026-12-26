@@ -364,3 +364,151 @@ def test_get_many_a_failed_lookup_fails_only_its_name(tmp_path):
     got = _gm_lines(buf.getvalue())
     assert got == [{"name": "a.json", "error": "RuntimeError: catalog row unreadable"}, {"name": "b.json", "bytes": 2}]
     assert (dest / "b.json").read_bytes() == b"BB" and not (dest / "a.json").exists()
+
+
+# GT for l.177770 by mgate8: kill the get-many survivors that can change a written file or rc.
+def _gm_fake(sync, sizes, calls):
+    class Loop(BaseException):
+        pass
+
+    class St:
+        def sync_if_stale(self):
+            return sync
+
+        def locate(self, path):
+            return {"path": path, "size": sizes.get(path, 5)} if path in sizes else None
+
+        def read_many(self, keys, max_bytes):
+            calls.append([k[0] for k in keys])
+            if not keys:
+                raise Loop("empty batch: the chunk loop did not move")
+            return {k: b"STALE" for k in keys}
+
+        def read(self, path, start=0, end=None, max_bytes=None):
+            calls.append(("read", path))
+            return b"PLAIN"
+    return St()
+
+
+def _gm_run(st, names, dest, max_bytes=None):
+    import io
+    from contextlib import redirect_stdout
+    from types import SimpleNamespace
+    get_many = main.__globals__["_get_many"]
+    a = SimpleNamespace(names=names, from_file=None, prefix="facts/", dest=str(dest), max_bytes=max_bytes)
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = get_many(st, a)
+    return rc, _gm_lines(buf.getvalue())
+
+
+@pytest.mark.parametrize("sync,busy", [({"behind": 2}, True), ({"behind": 0}, False), (None, False),
+                                       ({"segments": 1, "new": 0}, False)])
+def test_get_many_manifest_busy_marker_only_when_behind(tmp_path, monkeypatch, sync, busy):
+    """`get` answers facts/_manifest.json from the busy marker while the catalog is behind: get-many must too,
+    and only for that name, with the full-file arguments `get` would pass."""
+    seen = []
+
+    def marker(st, a):
+        seen.append((st, a.path, a.start, a.end, a.head, a.tail, a.max_bytes))
+        return b"FRESH"
+    monkeypatch.setitem(main.__globals__, "_busy_marker", marker)
+    calls = []
+    st = _gm_fake(sync, {"facts/_manifest.json": 5, "facts/x.json": 5}, calls)
+    rc, got = _gm_run(st, ["_manifest.json", "x.json"], tmp_path / "out")
+    assert rc == 0 and got == [{"name": "_manifest.json", "bytes": 5}, {"name": "x.json", "bytes": 5}]
+    assert (tmp_path / "out" / "x.json").read_bytes() == b"STALE"
+    assert all("facts/_manifest.json" not in c for c in calls if isinstance(c, list))
+    if busy:
+        assert (tmp_path / "out" / "_manifest.json").read_bytes() == b"FRESH"
+        assert len(seen) == 1 and seen[0][0] is st and seen[0][1:6] == ("facts/_manifest.json", 0, None, None, None)
+        assert seen[0][6] < 0
+    else:
+        assert (tmp_path / "out" / "_manifest.json").read_bytes() == b"PLAIN" and not seen
+        assert ("read", "facts/_manifest.json") in calls
+
+
+def test_get_many_one_entry_over_the_chunk_cap_is_still_read(tmp_path):
+    calls = []
+    st = _gm_fake(None, {"facts/big.bin": 70 << 20, "facts/s.json": 5}, calls)
+    rc, got = _gm_run(st, ["big.bin", "s.json"], tmp_path / "out", max_bytes=-1)
+    assert rc == 0 and got == [{"name": "big.bin", "bytes": 5}, {"name": "s.json", "bytes": 5}]
+
+
+@pytest.mark.parametrize("max_bytes,over", [(0, {"a.json"}), (-1, set()), (4, {"a.json"}), (5, set())])
+def test_get_many_per_file_budget_edges(tmp_path, monkeypatch, capfd, max_bytes, over):
+    root = _gm_store(tmp_path, monkeypatch, {"a.json": b"AAAAA", "e.txt": b""})
+    capfd.readouterr()
+    dest = tmp_path / "out"
+    rc = main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "--max-bytes", str(max_bytes),
+               "a.json", "e.txt"])
+    got = _gm_lines(capfd.readouterr().out)
+    assert rc == (1 if over else 0)
+    if over:
+        assert got[0] == {"name": "a.json", "error": f"5 bytes over budget {max_bytes}"} and not (dest / "a.json").exists()
+    else:
+        assert got[0] == {"name": "a.json", "bytes": 5} and (dest / "a.json").read_bytes() == b"AAAAA"
+    assert got[1] == {"name": "e.txt", "bytes": 0} and (dest / "e.txt").read_bytes() == b""
+
+
+def test_get_many_relative_dest(tmp_path, monkeypatch, capfd):
+    root = _gm_store(tmp_path, monkeypatch, {"s/a.json": b"A"})
+    capfd.readouterr()
+    monkeypatch.chdir(tmp_path)
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", "rel", "s/a.json"]) == 0
+    assert _gm_lines(capfd.readouterr().out) == [{"name": "s/a.json", "bytes": 1}]
+    assert (tmp_path / "rel" / "s" / "a.json").read_bytes() == b"A"
+
+
+def test_get_many_refuses_a_symlink_to_a_dir_that_sorts_before_dest(tmp_path, monkeypatch, capfd):
+    root = _gm_store(tmp_path, monkeypatch, {"sub/x.json": b"x"})
+    capfd.readouterr()
+    dest, outside = tmp_path / "zz", tmp_path / "aa"
+    dest.mkdir(); outside.mkdir()
+    (dest / "sub").symlink_to(outside)
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "sub/x.json"]) == 1
+    assert _gm_lines(capfd.readouterr().out) == [{"name": "sub/x.json", "error": "ValueError: resolves outside --dest"}]
+    assert list(outside.iterdir()) == []
+
+
+def test_get_many_refuses_a_parent_swapped_to_a_dir_that_sorts_before_it(tmp_path, monkeypatch, capfd):
+    import os
+    root = _gm_store(tmp_path, monkeypatch, {"a/b/x.json": b"x"})
+    capfd.readouterr()
+    dest, outside = tmp_path / "out", tmp_path / "a"
+    dest.mkdir(); outside.mkdir()
+    made = os.makedirs
+
+    def makedirs_then_swap(path, *a, **k):
+        made(path, *a, **k)
+        if path == str(dest / "a" / "b"):
+            os.rmdir(path)
+            os.symlink(outside, path)
+    monkeypatch.setattr(os, "makedirs", makedirs_then_swap)
+    assert main(["--store", root, "get-many", "--prefix", "t/run1/", "--dest", str(dest), "a/b/x.json"]) == 1
+    assert _gm_lines(capfd.readouterr().out) == [{"name": "a/b/x.json", "error": "ValueError: resolves outside --dest"}]
+    assert list(outside.iterdir()) == []
+
+
+def test_get_many_needs_dest(tmp_path, capfd):
+    with pytest.raises(SystemExit) as exc:
+        main(["--store", str(tmp_path / "store"), "get-many", "a.json"])
+    assert exc.value.code == 2 and "--dest" in capfd.readouterr().err
+
+
+def test_get_many_failed_batch_reads_other_names_plainly_while_behind(tmp_path, monkeypatch):
+    """A failed batch is retried one name at a time: only the manifest takes the busy marker there, the rest
+    are read plainly even while the catalog is behind."""
+    monkeypatch.setitem(main.__globals__, "_busy_marker", lambda st, a: b"FRESH")
+    calls = []
+    st = _gm_fake({"behind": 3}, {"facts/_manifest.json": 5, "facts/x.json": 5}, calls)
+
+    def boom(keys, max_bytes):
+        calls.append([k[0] for k in keys])
+        raise OSError("batch failed")
+    st.read_many = boom
+    rc, got = _gm_run(st, ["x.json", "_manifest.json"], tmp_path / "out")
+    assert rc == 0 and got == [{"name": "x.json", "bytes": 5}, {"name": "_manifest.json", "bytes": 5}]
+    assert (tmp_path / "out" / "x.json").read_bytes() == b"PLAIN"
+    assert (tmp_path / "out" / "_manifest.json").read_bytes() == b"FRESH"
+    assert ("read", "facts/x.json") in calls and ("read", "facts/_manifest.json") not in calls
