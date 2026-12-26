@@ -169,3 +169,50 @@ def test_overlap_live_opt_in_and_error(monkeypatch):
     assert result["live"] == {"error": "ValueError: unavailable"}
     assert result["hits"] == [{"id": "example"}]
     assert "live" in result["timing"]
+
+
+def test_local_governed_registry_skips_manifest_builder(tmp_path, monkeypatch):
+    import json, subprocess, types
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("TRACEDB_ASK_LIVE", "1")
+    monkeypatch.setattr(ask, "LIVE_HOST", "ops-a")
+    monkeypatch.setattr(ask, "LIVE_DIR", str(tmp_path))
+    monkeypatch.setattr(ask, "LIVE", {**ask.LIVE, "lanes": "raw-lanes"})
+    script = tmp_path / "lab/rsi-vis/lanes.py"
+    registry = tmp_path / "rsi-vis-data/registry.json"
+    watch = tmp_path / ".local/state/stallwatch/status.json"
+    for path in (script, registry, watch):
+        path.parent.mkdir(parents=True)
+    script.touch()
+    watch.write_text(json.dumps(_units()))
+    reg = {"rows": [{"lane": "alpha", "status": "active", "priority": 1}]}
+    registry.write_text(json.dumps(reg))
+    calls = []
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return types.SimpleNamespace(stdout='@@lanes\n{"lanes": []}\n')
+    monkeypatch.setattr(subprocess, "run", run)
+    got, how = ask._live_fetch()
+    assert how == "local" and got == {"registry": reg, "stallwatch": _units()}
+    assert calls == []
+    reads = []
+    store = types.SimpleNamespace(read=lambda path, **kw: reads.append(path) or "{}")
+    result = ask.live_summary(store, (got, how))
+    assert reads == [ask.LIVE["ec2"]]
+    assert result["registry"]["source"] == "live via local"
+    assert result["registry"]["active"] == 1 and "lanes" not in result
+    registry.write_text('{"rows": [{"lane": "beta", "status": "done"}]}')
+    assert ask.live_summary(None)["registry"]["active"] == 0
+    assert calls == []
+    for bad in ('{', 'null', '{}', '{"rows": []}', '{"rows": [null]}', '{"rows": "bad"}'):
+        registry.write_text(bad)
+        assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
+        assert calls.pop()[0] == "bash"
+    registry.write_text(json.dumps(reg))
+    watch.write_text("{")
+    assert ask._live_fetch()[0] == {"lanes": {"lanes": []}}
+    assert calls.pop()[0] == "bash"
+    watch.write_text(json.dumps(_units()))
+    registry.unlink()
+    assert ask._live_fetch()[0] == {"lanes": {"lanes": []}}
+    assert len(calls) == 1

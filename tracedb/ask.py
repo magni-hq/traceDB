@@ -134,6 +134,25 @@ def _live_fetch() -> tuple[dict, str]:
         return {}, "no live host set (TRACEDB_OPS_HOST + TRACEDB_OPS_LANES_DIR)"
     here = os.path.exists(os.path.expanduser("~/.local/state/stallwatch/status.json")) and \
         os.path.exists(os.path.join(os.path.expanduser(LIVE_DIR), "lab/rsi-vis/lanes.py"))
+    if here:
+        # The summary uses the governed registry instead of raw manifests.
+        # Read both snapshots afresh, keeping the builder for missing or broken data.
+        from pathlib import Path
+        try:
+            registry = Path.home() / "rsi-vis-data/registry.json"
+            watch = Path.home() / ".local/state/stallwatch/status.json"
+            if registry.is_file() and watch.is_file():
+                data = _j.loads(registry.read_bytes())
+                rows = data.get("rows") if isinstance(data, dict) else None
+                if isinstance(rows, list) and rows and all(
+                    isinstance(row, dict) and isinstance(row.get("lane"), str) and row["lane"]
+                    for row in rows
+                ):
+                    units = _j.loads(watch.read_bytes())
+                    if isinstance(units, dict):
+                        return {"registry": data, "stallwatch": units}, "local"
+        except (OSError, ValueError):
+            pass
     sh = _live_sh(LIVE_HOST, LIVE_DIR)
     cmd = ["bash", "-c", sh] if here else \
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", LIVE_HOST, sh]
@@ -160,6 +179,8 @@ def live_summary(store, fetched=None) -> dict:
     got, how = _live_fetch() if fetched is None else fetched
     src = {k: f"live via {how}" for k in got}
     for k, path in LIVE.items():
+        if k == "lanes" and isinstance(got.get("registry"), dict) and got["registry"].get("rows"):
+            continue
         if k not in got:
             try:
                 got[k] = _j.loads(store.read(path, max_bytes=-1))
