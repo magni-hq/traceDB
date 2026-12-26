@@ -1,5 +1,5 @@
 """tracedb CLI. Store from --store or $TRACEDB_STORE (dir or s3://bucket/prefix)."""
-import argparse, json, os, sys, time
+import argparse, contextlib, json, os, sys, tempfile, time
 
 
 def __getattr__(name):  # `from tracedb.cli import open_store` (tools/ingest.py in older checkouts) without the eager import
@@ -15,6 +15,116 @@ def _get_bytes(st, a):
     if a.tail:
         return st.tail(a.path, a.tail)
     return st.read(a.path, a.start, a.end, a.max_bytes)
+
+
+def _bad_name(n: str):
+    """why a get-many name cannot be a file under --dest, else None: no absolute path, no '', '.' or '..' segment."""
+    if not n or "\0" in n or n.startswith("/"):
+        return "not a relative name"
+    try:
+        n.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate: bytes that were not UTF-8 on the way in
+        return "not valid UTF-8"
+    if any(seg in ("", ".", "..") for seg in n.split("/")):
+        return "empty, '.' or '..' segment"
+    return None
+
+
+def _get_many(st, a) -> int:
+    """Copy many entries under one --prefix to files under --dest in one process: one catalog sync and one read pool for
+    the whole list. A `get` per file paid a process start each (0.4-0.6 s CPU; a 1,700-file mirror spent minutes on
+    starts alone). --max-bytes is the per-file budget `get` applies. Prints one JSON line per name, in input order:
+    {"name", "bytes"} when written (atomically: temp file + rename), {"name", "error"} when not. rc 0 only when every
+    name was written, else 1; a bad block or failed read fails only its own name."""
+    from types import SimpleNamespace
+    from .store import DEFAULT_BUDGET
+    names = list(a.names)
+    try:
+        if "\0" in a.prefix or "\0" in a.dest:
+            raise ValueError("NUL in --prefix or --dest")
+        a.prefix.encode("utf-8")
+        if a.from_file:
+            # bytes, so a line that is not UTF-8 fails only its own name (a lone surrogate, refused by _bad_name)
+            src = getattr(sys.stdin, "buffer", sys.stdin) if a.from_file == "-" else open(a.from_file, "rb")
+            try:
+                names += [(l.decode("utf-8", "surrogateescape") if isinstance(l, bytes) else l).rstrip("\n")
+                          for l in src if l.strip()]
+            finally:
+                if a.from_file != "-":
+                    src.close()
+        dest = os.path.realpath(a.dest)
+        os.makedirs(dest, exist_ok=True)
+    except (OSError, ValueError) as ex:  # UnicodeError is a ValueError
+        print(f"get-many: {type(ex).__name__}: {ex}", file=sys.stderr)
+        return 2
+    names = list(dict.fromkeys(names))
+    budget = DEFAULT_BUDGET if a.max_bytes is None else a.max_bytes
+    sync = st.sync_if_stale()
+    status, todo = {}, []
+    for n in names:
+        why = _bad_name(n)
+        try:
+            e = None if why else st.locate(a.prefix + n)
+        except Exception as ex:
+            why = f"{type(ex).__name__}: {ex}"
+        if why:
+            status[n] = {"name": n, "error": why}
+        elif e is None:
+            status[n] = {"name": n, "error": "not found"}
+        elif budget >= 0 and e["size"] > budget:
+            status[n] = {"name": n, "error": f"{e['size']} bytes over budget {budget}"}
+        else:
+            todo.append((n, e))
+
+    def write(n, data):
+        full = os.path.join(dest, n)
+        parent = os.path.dirname(full)
+        real = os.path.realpath(parent)
+        if real != dest and not real.startswith(dest + os.sep):
+            raise ValueError("resolves outside --dest")
+        os.makedirs(parent, exist_ok=True)
+        if os.path.realpath(parent) != real:
+            raise ValueError("resolves outside --dest")
+        # a short private temp name: a 255-byte basename plus a suffix would pass NAME_MAX
+        fd, tmp = tempfile.mkstemp(prefix=".gm-", suffix=".tmp", dir=real)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, os.path.join(real, os.path.basename(full)))
+        except BaseException:
+            with contextlib.suppress(OSError):  # a failed cleanup must not hide why the write failed
+                os.unlink(tmp)
+            raise
+
+    def one(n, e):  # alone: the busy facts marker as `get` reads it, and the retry that isolates a failed batch
+        p = a.prefix + n
+        if p == "facts/_manifest.json" and sync and sync.get("behind"):
+            return _busy_marker(st, SimpleNamespace(path=p, head=None, tail=None, start=0, end=None, max_bytes=-1))
+        return st.read(p, max_bytes=-1)
+
+    chunk_cap = max(budget, 64 << 20)
+    i = 0
+    while i < len(todo):
+        j, size = i, 0
+        while j < len(todo) and (j == i or (j - i < 256 and size + todo[j][1]["size"] <= chunk_cap)):
+            size += todo[j][1]["size"]; j += 1
+        chunk, i = todo[i:j], j
+        try:
+            got = st.read_many([(e["path"], 0, None) for n, e in chunk if a.prefix + n != "facts/_manifest.json"],
+                               max_bytes=-1)
+            by = {k[0]: v for k, v in got.items()}
+        except Exception:
+            by = {}
+        for n, e in chunk:
+            try:
+                d = by[e["path"]] if e["path"] in by else one(n, e)
+                write(n, d)
+                status[n] = {"name": n, "bytes": len(d)}
+            except Exception as ex:
+                status[n] = {"name": n, "error": f"{type(ex).__name__}: {ex}"}
+    for n in names:
+        print(json.dumps(status[n]))
+    return 0 if all("bytes" in status[n] for n in names) else 1
 
 
 def _busy_marker(st, a):
@@ -145,6 +255,10 @@ def main(argv=None):
     p = sp.add_parser("get"); p.add_argument("path"); p.add_argument("--start", type=int, default=0)
     p.add_argument("--end", type=int); p.add_argument("--max-bytes", type=int)
     p.add_argument("--head", type=int); p.add_argument("--tail", type=int)
+    p = sp.add_parser("get-many", help="copy entries under --prefix to files under --dest in one process; one JSON line per name")
+    p.add_argument("names", nargs="*", help="names under --prefix (also --from)"); p.add_argument("--prefix", default="")
+    p.add_argument("--dest", required=True); p.add_argument("--max-bytes", type=int, help="per-file budget, as for get")
+    p.add_argument("--from", dest="from_file", help="file with one name per line ('-' = stdin)")
     p = sp.add_parser("verify"); p.add_argument("--deep", action="store_true")
     sp.add_parser("compact")
     p = sp.add_parser("rm", help="delete entries (tombstone + compact); dry run unless --apply; prints counts only")
@@ -271,6 +385,8 @@ def main(argv=None):
             else:
                 d = _get_bytes(st, a)
             sys.stdout.buffer.write(d)
+        elif a.cmd == "get-many":
+            return _get_many(st, a)
         elif a.cmd == "verify":
             r = st.verify(a.deep); out(r); return 0 if r["ok"] else 2
         elif a.cmd == "gc":
