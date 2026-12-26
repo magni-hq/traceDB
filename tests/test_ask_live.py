@@ -205,7 +205,7 @@ def test_local_governed_registry_skips_manifest_builder(tmp_path, monkeypatch):
     assert ask.live_summary(None)["registry"]["active"] == 0
     assert calls == []
     for bad in ('{', 'null', '[]', '{"rows":[1]}', '{"rows":[{}]}',
-                '{"rows":[{"lane":3}]}', '{"rows":[{"lane":"ok"},{"lane":""}]}', '{}', '{"rows": []}', '{"rows": [null]}', '{"rows": "bad"}'):
+                '{"rows":[{"lane":3}]}', '{"rows":[{"lane":"ok"},{"lane":""}]}', '{}', '{"rows": 1}', '{"rows": []}', '{"rows": [null]}', '{"rows": "bad"}'):
         registry.write_text(bad)
         assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
         assert calls.pop()[0] == "bash"
