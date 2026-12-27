@@ -365,7 +365,7 @@ def test_complete_page_matches_whole_terms_and_preserves_other_ranks():
     from unittest.mock import Mock
     names = ["ops/guide", "memory/history", "ops/alpha", "ops/four"]
     hits = [{"id": n, "readme": n + "/README.md"} for n in names]
-    keys = [(h["readme"], 0, 6000) for h in hits]
+    keys = [(h["readme"], 0, A.PAGE_READ) for h in hits]
     store = Mock()
     store.read_many.return_value = dict(zip(keys, [b"xALPHA beta.2", b"Alpha beta.2!", b"alpha BETA.2", b"alpha beta.2"]))
     run = lambda q: A.prefer_complete_page(store, hits, query=q)
@@ -478,3 +478,26 @@ def test_busy_queue_refuses_before_starting_work(server, monkeypatch):
     assert "out" in server.answer(request)
     assert lock.release.call_count == 2
     assert [call[1] for call in server.calls] == ["boom", "busy"]
+
+
+def test_page_excerpt():
+    prefix = b"x" * (A.PAGE_BUDGET - 6) + b"\n- abc"
+    item = prefix + b"def\n  quality failed"
+    assert A.page_excerpt(item + b"\n- next") == item.decode()
+    assert A.page_excerpt(item) == item.decode()
+    assert A.page_excerpt(prefix + b"x" * 1024) == prefix.decode()
+    assert A.page_excerpt(prefix.replace(b"-", b"x") + b"xyz").endswith("abc")
+
+
+def test_page_excerpt_preserves_rank():
+    from unittest.mock import Mock
+    hits = [{"id": "ops/" + n, "readme": n} for n in ("a", "b")]
+    prefix = b"x" * (A.PAGE_BUDGET - 6) + b"\n- abc"
+    store = Mock()
+    store.read_many.return_value = {("a", 0, A.PAGE_READ): prefix + b" xyz", ("b", 0, 7): b"abc xyz"}
+    assert A.prefer_complete_page(store, hits, "abc xyz")["id"] == "ops/b"
+    store.read_many.return_value = {("a", 0, A.PAGE_READ): prefix + b" xyz\n  note\n- more", ("b", 0, 1): b"x"}
+    assert A.prefer_complete_page(store, hits, "abc missing", fallback=True)["text"] == "x"
+    hits.reverse()
+    page = A.prefer_complete_page(store, hits, "abc missing", fallback=True)
+    assert page["text"] == prefix.decode() + " xyz\n  note"
