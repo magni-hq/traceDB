@@ -346,6 +346,15 @@ def _cmd_model(cmd: str) -> Optional[str]:
     return None
 
 
+def served_repo(model: Optional[str], cmd_model: Optional[str]) -> Optional[str]:
+    """The Hub repo the launch line served wins over a short label a record file gives ('var1', 'gemma', a bare
+    'gpt-oss-120b' when the line served an FP4 or another model's repo): only an Org/Name repo replaces, and only a
+    name without an org."""
+    if cmd_model and re.fullmatch(r"[^/\s]+/[^/\s]+", cmd_model) and not (model and "/" in model):
+        return cmd_model
+    return model
+
+
 def _cmd_ngpu(cmd: str) -> Optional[int]:
     tp = re.search(r"(?:--tensor-parallel-size|--tp-size|--tp|-tp)[= ]+(\d+)", cmd)
     dp = re.search(r"(?:--data-parallel-size|--dp-size|--dp|-dp)[= ]+(\d+)", cmd)
@@ -482,6 +491,7 @@ def summarize(run: str, files: dict[str, int], blobs: dict[str, bytes]) -> dict:
         or model_of((re.search(r"LLM engine \(v[^)]*\) with config: model='([^']+)'", server) or [None, None])[1]) \
         or model_of((re.search(r"llama_model_loader: - kv\s+\d+:\s+general\.name\s+str\s+= (.+)", alllog) or [None, None])[1]) \
         or model_from_path(run)
+    model = served_repo(model, _cmd_model(cmd))
     row["model"] = model
     row["model_key"] = model_key(model)
 

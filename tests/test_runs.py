@@ -133,6 +133,38 @@ def test_chip_and_model_parsing():
     assert runs.model_from_path("traces/l/20250101-llama3-8b-fp8-1x-h100") == "llama3-8b-fp8"
 
 
+@pytest.mark.parametrize("model,cmd_model,want", [
+    ("var1", "Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-1.5B-Instruct"),
+    ("gpt-oss-120b", "amd/gpt-oss-120b-w-mxfp4-a-fp8", "amd/gpt-oss-120b-w-mxfp4-a-fp8"),
+    (None, "Qwen/Qwen3-8B", "Qwen/Qwen3-8B"),
+    ("", "Qwen/Qwen3-8B", "Qwen/Qwen3-8B"),
+    ("acme/tiny-7b", "Qwen/Qwen3-8B", "acme/tiny-7b"),
+    ("var1", "tiny-7b", "var1"),
+    ("var1", None, "var1"),
+    ("var1", "", "var1"),
+    (None, None, None),
+    ("var1", "a/b/c", "var1"),
+    ("var1", "Qwen/Qwen 3", "var1"),
+    ("var1", "Qwen x/Qwen3", "var1"),
+    ("var1", " Qwen/Qwen3", "var1"),
+    ("var1", "Qwen/Qwen3\n", "var1"),
+    ("var1", "/Qwen3", "var1"),
+    ("var1", "Qwen/", "var1"),
+])
+def test_served_repo(model, cmd_model, want):
+    assert runs.served_repo(model, cmd_model) == want
+
+
+def test_launch_line_repo_beats_record_label():
+    blobs = {"record.json": json.dumps({"model": "var1", "chip": "h100"}),
+             "serve_cmd.txt": "vllm serve Qwen/Qwen2.5-1.5B-Instruct --max-model-len=4096"}
+    r = runs.summarize("lab/hw/tokj-h100-var1", {k: len(v) for k, v in blobs.items()}, {k: v.encode() for k, v in blobs.items()})
+    assert (r["model"], r["model_key"]) == ("Qwen/Qwen2.5-1.5B-Instruct", "qwen2.5-1.5b-instruct")
+    blobs["record.json"] = json.dumps({"model": "acme/var1", "chip": "h100"})
+    r = runs.summarize("lab/hw/tokj-h100-var1", {k: len(v) for k, v in blobs.items()}, {k: v.encode() for k, v in blobs.items()})
+    assert r["model"] == "acme/var1"
+
+
 def test_parquet_roundtrip(store, tmp_path):
     pq = pytest.importorskip("pyarrow.parquet")
     out = runs.write_parquet(runs.build(store, ["traces/"]), str(tmp_path / "o" / "runs.parquet"))
