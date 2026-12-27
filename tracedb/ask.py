@@ -468,11 +468,11 @@ def facts_claims(store, question: str) -> dict | None:
 def page_excerpt(raw):
     """Finish a Markdown bullet and its indented caveats only if the end fits."""
     prefix = raw[:PAGE_BUDGET]
-    if len(raw) > PAGE_BUDGET and re.search(rb"(?m)^ {0,3}[-*+] [^\n]*\Z", prefix):
-        end = re.search(rb"\r?\n(?![ \t])", raw[PAGE_BUDGET:])
-        if end and (end.end() + PAGE_BUDGET < len(raw) or len(raw) < PAGE_READ):
+    if raw[PAGE_BUDGET:] and re.search(rb"(?m)^ {0,3}[-*+] [^\n]*\Z", prefix):
+        end = re.search(rb"\r?\n(?=[^ \t])", raw[PAGE_BUDGET:])
+        if end:
             prefix = raw[:PAGE_BUDGET + end.start()]
-        elif not end and len(raw) < PAGE_READ:
+        elif len(raw) < PAGE_READ:
             prefix = raw
     return prefix.decode("utf8", "replace")
 

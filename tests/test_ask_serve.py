@@ -417,6 +417,7 @@ def test_complete_page_integration(monkeypatch):
     store.read_many.side_effect = OSError()
     assert A.ask(store, "first second")["page"]["text"] == "original"
     assert store.read_many.call_count == 2
+    store.read.assert_called_with("a", 0, 7024, max_bytes=-1)
 
 
 def test_complete_page_keeps_complete_leader_even_if_runner_up_has_better_slug():
@@ -501,3 +502,19 @@ def test_page_excerpt_preserves_rank():
     hits.reverse()
     page = A.prefer_complete_page(store, hits, "abc missing", fallback=True)
     assert page["text"] == prefix.decode() + " xyz\n  note"
+
+
+def test_page_excerpt_boundaries():
+    assert A.PAGE_READ == 7024
+    prefix = b"x" * 5996 + b"\n- x"
+    assert A.page_excerpt(prefix + b"y").endswith("xy")
+    assert A.page_excerpt(prefix + b"z"*1023 + b"\n") == prefix.decode()
+    assert A.page_excerpt(prefix + b"z"*1022 + b"\nq") == prefix.decode() + "z"*1022
+    assert A.page_excerpt(prefix + b"z"*1023) == prefix.decode() + "z"*1023
+    assert A.page_excerpt(prefix + b"z"*1024) == prefix.decode()
+    for size in (5999, 6000, 6001):
+        text = "é" + "x" * (size-2)
+        rendered = A.render(dict(question="why", query="why", page=dict(id="a", path="a", text=text), hits=[], timing={}))
+        notice = f"... (excerpt {size} B: tracedb get a)"
+        assert (notice in rendered) == (size >= 6000)
+        assert ("excerpt " in rendered) == (size >= 6000)
