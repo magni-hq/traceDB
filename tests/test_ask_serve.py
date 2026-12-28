@@ -533,3 +533,11 @@ def test_page_excerpt_bullet_spans():
         assert A.page_excerpt(item) == item.decode()
     prose = b"x" * 5980 + b"\n- a\nparagraph long enough\n  caveat"
     assert A.page_excerpt(prose) == prose[:6000].decode()
+
+
+def test_page_excerpt_cut_outside_item():
+    before = b"x" * 5999 + b"\n"
+    assert A.page_excerpt(before + b"- not started") == before.decode()
+    exact = b"x" * 5996 + b"\n- x"
+    assert A.page_excerpt(exact + b"\n") == exact.decode()
+    assert A.page_excerpt(exact + b"\r\n- next") == exact.decode()

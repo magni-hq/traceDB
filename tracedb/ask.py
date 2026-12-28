@@ -476,7 +476,6 @@ def page_excerpt(raw):
                 prefix = raw[:item.end()].removesuffix(b"\r")
             elif len(raw) < PAGE_READ:
                 prefix = raw
-            break
     return prefix.decode("utf8", "replace")
 
 
