@@ -518,3 +518,18 @@ def test_page_excerpt_boundaries():
         notice = f"... (excerpt {size} B: tracedb get a)"
         assert (notice in rendered) == (size >= 6000)
         assert ("excerpt " in rendered) == (size >= 6000)
+
+
+def test_page_excerpt_bullet_spans():
+    for n, body in [
+        (5980, b"\n- abc\n  quality failed warning"),
+        (5998, b"\n- important caveat\n  quality warning"),
+        (5988, b"\n- a\n    - subcut rest\n      detail"),
+        (5994, b"\n- abc\n  caveat"),
+        (5993, b"\n- abc\n  caveat"),
+    ]:
+        item = b"x" * n + body
+        assert A.page_excerpt(item + b"\n- next") == item.decode()
+        assert A.page_excerpt(item) == item.decode()
+    prose = b"x" * 5980 + b"\n- a\nparagraph long enough\n  caveat"
+    assert A.page_excerpt(prose) == prose[:6000].decode()

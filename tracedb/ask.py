@@ -468,12 +468,15 @@ def facts_claims(store, question: str) -> dict | None:
 def page_excerpt(raw):
     """Finish a Markdown bullet and its indented caveats only if the end fits."""
     prefix = raw[:PAGE_BUDGET]
-    if re.search(rb"(?m)^ {0,3}[-*+] [^\n]*\Z", prefix):
-        end = re.search(rb"\r?\n(?=[^ \t])", raw[PAGE_BUDGET:])
-        if end:
-            prefix = raw[:PAGE_BUDGET + end.start()]
-        elif len(raw) < PAGE_READ:
-            prefix = raw
+    # Match the whole item in the bounded read. The cut can land on the
+    # marker, an indented warning, or a nested list, even between lines.
+    for item in re.finditer(rb"(?m)^ {0,3}[-*+] [^\n]*(?:\n[ \t][^\n]*)*", raw):
+        if item.start() < PAGE_BUDGET < item.end():
+            if item.end() + 1 < len(raw):
+                prefix = raw[:item.end()].removesuffix(b"\r")
+            elif len(raw) < PAGE_READ:
+                prefix = raw
+            break
     return prefix.decode("utf8", "replace")
 
 
