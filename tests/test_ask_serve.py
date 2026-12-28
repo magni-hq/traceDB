@@ -419,6 +419,17 @@ def test_complete_page_integration(monkeypatch):
     assert store.read_many.call_count == 2
     store.read.assert_called_with("a", 0, 7024, max_bytes=-1)
 
+    # Same clipped caveat via the single read and via promotion.
+    item = b"first second ".ljust(5980, b"x") + b"\n- abc\n  quality failed warning"
+    raw = item + b"\n- next"
+    store.read.return_value = raw
+    assert A.ask(store, "first second")["page"]["text"] == item.decode()
+    store.read_many.side_effect = None
+    store.read_many.return_value = {("a", 0, 5): b"hello", ("b", 0, len(raw)): raw}
+    page = A.ask(store, "first second")["page"]
+    assert page["id"] == "memory/b"
+    assert page["text"] == item.decode()
+
 
 def test_complete_page_keeps_complete_leader_even_if_runner_up_has_better_slug():
     from unittest.mock import Mock
@@ -541,3 +552,15 @@ def test_page_excerpt_cut_outside_item():
     exact = b"x" * 5996 + b"\n- x"
     assert A.page_excerpt(exact + b"\n") == exact.decode()
     assert A.page_excerpt(exact + b"\r\n- next") == exact.decode()
+
+
+def test_page_excerpt_markers_and_read_limit():
+    for start in (b"+ ", b"* ", b"   - "):
+        item = start + b"x" * 5980 + b"\n\tquality failed warning"
+        assert A.page_excerpt(item + b"\nnext") == item.decode()
+        assert A.page_excerpt(item) == item.decode()
+    # No evidence of an end within the read. Keep the original byte budget
+    # rather than append a second incomplete fragment or issue another read.
+    for body in (b"\n-", b"\n- a\n    - s", b"\n- abc\n  quality fai"):
+        cut = b"x" * (6000 - len(body)) + body
+        assert A.page_excerpt(cut + b"z" * 1024) == cut.decode()
