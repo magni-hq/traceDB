@@ -365,7 +365,7 @@ def test_complete_page_matches_whole_terms_and_preserves_other_ranks():
     from unittest.mock import Mock
     names = ["ops/guide", "memory/history", "ops/alpha", "ops/four"]
     hits = [{"id": n, "readme": n + "/README.md"} for n in names]
-    keys = [(h["readme"], 0, 6000) for h in hits]
+    keys = [(h["readme"], 0, A.PAGE_READ) for h in hits]
     store = Mock()
     store.read_many.return_value = dict(zip(keys, [b"xALPHA beta.2", b"Alpha beta.2!", b"alpha BETA.2", b"alpha beta.2"]))
     run = lambda q: A.prefer_complete_page(store, hits, query=q)
@@ -417,6 +417,18 @@ def test_complete_page_integration(monkeypatch):
     store.read_many.side_effect = OSError()
     assert A.ask(store, "first second")["page"]["text"] == "original"
     assert store.read_many.call_count == 2
+    store.read.assert_called_with("a", 0, 7024, max_bytes=-1)
+
+    # Same clipped caveat via the single read and via promotion.
+    item = b"first second ".ljust(5980, b"x") + b"\n- abc\n  quality failed warning"
+    raw = item + b"\n- next"
+    store.read.return_value = raw
+    assert A.ask(store, "first second")["page"]["text"] == item.decode()
+    store.read_many.side_effect = None
+    store.read_many.return_value = {("a", 0, 5): b"hello", ("b", 0, len(raw)): raw}
+    page = A.ask(store, "first second")["page"]
+    assert page["id"] == "memory/b"
+    assert page["text"] == item.decode()
 
 
 def test_complete_page_keeps_complete_leader_even_if_runner_up_has_better_slug():
@@ -478,3 +490,100 @@ def test_busy_queue_refuses_before_starting_work(server, monkeypatch):
     assert "out" in server.answer(request)
     assert lock.release.call_count == 2
     assert [call[1] for call in server.calls] == ["boom", "busy"]
+
+
+def test_page_excerpt():
+    prefix = b"x" * (A.PAGE_BUDGET - 6) + b"\n- abc"
+    item = prefix + b"def\n  quality failed"
+    assert A.page_excerpt(item + b"\n- next") == item.decode()
+    assert A.page_excerpt(item) == item.decode()
+    assert A.page_excerpt(prefix + b"x" * 1024) == prefix.decode()
+    assert A.page_excerpt(prefix.replace(b"-", b"x") + b"xyz").endswith("abc")
+
+
+def test_page_excerpt_preserves_rank():
+    from unittest.mock import Mock
+    hits = [{"id": "ops/" + n, "readme": n} for n in ("a", "b")]
+    prefix = b"x" * (A.PAGE_BUDGET - 6) + b"\n- abc"
+    store = Mock()
+    store.read_many.return_value = {("a", 0, A.PAGE_READ): prefix + b" xyz", ("b", 0, 7): b"abc xyz"}
+    assert A.prefer_complete_page(store, hits, "abc xyz")["id"] == "ops/b"
+    store.read_many.return_value = {("a", 0, A.PAGE_READ): prefix + b" xyz\n  note\n- more", ("b", 0, 1): b"x"}
+    assert A.prefer_complete_page(store, hits, "abc missing", fallback=True)["text"] == "x"
+    hits.reverse()
+    page = A.prefer_complete_page(store, hits, "abc missing", fallback=True)
+    assert page["text"] == prefix.decode() + " xyz\n  note"
+
+
+def test_page_excerpt_boundaries():
+    assert A.PAGE_READ == 7024
+    prefix = b"x" * 5996 + b"\n- x"
+    assert A.page_excerpt(prefix + b"y").endswith("xy")
+    assert A.page_excerpt(prefix + b"z"*1023 + b"\n") == prefix.decode()
+    assert A.page_excerpt(prefix + b"z"*1022 + b"\nq") == prefix.decode() + "z"*1022
+    assert A.page_excerpt(prefix + b"z"*1023) == prefix.decode() + "z"*1023
+    assert A.page_excerpt(prefix + b"z"*1024) == prefix.decode()
+    for size in (5999, 6000, 6001):
+        text = "é" + "x" * (size-2)
+        rendered = A.render(dict(question="why", query="why", page=dict(id="a", path="a", text=text), hits=[], timing={}))
+        notice = f"... (excerpt {size} bytes)"
+        assert (notice in rendered) == (size >= 6000)
+        assert ("excerpt " in rendered) == (size >= 6000)
+
+
+def test_page_excerpt_bullet_spans():
+    for n, body in [
+        (5980, b"\n- abc\n  quality failed warning"),
+        (5998, b"\n- important caveat\n  quality warning"),
+        (5988, b"\n- a\n    - subcut rest\n      detail"),
+        (5994, b"\n- abc\n  caveat"),
+        (5993, b"\n- abc\n  caveat"),
+    ]:
+        item = b"x" * n + body
+        assert A.page_excerpt(item + b"\n- next") == item.decode()
+        assert A.page_excerpt(item) == item.decode()
+    prose = b"x" * 5980 + b"\n- a\nparagraph long enough\n  caveat"
+    assert A.page_excerpt(prose) == prose[:6000].decode()
+
+
+def test_page_excerpt_cut_outside_item():
+    before = b"x" * 5999 + b"\n"
+    assert A.page_excerpt(before + b"- not started") == before.decode()
+    exact = b"x" * 5996 + b"\n- x"
+    assert A.page_excerpt(exact + b"\n") == exact.decode()
+    assert A.page_excerpt(exact + b"\r\n- next") == exact.decode()
+
+
+def test_page_excerpt_markers_and_read_limit():
+    for start in (b"+ ", b"* ", b"   - "):
+        item = start + b"x" * 5980 + b"\n\tquality failed warning"
+        assert A.page_excerpt(item + b"\nnext") == item.decode()
+        assert A.page_excerpt(item) == item.decode()
+    # No evidence of an end within the read. Keep the original byte budget
+    # rather than append a second incomplete fragment or issue another read.
+    for body in (b"\n-", b"\n- a\n    - s", b"\n- abc\n  quality fai"):
+        cut = b"x" * (6000 - len(body)) + body
+        assert A.page_excerpt(cut + b"z" * 1024) == cut.decode()
+
+
+def test_page_excerpt_loose_items():
+    for newline in (b"\n", b"\r", b"\r\n"):
+        for marker in (b"- ", b"-\t", b"*\t", b"+\t"):
+            for gap in (b"", newline, newline + b" \t" + newline):
+                item = b"x" * 5980 + newline + marker + b"a" + newline + gap + b"  quality failed after blank"
+                assert A.page_excerpt(item + newline + b"- next") == item.decode()
+                assert A.page_excerpt(item) == item.decode()
+    for marker in (b"    - ", b"*", b"-", b"+"):
+        prose = b"x" * 5980 + b"\n" + marker + b"abc\n  quality failed warning"
+        assert A.page_excerpt(prose) == prose[:6000].decode()
+    # A truncated separator cannot prove that the continuation ended.
+    head = b"- " + b"x" * 6000
+    for tail in (b"\r\n", b"\n\n", b"\n  \n\t"):
+        clipped = head.ljust(A.PAGE_READ - len(tail), b"x") + tail
+        assert A.page_excerpt(clipped) == head[:6000].decode()
+
+
+def test_page_excerpt_initial_indent_is_not_a_list():
+    for start in (b"    - code", b"\t* code", b"   prose"):
+        raw = start.ljust(5995, b"x") + b"\n  unrelated continuation\nnext"
+        assert A.page_excerpt(raw) == raw[:6000].decode()
