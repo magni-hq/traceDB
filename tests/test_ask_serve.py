@@ -617,3 +617,20 @@ def test_page_excerpt_nested_and_block_boundaries():
     assert A.page_excerpt(raw) == raw.decode()
     exact = b"x"*5995 + b"\n- x\n"
     assert A.page_excerpt(exact + b"outside the budget") == exact.decode()
+
+
+def test_page_excerpt_ordered_marker_digit_bound():
+    for digits in (b"1", b"100", b"123456789"):
+        item = b"x"*5980 + b"\n" + digits + b". first item\n" + b" "*(len(digits)+2) + b"caveat words"
+        assert A.page_excerpt(item + b"\n" + digits + b". sibling") == item.decode()
+    raw = b"x"*5980 + b"\n1234567890. not a list item\n            continuation words"
+    assert A.page_excerpt(raw) == raw[:6000].decode()
+
+
+def test_page_excerpt_tab_indented_continuation():
+    # A tab reaches the content column of "- " and "1. " items, so the line continues the item.
+    for marker in (b"- ", b"1. "):
+        item = b"x"*5990 + b"\n" + marker + b"first item words\n\tcaveat after the budget"
+        assert A.page_excerpt(item + b"\n- sibling") == item.decode()
+        loose = b"x"*5980 + b"\n" + marker + b"first\n\n\tsecond paragraph crossing the budget"
+        assert A.page_excerpt(loose + b"\n- sibling") == loose.decode()
