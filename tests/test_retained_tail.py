@@ -99,3 +99,68 @@ def test_tail_writers_use_configured_limit(tmp_path, monkeypatch, writer):
             assert merge_deltas(st, work=work, jobs=1, small=2)["mode"] == "merged"
     finally:
         st.close()
+
+
+@pytest.mark.parametrize("original,partial", [(3, False), (4, True), (5, True)])
+def test_compact_two_full_tails(tmp_path, monkeypatch, original, partial):
+    """Keep a larger first fold intact while replacing and deleting its rows."""
+    monkeypatch.setenv("MERGE_RETAIN_TAIL", "1")
+    st, work = mk(tmp_path)
+    try:
+        build_index(st, st, jobs=1, work=work)
+
+        def write(values):
+            st.put([(f"repos/{k}.md", v.encode(), {}) for k, v in values.items()])
+            update_index(st, work=work, jobs=1, small=1)
+
+        write({str(i): f"original{i}" for i in range(original)})
+        write({"0": "replacement", "b": "discarded"})
+        st.delete(["repos/1.md", "repos/b.md"])
+        write({"c": "addedfirst", "d": "addedsecond"})
+        result = merge_deltas(st, work=work, jobs=1, small=1)
+        assert result["mode"] == ("merged-tail" if partial else "merged")
+        assert result["folded"] == (2 if partial else 3)
+        assert result["files"] == (3 if partial else original + 1)
+        assert result["gens_after"] == (3 if partial else 2)
+        write({"c": "nextversion"})
+        st.sync()
+        ix = IndexSet.open(st)
+        try:
+            for term in ("original0", "original1", "discarded", "addedfirst"):
+                assert not ix.search(term)
+            for term in ("replacement", "original2", "nextversion", "addedsecond"):
+                assert len(ix.search(term)) == 1
+        finally:
+            for conn, _ in ix._conns.values():
+                conn.close()
+    finally:
+        st.close()
+
+
+@pytest.mark.parametrize("retain,folded", [("0", 4), ("1", 2)])
+def test_tail_compaction_respects_all_first_shards(tmp_path, monkeypatch, retain, folded):
+    from inspect import getmodule
+    index = getmodule(merge_deltas)
+    monkeypatch.setattr(index, "SHARD_MIN", 1)
+    monkeypatch.setenv("MERGE_PARALLEL", "1")
+    st, work = mk(tmp_path)
+    try:
+        build_index(st, st, jobs=1, work=work)
+        for keys in ("abcd", "efgh"):
+            st.put([(f"repos/{k}.md", f"item{k}".encode(), {}) for k in keys])
+            update_index(st, work=work, jobs=1)
+        # Create the initial sharded fold without a retained tail.
+        monkeypatch.setenv("MERGE_RETAIN_TAIL", "0")
+        assert merge_deltas(st, work=work, small=1, jobs=2)["gens_after"] == 3
+        first = index._load_manifest(st)["gens"][1:]
+        for keys in ("ijk", "lmn"):
+            st.put([(f"repos/{k}.md", f"item{k}".encode(), {}) for k in keys])
+            update_index(st, work=work, jobs=1)
+        monkeypatch.setenv("MERGE_RETAIN_TAIL", retain)
+        result = merge_deltas(st, work=work, small=1, jobs=1)
+        assert result["folded"] == folded
+        if retain == "1":
+            assert index._load_manifest(st)["gens"][1:3] == first
+            assert result["files"] == 6
+    finally:
+        st.close()

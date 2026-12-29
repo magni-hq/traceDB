@@ -580,7 +580,8 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
     small > 0 (tiered): while the deltas after the first merged batch hold <= `small` files together, fold only those into one
     generation and keep all shards of the first fold: each cycle then re-indexes a few thousand files, not every delta file,
     and the index stays at base + the first fold + a tail. With MERGE_RETAIN_TAIL=1 keep one additional
-    oversized tail until the next tail exceeds the same limit. Each query then opens at most one extra generation.
+    oversized tail until the next tail exceeds the same limit. Fold these tails together if their combined size
+    does not exceed the first fold. Each query then opens at most one extra generation.
     Folding a tail is safe: its tombstones only hide older copies."""
     dest = dest or src
     src.sync()
@@ -602,6 +603,11 @@ def merge_deltas(src: Store, dest: Store | None = None, jobs: int = 2, work=None
             if len(tail) < 2:
                 return {"mode": "noop", "deltas": len(deltas)}
             start = nb + keep
+        elif keep > (first := _first_fold_size(deltas)):
+            # Two full tails need only one slot after compaction. Keep the
+            # first fold intact until rebuilding it at most doubles the work.
+            if sum(g["files"] for g in deltas[first:]) <= sum(g["files"] for g in deltas[:first]):
+                start = nb + first
     deltas = gens[start:]
     owner: dict = {}  # path -> index of the generation holding its live copy
     for i, g in enumerate(gens):
