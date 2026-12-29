@@ -1,0 +1,23 @@
+# Frozen page replay 2026-12-28 11:25 UTC. Private source text omitted.
+# Q11 source drift, original answer retained. No live timing or retrieval claim.
+question	before	after	before_bytes	after_bytes
+1	hit	hit	2409	2409
+2	hit	hit	4401	4401
+3	miss	hit	6000	6550
+4	miss	miss	6000	6000
+5	hit	hit	6000	6107
+6	hit	hit	2753	2753
+7	hit	hit	6000	6250
+8	partial	partial	2165	2165
+9	miss	miss	6000	6000
+10	hit	hit	6000	6000
+11	hit	hit	6000	6000
+12	hit	hit	6000	6000
+13	miss	miss	6000	6537
+14	hit	hit	2100	2100
+15	hit	hit	6000	6000
+16	hit	hit	1505	1505
+17	hit	hit	6000	6268
+18	hit	hit	5545	5545
+19	hit	hit	6000	6250
+20	hit	hit	2164	2164

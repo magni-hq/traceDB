@@ -27,6 +27,7 @@ ve re ll aren isn wasn weren didn haven hasn won wouldn couldn shouldn e.g eg i.
 CURATED = {"ops": 1.3, "memory": 1.5, "policy": 1.3, "skills": 1.2, "projects": 1.3}
 RRF_K = 10
 PAGE_BUDGET = 6000
+PAGE_READ = PAGE_BUDGET + 1024
 
 
 def content_words(question: str) -> list[str]:
@@ -464,33 +465,66 @@ def facts_claims(store, question: str) -> dict | None:
         return {"error": f"{type(e).__name__}: {e}"[:300]}
 
 
+def page_excerpt(raw):
+    """Finish the list item crossing the budget within the single bounded read."""
+    prefix = raw[:PAGE_BUDGET]
+    offset = end = 0
+    indent = None
+    blank = False
+    for line in raw.splitlines(keepends=True):
+        text = line.rstrip(b"\r\n")
+        if not text.strip(b" \t"):
+            blank = True
+        else:
+            marker = re.match(rb"(?:\xef\xbb\xbf)?( {0,3})(?:[-*+]|[0-9]{1,9}[.)])[ \t]", text)
+            # Nested markers belong to this item. A non-indented line can
+            # continue the paragraph lazily until a blank or block boundary.
+            if (indent is None or (marker and len(marker[1]) < indent)
+                    or (not text.startswith((b" ", b"\t"))
+                        and (blank or text.startswith((b"#", b"```", b">")) or offset >= PAGE_BUDGET))):
+                if offset >= PAGE_BUDGET:
+                    if end > PAGE_BUDGET:
+                        prefix = raw[:end]
+                    break
+                indent = marker.end() - marker.start(1) if marker else None
+            if indent is not None:
+                end = offset + len(text)
+            blank = False
+        offset += len(line)
+    else:
+        # At the read limit even trailing blank lines can hide a caveat.
+        if end > PAGE_BUDGET and len(raw) < PAGE_READ:
+            prefix = raw
+    return prefix.decode("utf8", "replace")
+
+
 def prefer_complete_page(store, ranked, query, *, fallback=False):
     """Promote a curated page only if its visible excerpt covers every substantial query word."""
     words = {w.lower() for w in query.split() if len(w) >= 3}
     pages = [c for c in ranked[:3] if c.get("readme") and c["id"].startswith(("ops/", "memory/"))]
     if len(words) < 2 or len(pages) < 2 or pages[0] is not ranked[0]:
         return None
-    requests = [(c["readme"], 0, PAGE_BUDGET) for c in pages]
+    requests = [(c["readme"], 0, PAGE_READ) for c in pages]
     # Each page has a single excerpt. The store clips the returned end
     # offset to EOF, so short pages have a different key from the request.
-    data = {path: raw.decode("utf8", "replace") for (path, _, _), raw in
+    data = {path: raw for (path, _, _), raw in
             store.read_many(requests, max_bytes=-1).items()}
     matches = []
     for c in pages:
-        text = data[c["readme"]]
+        text = data[c["readme"]][:PAGE_BUDGET].decode("utf8", "replace")
         if all(re.search(r"(?<![a-z0-9_])" + re.escape(w) + r"(?![a-z0-9_])", text.lower()) for w in words):
             matches.append((c, text))
     if not matches:
         if not fallback:
             return None
         leader = pages[0]
-        return {"id": leader["id"], "path": leader["readme"], "text": data[leader["readme"]]}
+        return {"id": leader["id"], "path": leader["readme"], "text": page_excerpt(data[leader["readme"]])}
     c, text = matches[0]
     if c is not ranked[0]:
         c, text = max(matches, key=lambda pair: len(words.intersection(pair[0]["id"].split("/")[-1].split("-"))))
         ranked.remove(c)
         ranked.insert(0, c)
-    return {"id": c["id"], "path": c["readme"], "text": text}
+    return {"id": c["id"], "path": c["readme"], "text": page_excerpt(data[c["readme"]])}
 
 
 def ask(store, question: str, limit: int = 8, page: bool = True, index_store=None) -> dict:
@@ -578,7 +612,7 @@ def ask(store, question: str, limit: int = 8, page: bool = True, index_store=Non
             if c.get("readme"):
                 try:
                     out["page"] = {"id": c["id"], "path": c["readme"],
-                                   "text": store.read(c["readme"], 0, PAGE_BUDGET, max_bytes=-1).decode("utf8", "replace")}
+                                   "text": page_excerpt(store.read(c["readme"], 0, PAGE_READ, max_bytes=-1))}
                 except Exception:
                     continue
                 break
@@ -679,8 +713,8 @@ def render(r: dict) -> str:
     p = r.get("page")
     if p:
         L += ["", f"## best page: {p['id']}   (tracedb get {p['path']})", "", p["text"].rstrip()]
-        if len(p["text"]) >= PAGE_BUDGET:
-            L.append(f"... (truncated at {PAGE_BUDGET} B: tracedb get {p['path']})")
+        if len(p["text"].encode()) >= PAGE_BUDGET:
+            L.append(f"... ({len(p['text'].encode())} bytes displayed. Use the get command above for the full page.)")
     n = r.get("numbers")
     if n:
         L += ["", "## numbers (facts/measurements; refine: tracedb facts \"<sql>\", tracedb facts --schema)"]
