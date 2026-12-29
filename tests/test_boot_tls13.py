@@ -89,6 +89,7 @@ def https(cert):
     yield start
     for s in servers:
         s.shutdown()
+        s.server_close()
 
 
 # static: what the scripts may still contain

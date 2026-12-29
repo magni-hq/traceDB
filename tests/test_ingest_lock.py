@@ -12,6 +12,9 @@ import time
 import unittest
 from pathlib import Path
 
+import pytest
+from test_redact import terms  # noqa: F401  (synthetic terms for the temporary main store)
+
 ROOT = Path(__file__).resolve().parents[1]
 PUT = [sys.executable, "-c", "import sys; from tracedb.cli import main; sys.exit(main(sys.argv[1:]))"]
 PKG = PUT[2].split("from ")[1].split(".")[0]   # the package name, read from PUT (keeps it in one line of this file)
@@ -19,6 +22,7 @@ HOLD_PY = ("import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR | o
            "print('held', flush=True); time.sleep(float(sys.argv[2]))")
 
 
+@pytest.mark.usefixtures("terms")
 class IngestLock(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp(prefix="tdb-lock."))

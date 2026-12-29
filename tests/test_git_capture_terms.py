@@ -94,3 +94,27 @@ def test_broken_term_config_captures_nothing(gc, tmp_path, monkeypatch):
     from tracedb import redact
     with pytest.raises(redact.RedactConfigError):
         run_capture(gc, tmp_path, repo_with(tmp_path, "message"))
+
+
+@pytest.mark.parametrize("where,seconds", [("none", 60), ("diff", 60), ("none", -1)])
+def test_scan_reaps_log_and_closes_pipe(gc, tmp_path, monkeypatch, where, seconds):
+    repo = repo_with(tmp_path, where)
+    original = subprocess.Popen
+    logs = []
+
+    def track(cmd, *args, **kwargs):
+        proc = original(cmd, *args, **kwargs)
+        if "log" in cmd:
+            logs.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", track)
+    hits = gc.scan_history(str(repo), seconds)
+    if seconds < 0:
+        assert hits == -1
+    elif where == "diff":
+        assert hits > 0
+    else:
+        assert hits == 0
+    log, = logs
+    assert log.returncode is not None and log.stdout.closed

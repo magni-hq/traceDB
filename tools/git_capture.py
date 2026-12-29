@@ -124,18 +124,17 @@ def scan_history(repo, secs):
         return hits
     # --text: files marked binary (.gitattributes or NUL bytes); --format=fuller: the committer too, not only the author;
     # --no-textconv/--no-ext-diff: raw bytes, whatever diff drivers the repo or host git config sets up
-    p = subprocess.Popen(["git", "-C", repo, "log", "--all", "-p", "--cc", "--text", "--format=fuller", "--no-textconv",
-                          "--no-ext-diff", "--no-color"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    t0 = time.time(); tail = b""
-    while True:
-        chunk = p.stdout.read(4 << 20)
-        if not chunk: break
-        hits += count(tail + chunk)
-        tail = chunk[-512:]
-        if time.time() - t0 > secs:
-            p.kill(); return -1
-        if hits: p.kill(); break
-    p.wait()
+    with subprocess.Popen(["git", "-C", repo, "log", "--all", "-p", "--cc", "--text", "--format=fuller", "--no-textconv",
+                            "--no-ext-diff", "--no-color"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+        t0 = time.time(); tail = b""
+        while True:
+            chunk = p.stdout.read(4 << 20)
+            if not chunk: break
+            hits += count(tail + chunk)
+            tail = chunk[-512:]
+            if time.time() - t0 > secs:
+                p.kill(); return -1
+            if hits: p.kill(); break
     return hits
 
 
