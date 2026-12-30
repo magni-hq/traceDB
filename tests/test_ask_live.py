@@ -174,6 +174,7 @@ def test_overlap_live_opt_in_and_error(monkeypatch):
 def test_local_registry_avoids_unused_manifest(tmp_path, monkeypatch):
     import json
     import subprocess
+    import sys
     import types
     monkeypatch.setattr(ask.os, "environ", {"HOME": str(tmp_path)})
     monkeypatch.setattr(ask, "LIVE_HOST", "ops")
@@ -207,26 +208,32 @@ def test_local_registry_avoids_unused_manifest(tmp_path, monkeypatch):
     assert out["registry"]["active"] == 1
     assert out["stallwatch"]["failed_units"] == ["b.service: failed", "org-sync status: already-sent"]
     assert all(out[key]["source"] == path for key, path in remaining.items())
-    for raw in ("{", "[]", "null", "{}", '{"rows":[]}', '{"rows":true}'):
+    deep = "[" * (sys.getrecursionlimit() + 50)
+    for raw in ("{", "[]", "null", "{}", '{"rows":[]}', '{"rows":true}', deep):
         registry.write_text(raw)
         assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
     registry.write_text(json.dumps({"rows": rows}))
-    watch.write_text("{")
-    assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
-    watch.write_text("[]")
-    assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
+    for raw in ("{", "[]", deep):
+        watch.write_text(raw)
+        assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
     registry.unlink()
     assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
-    assert len(calls) == 10
+    assert len(calls) == 12
 
 
 def test_empty_registry_still_reads_lane_snapshot(monkeypatch):
     monkeypatch.setattr(ask, "LIVE", {"lanes": "fallback"})
+    reads = []
 
     class Store:
         def read(self, path, **kwargs):
+            reads.append(path)
             return b'{"lanes":[]}'
 
-    for data in ({}, {"registry": []}, {"registry": {}}, {"registry": {"rows": []}}):
+    for data in ({}, {"registry": []}, {"registry": [], "stallwatch": {}}, {"registry": {}}, {"registry": {"rows": []}}):
         out = ask.live_summary(Store(), (data, "local"))
         assert out["lanes"]["source"] == "fallback"
+    assert len(reads) == 5
+    out = ask.live_summary(Store(), ({"registry": {"rows": [{"lane": "a", "status": "active"}]}}, "local"))
+    assert "lanes" not in out and out["registry"]["active"] == 1
+    assert len(reads) == 5

@@ -146,7 +146,7 @@ def _live_fetch() -> tuple[dict, str]:
                     watch = _j.load(stream)
                 if isinstance(watch, dict):
                     return {"registry": registry, "stallwatch": watch}, "local"
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
     sh = _live_sh(LIVE_HOST, LIVE_DIR)
     cmd = ["bash", "-c", sh] if here else \
