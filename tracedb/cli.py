@@ -283,6 +283,8 @@ def main(argv=None):
                    help="also search the index's cold prefixes (archives; default off, or env TRACEDB_SEARCH_COLD=1)")
     p = sp.add_parser("ask-serve", help="keep a warm process answering `tracedb ask` over a unix socket")
     p.add_argument("--sock", help="socket path (default $TRACEDB_ASK_SOCK or ~/.cache/tracedb/ask.sock)")
+    p.add_argument("--workers", type=int, default=None,
+                   help="concurrent ask store slots (default 4)")
     p = sp.add_parser("ask", help="answer a question in one call: ontology + full text in parallel, best page inline")
     p.add_argument("text", nargs="+"); p.add_argument("--limit", type=int, default=8)
     p.add_argument("--no-page", action="store_true", help="do not print the best page inline")
@@ -338,7 +340,7 @@ def main(argv=None):
             return 0
     if a.cmd == "ask-serve":
         from .serve import serve
-        return serve(a.store, a.sock)
+        return serve(a.store, a.sock, workers=a.workers)
     from .store import open_store, BudgetExceeded, NotFound  # after the fast paths: boto3 + the store cost ~0.5 s
     if a.cmd == "health":
         from .health import check

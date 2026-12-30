@@ -634,3 +634,187 @@ def test_page_excerpt_tab_indented_continuation():
         assert A.page_excerpt(item + b"\n- sibling") == item.decode()
         loose = b"x"*5980 + b"\n" + marker + b"first\n\n\tsecond paragraph crossing the budget"
         assert A.page_excerpt(loose + b"\n- sibling") == loose.decode()
+
+
+def test_multi_slot_runs_concurrent_asks_on_distinct_stores(sockdir, monkeypatch):
+    path = os.path.join(sockdir, "pool.sock")
+    monkeypatch.setattr(S, "sock_path", lambda: path)
+    mu = threading.Lock()
+    live = [0]
+    max_live = [0]
+    in_use = set()
+    store_overlap = []
+    seen_stores = set()
+
+    def slow(st, q, limit=8, page=True):
+        with mu:
+            live[0] += 1
+            max_live[0] = max(max_live[0], live[0])
+            if st in in_use:
+                store_overlap.append(st)
+            in_use.add(st)
+            seen_stores.add(st)
+        time.sleep(0.25)
+        with mu:
+            in_use.remove(st)
+            live[0] -= 1
+        return {"question": q, "query": q, "hits": [], "timing": {"total": 0.25}}
+
+    monkeypatch.setattr(A, "ask", slow)
+    with open(os.devnull, "w") as log:
+        srv = S.AskServer(path, "mem://s", "S0", log=log, stores=["S0", "S1"])
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        t.start()
+        outs = []
+        try:
+            t0 = time.monotonic()
+            ts = [threading.Thread(target=lambda i=i: outs.append(S.ask_via_server("mem://s", f"q{i}", 8, True, True)))
+                  for i in range(2)]
+            for x in ts:
+                x.start()
+            for x in ts:
+                x.join(10)
+            elapsed = time.monotonic() - t0
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    assert len(outs) == 2 and None not in outs
+    assert max_live[0] == 2 and store_overlap == [] and seen_stores == {"S0", "S1"}
+    assert elapsed < 0.45
+
+
+def test_multi_slot_returns_slot_on_error_and_times_out_when_full(sockdir, monkeypatch):
+    from io import StringIO
+    path = os.path.join(sockdir, "pool_busy.sock")
+    monkeypatch.setattr(S, "sock_path", lambda: path)
+    gate = threading.Event()
+    entered = threading.Barrier(2)
+
+    def fake_ask(st, q, limit=8, page=True):
+        if q == "boom":
+            raise RuntimeError("bad")
+        if q.startswith("hold"):
+            entered.wait(timeout=5)
+            gate.wait(timeout=5)
+        return {"question": q, "query": q, "hits": [], "timing": {"total": 0}}
+
+    monkeypatch.setattr(A, "ask", fake_ask)
+    log = StringIO()
+    srv = S.AskServer(path, "mem://s", "S0", log=log, stores=["S0", "S1"])
+    srv.queue_timeout = 0.2
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+    t.start()
+    try:
+        # Repeated exceptions must always return slots to the pool.
+        for _ in range(4):
+            assert S.ask_via_server("mem://s", "boom", 8, True, True) is None
+        holders = []
+        ts = [threading.Thread(target=lambda i=i: holders.append(S.ask_via_server("mem://s", f"hold{i}", 8, True, True)))
+              for i in range(2)]
+        for x in ts:
+            x.start()
+        # Wait until both slots are occupied, then verify a 3rd ask gets queue timeout.
+        deadline = time.monotonic() + 5
+        while srv._slots.qsize() > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert srv._slots.qsize() == 0
+        assert S.ask_via_server("mem://s", "overflow", 8, True, True) is None
+        assert "ask-serve: queue timeout\n" in log.getvalue()
+        gate.set()
+        for x in ts:
+            x.join(10)
+        assert len(holders) == 2 and None not in holders
+        assert S.ask_via_server("mem://s", "after", 8, True, True) is not None
+    finally:
+        gate.set()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_multi_slot_with_real_stores_in_shared_cache(tmp_path, sockdir, monkeypatch):
+    from importlib import import_module
+    store_mod = import_module(A.__package__ + ".store")
+    store_dir = str(tmp_path / "store")
+    cache_dir = str(tmp_path / "cache")
+    seed = store_mod.open_store(store_dir, cache_dir=cache_dir)
+    try:
+        seed.put([("ops/alpha/README.md", b"alpha beta shared pool test\n", {})])
+        seed.sync()
+    finally:
+        seed.close()
+    for name in ("facts_numbers", "facts_claims", "also", "_load_onto"):
+        monkeypatch.setattr(A, name, lambda *args: None)
+    monkeypatch.setattr(A, "_rank", lambda part, *args: ([{"id": "ops/alpha", "readme": "ops/alpha/README.md"}], part))
+    stores = [store_mod.open_store(store_dir, cache_dir=cache_dir) for _ in range(3)]
+    path = os.path.join(sockdir, "real.sock")
+    monkeypatch.setattr(S, "sock_path", lambda: path)
+    with open(os.devnull, "w") as log:
+        srv = S.AskServer(path, store_dir, stores[0], log=log, stores=stores)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        t.start()
+        outs = []
+        try:
+            ts = [threading.Thread(target=lambda i=i: outs.append(S.ask_via_server(store_dir, f"alpha {i}", 8, True, True)))
+                  for i in range(6)]
+            for x in ts:
+                x.start()
+            for x in ts:
+                x.join(15)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            for s in stores:
+                s.close()
+    assert len(outs) == 6 and None not in outs
+    for raw in outs:
+        r = json.loads(raw)
+        assert r["page"]["id"] == "ops/alpha"
+        assert "shared pool test" in r["page"]["text"]
+
+
+def test_cli_ask_serve_workers_flag_and_store_cleanup(sockdir, monkeypatch):
+    from importlib import import_module
+    cli = import_module(A.__package__ + ".cli")
+    store_mod = import_module(A.__package__ + ".store")
+    path = os.path.join(sockdir, "workers.sock")
+    monkeypatch.setattr(S, "sock_path", lambda: path)
+    monkeypatch.setattr(S, "_keep_onto", lambda *a, **k: None)
+    opened, closed, servers = [], [], []
+
+    class DummyStore:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def close(self):
+            closed.append(self.idx)
+
+    monkeypatch.setattr(store_mod, "open_store", lambda url: opened.append(DummyStore(len(opened))) or opened[-1])
+    monkeypatch.setattr(A, "_load_onto", lambda: None)
+    monkeypatch.setattr(A, "ask", lambda st, q, limit=8, page=True: {"question": q, "query": q, "hits": [],
+                                                                       "timing": {"total": 0}})
+
+    class Rec(S.AskServer):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            servers.append(self)
+
+    monkeypatch.setattr(S, "AskServer", Rec)
+    rc = []
+    t = threading.Thread(
+        target=lambda: rc.append(cli.main(["--store", "mem://s", "ask-serve", "--sock", path, "--workers", "3"])),
+        daemon=True,
+    )
+    t.start()
+    for _ in range(200):
+        if servers and os.path.exists(path):
+            break
+        time.sleep(0.05)
+    try:
+        assert servers and len(opened) == 3 and len(servers[0].stores) == 3
+        assert S.ask_via_server("mem://s", "gamma", 8, True, True) is not None
+    finally:
+        if servers:
+            servers[0].shutdown()
+        t.join(10)
+    assert rc == [0]
+    assert sorted(closed) == [0, 1, 2]
