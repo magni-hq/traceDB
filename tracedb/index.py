@@ -953,13 +953,14 @@ class IndexSet:
         return hits
 
     def search(self, text: str, prefix: str = "", limit: int = 10, paths_only: bool = False, snippets: bool = True,
-               per_file: int = 1, cold: bool | None = None) -> list[dict]:
+               per_file: int = 1, cold: bool | None = None, or_min: int | None = None) -> list[dict]:
         """limit <= 0 means MAX_LIMIT. per_file = max hits (distinct chunks) returned per file.
-        All terms are ANDed first; if that yields fewer than `limit` hits the same query ORed
-        fills the remainder (ranked after every AND hit).
+        All terms are ANDed first; if that yields fewer than `or_min` (default: `limit`) hits
+        the same query ORed fills the remainder up to `limit` (ranked after every AND hit).
         cold: also search the manifest's cold prefixes (default: env TRACEDB_SEARCH_COLD=1, or a prefix inside one)."""
         limit = MAX_LIMIT if limit <= 0 else min(limit, MAX_LIMIT)
         per_file = max(1, per_file)
+        or_cutoff = limit if or_min is None else min(max(or_min, 0), limit)
         if cold is None:
             cold = os.environ.get("TRACEDB_SEARCH_COLD") == "1"
         drop = self.cold_skipped(prefix, cold)
@@ -974,7 +975,9 @@ class IndexSet:
             if orq:
                 queries.append(orq)
         out, seen_chunk, per = [], set(), {}
-        for qq in queries:
+        for qi, qq in enumerate(queries):
+            if qi > 0 and len(out) >= or_cutoff:
+                break
             for sc, path, off, rl, note in self._collect(gens, qq, prefix, pool, drop):
                 if (path, off) in seen_chunk or per.get(path, 0) >= per_file:
                     continue

@@ -154,10 +154,12 @@ def test_first_extra_hit_and_search_options():
     rows[-1]["snippet"] = q
     ix.search.return_value = rows
     hits, _ = A._rank(q, None, ix, 2, {})
-    assert ix.search.call_args.kwargs == dict(limit=12, per_file=1, snippets=True)
+    assert ix.search.call_args.kwargs == dict(limit=12, per_file=1, snippets=True, or_min=2)
     assert [h["path"] for h in hits] == [rows[0]["path"], rows[-1]["path"]]
     rows[6]["snippet"] = "other"
     assert [h["path"] for h in A._rank(q, None, ix, 2, {})[0]] == [r["path"] for r in rows[:2]]
+    A._rank("worker throughput", None, ix, 2, {})
+    assert ix.search.call_args.kwargs == dict(limit=6, per_file=1, snippets=True, or_min=2)
 
 
 def test_deeper_hits_do_not_fill_unused_slots_or_add_duplicate_evidence():

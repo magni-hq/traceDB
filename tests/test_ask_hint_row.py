@@ -100,7 +100,7 @@ def test_rank_overlap_preserves_scores_and_timings(monkeypatch):
     class Index:
         def search(self, text, **options):
             assert text == "pelican"
-            assert options == dict(limit=15, per_file=1, snippets=True)
+            assert options == dict(limit=15, per_file=1, snippets=True, or_min=5)
             return [dict(path="forest/page", cmd="read", snippet="bird")]
 
     expected = ask._rank("pelican", Onto(), Index(), 5, {})

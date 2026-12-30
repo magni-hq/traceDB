@@ -318,7 +318,14 @@ def _rank(part: str, onto, ix, limit: int, timing: dict, pool=None) -> tuple[lis
         depth = limit * 3
         # Search deeper for cited quantities without adding unrelated text votes.
         budget = depth * 2 if _quantities(part) else depth
-        hits = ix.search(" ".join(text_terms(words, onto)), limit=budget, per_file=1, snippets=True) if ix else []
+        # Full-corpus OR fallback is only needed when AND misses the ask's result window.
+        hits = ix.search(
+            " ".join(text_terms(words, onto)),
+            limit=budget,
+            per_file=1,
+            snippets=True,
+            or_min=limit,
+        ) if ix else []
         extra = hits[depth:]
         if extra:
             hits = hits[:depth]

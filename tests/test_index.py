@@ -705,3 +705,42 @@ def test_catalog_digest_cover(tmp_path, monkeypatch, flag, indexed, cover):
     assert ("PRAGMA temp_store=MEMORY" in statements) is cover
     assert any("INDEXED BY entries_sha " in sql for sql in statements) is cover
     assert ("PRAGMA index_list(entries)" in statements) is (flag == "1")
+
+
+def test_search_or_min_controls_or_fallback(tmp_path):
+    st = open_store(str(tmp_path / "store"), cache_dir=str(tmp_path / "cache"))
+    line = lambda s: json.dumps({"role": "user", "content": s}).encode() + b"\n"
+    files = [(f"traces/both{i}.jsonl", line(f"zebra stripes detail {i}"), {}) for i in range(3)]
+    files += [(f"traces/only{i}.jsonl", line(f"zebra meadow detail {i}"), {}) for i in range(4)]
+    st.put(files)
+    build_index(st, st, jobs=1, work=str(tmp_path / "work"))
+    st.sync()
+    ix = IndexSet.open(st)
+    seen = []
+    real_collect = ix._collect
+
+    def spy_collect(gens, q, prefix, pool, drop=()):
+        seen.append(q)
+        return real_collect(gens, q, prefix, pool, drop)
+
+    ix._collect = spy_collect
+    # Default (or_min=None): falls back to OR to fill limit=6
+    r = ix.search("zebra stripes", limit=6, snippets=False)
+    assert len(r) == 6 and len(seen) == 2
+    # or_min=3 met by the 3 AND hits: skips the OR scan entirely
+    seen.clear()
+    r = ix.search("zebra stripes", limit=6, snippets=False, or_min=3)
+    assert len(r) == 3 and all("both" in h["path"] for h in r) and len(seen) == 1
+    # or_min=4 not met by 3 AND hits: still runs OR fallback up to limit=6
+    seen.clear()
+    r = ix.search("zebra stripes", limit=6, snippets=False, or_min=4)
+    assert len(r) == 6 and len(seen) == 2
+    # or_min=0 or negative disables OR even on zero AND hits
+    for cutoff in (0, -2):
+        seen.clear()
+        r = ix.search("zebra nonexistent", limit=6, snippets=False, or_min=cutoff)
+        assert r == [] and len(seen) == 1
+    # or_min above limit clamps to limit
+    seen.clear()
+    r = ix.search("zebra stripes", limit=3, snippets=False, or_min=99)
+    assert len(r) == 3 and len(seen) == 1
