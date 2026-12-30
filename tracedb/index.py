@@ -787,12 +787,14 @@ _DUP_ROWS_MULT = 50     # copies returned per generation per wanted hit (was 4)
 _BATCH = 500            # ids per IN (...) query
 
 
-def _q(text: str) -> str:
+def _q(text: str, exact: bool = False) -> str:
     if re.search(r'["*]|\b(AND|OR|NOT|NEAR)\b', text):
         return text
     ws = _terms(text)
     if not ws:
         return '""'
+    if exact:
+        return " ".join(f'"{w}"' for w in ws)
     return " ".join(f'"{w}"' for w in ws[:-1]) + (" " if len(ws) > 1 else "") + f'"{ws[-1]}"*'
 
 
@@ -802,11 +804,13 @@ def _or_noise(w: str) -> bool:
     return len(w) < 2 or (w.isdigit() and len(w) <= 3)
 
 
-def _or_q(text: str) -> str:
+def _or_q(text: str, exact: bool = False) -> str:
     """The OR fallback of an auto-built query, without noise tokens; '' when only noise is left (the AND query stands)."""
     ws = [w for w in _terms(text) if not _or_noise(w)]
     if len(ws) < 1:
         return ""
+    if exact:
+        return " OR ".join(f'"{w}"' for w in ws)
     return " OR ".join(f'"{w}"' for w in ws[:-1]) + (" OR " if len(ws) > 1 else "") + f'"{ws[-1]}"*'
 
 
@@ -952,6 +956,13 @@ class IndexSet:
         hits.sort(key=lambda h: h[0])
         return hits
 
+    def _collect_stage(self, gens, exact_q, prefix_q, prefix, pool, drop=()):
+        """Try exact FTS5 terms before trailing '*' prefix matching; fall back only when exact yields no hits."""
+        hits = self._collect(gens, exact_q, prefix, pool, drop)
+        if not hits and prefix_q and prefix_q != exact_q:
+            hits = self._collect(gens, prefix_q, prefix, pool, drop)
+        return hits
+
     def search(self, text: str, prefix: str = "", limit: int = 10, paths_only: bool = False, snippets: bool = True,
                per_file: int = 1, cold: bool | None = None) -> list[dict]:
         """limit <= 0 means MAX_LIMIT. per_file = max hits (distinct chunks) returned per file.
@@ -968,14 +979,14 @@ class IndexSet:
             return self._search_paths(text, prefix, limit, gens, drop)
         q = _q(text)
         pool = limit * per_file * _POOL_MULT
-        queries = [q]
+        queries = [(_q(text, exact=True), q if q is not text else "")]
         if q is not text and len(_terms(text)) > 1:  # auto-built AND query: OR version is the fallback/filler
             orq = _or_q(text)
             if orq:
-                queries.append(orq)
+                queries.append((_or_q(text, exact=True), orq))
         out, seen_chunk, per = [], set(), {}
-        for qq in queries:
-            for sc, path, off, rl, note in self._collect(gens, qq, prefix, pool, drop):
+        for exact_q, prefix_q in queries:
+            for sc, path, off, rl, note in self._collect_stage(gens, exact_q, prefix_q, prefix, pool, drop):
                 if (path, off) in seen_chunk or per.get(path, 0) >= per_file:
                     continue
                 seen_chunk.add((path, off)); per[path] = per.get(path, 0) + 1

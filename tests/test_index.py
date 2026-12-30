@@ -705,3 +705,79 @@ def test_catalog_digest_cover(tmp_path, monkeypatch, flag, indexed, cover):
     assert ("PRAGMA temp_store=MEMORY" in statements) is cover
     assert any("INDEXED BY entries_sha " in sql for sql in statements) is cover
     assert ("PRAGMA index_list(entries)" in statements) is (flag == "1")
+
+
+def test_search_exact_first_with_prefix_fallback(tmp_path, monkeypatch):
+    from inspect import getmodule
+    ixmod = getmodule(update_index)
+    assert ixmod._q("alpha beta") == '"alpha" "beta"*'
+    assert ixmod._q("alpha beta", exact=True) == '"alpha" "beta"'
+    assert ixmod._q('"alpha" "beta"*', exact=True) == '"alpha" "beta"*'
+    assert ixmod._or_q("alpha beta") == '"alpha" OR "beta"*'
+    assert ixmod._or_q("alpha beta", exact=True) == '"alpha" OR "beta"'
+
+    st = open_store(str(tmp_path / "store"), cache_dir=str(tmp_path / "cache"))
+    st.put([
+        ("docs/exact.md", b"alpha quant notes\n", {}),
+        ("docs/pref.md", b"alpha quantization guide\n", {}),
+        ("other/only_exact.md", b"zebra quant notes\n", {}),
+        ("sub/only_pref.md", b"zebra quantization guide\n", {}),
+    ])
+    build_index(st, st, jobs=1, work=str(tmp_path / "work"))
+    st.sync()
+    ix = IndexSet.open(st)
+
+    seen = []
+    orig_collect = ix._collect
+    def spy_collect(gens, q, prefix, pool, drop=()):
+        seen.append(q)
+        return orig_collect(gens, q, prefix, pool, drop)
+    monkeypatch.setattr(ix, "_collect", spy_collect)
+
+    # Exact AND hit skips trailing '*' prefix scan.
+    r = ix.search("alpha quant", limit=1, snippets=False)
+    assert [h["path"] for h in r] == ["docs/exact.md"]
+    assert seen == ['"alpha" "quant"']
+
+    # No exact AND hit falls back to trailing '*' prefix scan; OR stage fills remaining slots with exact OR first.
+    seen.clear()
+    r = ix.search("alpha quanti", limit=5, snippets=False)
+    assert [h["path"] for h in r] == ["docs/pref.md", "docs/exact.md"]
+    assert seen == ['"alpha" "quanti"', '"alpha" "quanti"*', '"alpha" OR "quanti"']
+
+    # Prefix filter eliminating the only exact hit still falls back to prefix scan.
+    seen.clear()
+    r = ix.search("zebra quant", prefix="sub/", limit=5, snippets=False)
+    assert [h["path"] for h in r] == ["sub/only_pref.md"]
+    assert seen == [
+        '"zebra" "quant"',
+        '"zebra" "quant"*',
+        '"zebra" OR "quant"',
+    ]
+
+    # Explicit FTS5 syntax runs once without auto exact/prefix fallback.
+    seen.clear()
+    r = ix.search('"alpha" "quant"*', limit=5, snippets=False)
+    assert {h["path"] for h in r} == {"docs/exact.md", "docs/pref.md"}
+    assert seen == ['"alpha" "quant"*']
+
+    # Multi-term OR fallback tries exact OR before prefix OR, falling back only on zero exact OR hits.
+    seen.clear()
+    r = ix.search("missingword quant", limit=5, snippets=False)
+    assert any(h["path"] == "docs/exact.md" for h in r)
+    assert seen == [
+        '"missingword" "quant"',
+        '"missingword" "quant"*',
+        '"missingword" OR "quant"',
+    ]
+
+    seen.clear()
+    r = ix.search("missingword quanti", limit=5, snippets=False)
+    assert {h["path"] for h in r} == {"docs/pref.md", "sub/only_pref.md"}
+    assert seen == [
+        '"missingword" "quanti"',
+        '"missingword" "quanti"*',
+        '"missingword" OR "quanti"',
+        '"missingword" OR "quanti"*',
+    ]
+
