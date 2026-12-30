@@ -174,7 +174,6 @@ def test_overlap_live_opt_in_and_error(monkeypatch):
 def test_local_registry_avoids_unused_manifest(tmp_path, monkeypatch):
     import json
     import subprocess
-    import sys
     import types
     monkeypatch.setattr(ask.os, "environ", {"HOME": str(tmp_path)})
     monkeypatch.setattr(ask, "LIVE_HOST", "ops")
@@ -208,7 +207,7 @@ def test_local_registry_avoids_unused_manifest(tmp_path, monkeypatch):
     assert out["registry"]["active"] == 1
     assert out["stallwatch"]["failed_units"] == ["b.service: failed", "org-sync status: already-sent"]
     assert all(out[key]["source"] == path for key, path in remaining.items())
-    deep = "[" * (sys.getrecursionlimit() + 50)
+    deep = "[" * 20000
     for raw in ("{", "[]", "null", "{}", '{"rows":[]}', '{"rows":true}', deep):
         registry.write_text(raw)
         assert ask._live_fetch() == ({"lanes": {"lanes": []}}, "local")
