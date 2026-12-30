@@ -755,11 +755,25 @@ def test_search_exact_first_with_prefix_fallback(tmp_path, monkeypatch):
         '"zebra" OR "quant"',
     ]
 
-    # Explicit FTS5 syntax runs once without auto exact/prefix fallback.
+    # Explicit FTS5 syntax (including zero-hit queries) and empty-term queries run once with no prefix fallback.
     seen.clear()
     r = ix.search('"alpha" "quant"*', limit=5, snippets=False)
     assert {h["path"] for h in r} == {"docs/exact.md", "docs/pref.md"}
     assert seen == ['"alpha" "quant"*']
+
+    seen.clear()
+    assert ix.search('"nomatch"*', limit=5, snippets=False) == []
+    assert seen == ['"nomatch"*']
+
+    seen.clear()
+    assert ix.search("---", limit=5, snippets=False) == []
+    assert seen == ['""']
+
+    # Direct _collect_stage check: empty prefix_q never triggers a second _collect on zero hits.
+    seen.clear()
+    gens = ix._gens_for("", False)
+    assert ix._collect_stage(gens, '"nomatch"', "", "", 10) == []
+    assert seen == ['"nomatch"']
 
     # Multi-term OR fallback tries exact OR before prefix OR, falling back only on zero exact OR hits.
     seen.clear()

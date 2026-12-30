@@ -959,7 +959,7 @@ class IndexSet:
     def _collect_stage(self, gens, exact_q, prefix_q, prefix, pool, drop=()):
         """Try exact FTS5 terms before trailing '*' prefix matching; fall back only when exact yields no hits."""
         hits = self._collect(gens, exact_q, prefix, pool, drop)
-        if not hits and prefix_q and prefix_q != exact_q:
+        if not hits and prefix_q:
             hits = self._collect(gens, prefix_q, prefix, pool, drop)
         return hits
 
@@ -978,8 +978,9 @@ class IndexSet:
         if paths_only:
             return self._search_paths(text, prefix, limit, gens, drop)
         q = _q(text)
+        eq = _q(text, exact=True)
         pool = limit * per_file * _POOL_MULT
-        queries = [(_q(text, exact=True), q if q is not text else "")]
+        queries = [(eq, "" if q == eq else q)]
         if q is not text and len(_terms(text)) > 1:  # auto-built AND query: OR version is the fallback/filler
             orq = _or_q(text)
             if orq:
