@@ -160,6 +160,15 @@ def test_first_extra_hit_and_search_options():
     assert [h["path"] for h in A._rank(q, None, ix, 2, {})[0]] == [r["path"] for r in rows[:2]]
     A._rank("worker throughput", None, ix, 2, {})
     assert ix.search.call_args.kwargs == dict(limit=6, per_file=1, snippets=True, or_min=2)
+    onto = type("Onto", (), {
+        "_inv": {"cat": ["a"], "dog": ["b"], "fox": ["c"], "owl": ["d"], "ram": ["e"]},
+        "nodes": {},
+        "find": staticmethod(lambda *a, **k: []),
+        "where": staticmethod(lambda *a, **k: []),
+    })()
+    A._rank("cat dog fox owl ram superlongunknown", onto, ix, 2, {})
+    assert ix.search.call_args.args == ("cat dog fox owl ram",)
+    assert ix.search.call_args.kwargs == dict(limit=6, per_file=1, snippets=True, or_min=2)
 
 
 def test_deeper_hits_do_not_fill_unused_slots_or_add_duplicate_evidence():

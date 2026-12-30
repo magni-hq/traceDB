@@ -727,10 +727,11 @@ def test_search_or_min_controls_or_fallback(tmp_path):
     # Default (or_min=None): falls back to OR to fill limit=6
     r = ix.search("zebra stripes", limit=6, snippets=False)
     assert len(r) == 6 and len(seen) == 2
-    # or_min=3 met by the 3 AND hits: skips the OR scan entirely
-    seen.clear()
-    r = ix.search("zebra stripes", limit=6, snippets=False, or_min=3)
-    assert len(r) == 3 and all("both" in h["path"] for h in r) and len(seen) == 1
+    # or_min=2 or 3 met by the 3 AND hits: skips the OR scan entirely
+    for cutoff in (2, 3):
+        seen.clear()
+        r = ix.search("zebra stripes", limit=6, snippets=False, or_min=cutoff)
+        assert len(r) == 3 and all("both" in h["path"] for h in r) and len(seen) == 1
     # or_min=4 not met by 3 AND hits: still runs OR fallback up to limit=6
     seen.clear()
     r = ix.search("zebra stripes", limit=6, snippets=False, or_min=4)
