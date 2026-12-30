@@ -10,12 +10,13 @@ setting) or fails, so the server only ever makes an ask faster. TRACEDB_ASK_SOCK
 changed on disk, so a supervisor (systemd Restart=always) brings up the new code.
 """
 from __future__ import annotations
-import json, os, socket, socketserver, sys, threading, time
+import json, os, queue, socket, socketserver, sys, threading, time
 
 MAX_REQ = 1 << 20
 # settings that change an answer: the client is served only when its values match the server's
 KEYS_PREFIX = ("TRACEDB_", "ONTOLAGNI_", "ONTOLOGY_")
 KEYS_SKIP = {"TRACEDB_ASK_HOST", "TRACEDB_ASK_SOCK", "TRACEDB_ASK_SOCK_TIMEOUT"}
+DEFAULT_WORKERS = 4
 
 
 def sock_path() -> str | None:
@@ -96,11 +97,22 @@ class _Handler(socketserver.StreamRequestHandler):
 
 class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    request_queue_size = 32
+    queue_timeout = 2.0
 
-    def __init__(self, path: str, store_url: str, st, log=sys.stderr, env: dict | None = None):
-        self.store_url, self.st, self.log = store_url, st, log
+    def __init__(self, path: str, store_url: str, st=None, log=sys.stderr, env: dict | None = None, stores=None):
+        pool = list(stores) if stores is not None else [st]
+        if not pool:
+            raise ValueError("AskServer requires at least one store")
+        self.store_url, self.st, self.log = store_url, pool[0], log
+        self.stores = pool
         self.settings, self.sig = (settings() if env is None else env), code_sig()
-        self.lock = threading.Lock()  # one ask at a time: the store's catalog and caches are shared
+        self.lock = threading.Lock()  # one ask at a time when serving from a single store
+        self._slots: queue.Queue | None = None
+        if len(pool) > 1:
+            self._slots = queue.Queue()
+            for s in pool:
+                self._slots.put(s)
         self.path = path
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.{os.getpid()}"
@@ -110,6 +122,17 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)  # atomic: a client never sees a missing socket while a new server takes over
         self.ino = os.stat(path).st_ino
+
+    def _checkout(self):
+        if not self._slots:
+            if not self.lock.acquire(timeout=self.queue_timeout):
+                return None
+            return self.st, self.lock.release
+        try:
+            st = self._slots.get(timeout=self.queue_timeout)
+        except queue.Empty:
+            return None
+        return st, lambda: self._slots.put(st)
 
     def answer(self, req: dict) -> dict:
         if req.get("store") != self.store_url:
@@ -123,13 +146,15 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         t = time.time()
         # A stalled query must not hold every client behind it. Refuse
         # before starting work so the existing local fallback runs once.
-        if not self.lock.acquire(timeout=2.0):
+        slot = self._checkout()
+        if not slot:
             print("ask-serve: queue timeout", file=self.log, flush=True)
             return {"error": "busy"}
+        st, release = slot
         try:
-            r = ask(self.st, str(req["text"]), int(req.get("limit", 8)), bool(req.get("page", True)))
+            r = ask(st, str(req["text"]), int(req.get("limit", 8)), bool(req.get("page", True)))
         finally:
-            self.lock.release()
+            release()
         print(f"ask-serve: {time.time() - t:.2f}s", file=self.log, flush=True)
         return {"out": json.dumps(r) if req.get("json") else render(r)}
 
@@ -155,24 +180,46 @@ def _keep_onto(A, every: float):
             print(f"ask-serve: ontology reload: {type(e).__name__}: {e}"[:300], file=sys.stderr, flush=True)
 
 
-def serve(store_url: str, path: str | None = None, warm: bool = True) -> int:
+def _worker_count(workers: int | None) -> int:
+    return DEFAULT_WORKERS if workers is None else max(1, int(workers))
+
+
+def _close_stores(stores) -> None:
+    for s in stores:
+        close = getattr(s, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+
+def serve(store_url: str, path: str | None = None, warm: bool = True, workers: int | None = None) -> int:
     from .store import open_store
     path = path or sock_path()
     if not path:
         print("ask-serve: TRACEDB_ASK_SOCK=0", file=sys.stderr)
         return 1
+    n = _worker_count(workers)
     env = settings()  # as a client sees them: before the defaults below
-    st = open_store(store_url)
+    stores = []
+    try:
+        for _ in range(n):
+            stores.append(open_store(store_url))
+    except Exception:
+        _close_stores(stores)
+        raise
     os.environ.setdefault("TRACEDB_SYNC_TTL", "0")
     from . import ask as A, index  # noqa: F401
     if warm:  # pay the first ask's loads before taking questions
         A._load_onto()
         threading.Thread(target=_keep_onto, args=(A, float(os.environ.get("TRACEDB_ASK_SERVE_ONTO_S", 15))),
                          daemon=True).start()
-    srv = AskServer(path, store_url, st, env=env)
-    print(f"ask-serve: listening on {path}", file=sys.stderr, flush=True)
+    srv = AskServer(path, store_url, env=env, stores=stores)
+    print(f"ask-serve: listening on {path} (workers={len(stores)})", file=sys.stderr, flush=True)
     try:
         srv.serve_forever(poll_interval=1.0)
     finally:
         srv.server_close()
+        _close_stores(stores)
     return 0
