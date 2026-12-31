@@ -239,6 +239,38 @@ def test_ontology_dir_relative_paths_and_none_vs_present_refuse(tmp_path, monkey
     assert "ONTOLAGNI_DIR" not in S.settings()
 
 
+def test_ontology_dir_precedence_matches_ask_onto_dir(tmp_path, monkeypatch):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "c").mkdir()
+    onto_a = _onto_dir(tmp_path / "a")
+    onto_b = _onto_dir(tmp_path / "b")
+    onto_c = _onto_dir(tmp_path / "c")
+    home = tmp_path / "home"
+    home.mkdir()
+    os.symlink(onto_c, home / "ontology")
+    monkeypatch.setenv("HOME", str(home))
+    # All three valid and distinct: ONTOLAGNI_DIR wins over ONTOLOGY_DIR and ~/ontology
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(onto_a))
+    monkeypatch.setenv("ONTOLOGY_DIR", str(onto_b))
+    assert S._effective_onto_dir() == os.path.realpath(str(onto_a)) == os.path.realpath(A._onto_dir())
+    assert S.settings()["ONTOLAGNI_DIR"] == os.path.realpath(str(onto_a))
+    # ONTOLAGNI_DIR unset, empty (even with cwd holding ontology.jsonl), or missing: ONTOLOGY_DIR wins over ~/ontology
+    monkeypatch.delenv("ONTOLAGNI_DIR")
+    assert S._effective_onto_dir() == os.path.realpath(str(onto_b)) == os.path.realpath(A._onto_dir())
+    assert S.settings()["ONTOLAGNI_DIR"] == os.path.realpath(str(onto_b))
+    monkeypatch.chdir(onto_a)
+    monkeypatch.setenv("ONTOLAGNI_DIR", "")
+    assert S._effective_onto_dir() == os.path.realpath(str(onto_b)) == os.path.realpath(A._onto_dir())
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(tmp_path / "missing"))
+    assert S._effective_onto_dir() == os.path.realpath(str(onto_b)) == os.path.realpath(A._onto_dir())
+    # Both env vars unset: ~/ontology wins
+    monkeypatch.delenv("ONTOLAGNI_DIR")
+    monkeypatch.delenv("ONTOLOGY_DIR")
+    assert S._effective_onto_dir() == os.path.realpath(str(onto_c)) == os.path.realpath(A._onto_dir())
+    assert S.settings()["ONTOLAGNI_DIR"] == os.path.realpath(str(onto_c))
+
+
 def test_ask_host_and_socket_never_refuse(sockdir, monkeypatch):
     path = os.path.join(sockdir, "ask.sock")
     monkeypatch.setenv("TRACEDB_ASK_SOCK", os.path.join(sockdir, "elsewhere.sock"))
