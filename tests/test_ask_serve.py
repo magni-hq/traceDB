@@ -936,3 +936,68 @@ def test_worker_count_and_close_stores_and_partial_open_cleanup(sockdir, monkeyp
     with pytest.raises(RuntimeError, match="open boom"):
         S.serve("mem://s", path=os.path.join(sockdir, "fail.sock"), warm=False, workers=3)
     assert closed_partial == [0, 1]
+
+
+def test_four_slot_pool_returns_distinct_slots_across_rounds(sockdir):
+    path = os.path.join(sockdir, "pool4.sock")
+    srv = S.AskServer(path, "mem://s", stores=["S0", "S1", "S2", "S3"])
+    try:
+        srv.queue_timeout = 0.01
+        assert srv._slots is not None and srv._slots.qsize() == 4
+        for _ in range(2):
+            checked = [srv._checkout() for _ in range(4)]
+            assert all(slot is not None for slot in checked)
+            assert [slot[0] for slot in checked] == ["S0", "S1", "S2", "S3"]
+            assert srv._checkout() is None
+            for _, release in checked:
+                release()
+    finally:
+        srv.server_close()
+
+
+def test_serve_closes_opened_stores_on_startup_failure(tmp_path, monkeypatch):
+    import sqlite3
+    from importlib import import_module
+    store_mod = import_module(A.__package__ + ".store")
+    store_dir = str(tmp_path / "store")
+    cache_dir = str(tmp_path / "cache")
+    opened = []
+    orig_open = store_mod.open_store
+
+    def tracking_open(url):
+        st = orig_open(url, cache_dir=cache_dir)
+        opened.append(st)
+        return st
+
+    monkeypatch.setattr(store_mod, "open_store", tracking_open)
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    try:
+        with pytest.raises(FileExistsError):
+            S.serve(store_dir, path=str(blocker / "ask.sock"), warm=False, workers=4)
+        assert len(opened) == 4
+        for st in opened:
+            with pytest.raises(sqlite3.ProgrammingError):
+                st.db.execute("SELECT 1")
+    finally:
+        for st in opened:
+            try:
+                st.close()
+            except Exception:
+                pass
+
+    # Warm-load failure before AskServer creation also closes all opened stores.
+    warm_opened, warm_closed = [], []
+
+    class TrackedStore:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def close(self):
+            warm_closed.append(self.idx)
+
+    monkeypatch.setattr(store_mod, "open_store", lambda url: warm_opened.append(TrackedStore(len(warm_opened))) or warm_opened[-1])
+    monkeypatch.setattr(A, "_load_onto", lambda: (_ for _ in ()).throw(RuntimeError("onto boom")))
+    with pytest.raises(RuntimeError, match="onto boom"):
+        S.serve("mem://s", path=str(tmp_path / "warm.sock"), warm=True, workers=4)
+    assert warm_closed == [0, 1, 2, 3]

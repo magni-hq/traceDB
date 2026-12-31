@@ -203,23 +203,22 @@ def serve(store_url: str, path: str | None = None, warm: bool = True, workers: i
     n = _worker_count(workers)
     env = settings()  # as a client sees them: before the defaults below
     stores = []
+    srv = None
     try:
         for _ in range(n):
             stores.append(open_store(store_url))
-    except Exception:
-        _close_stores(stores)
-        raise
-    os.environ.setdefault("TRACEDB_SYNC_TTL", "0")
-    from . import ask as A, index  # noqa: F401
-    if warm:  # pay the first ask's loads before taking questions
-        A._load_onto()
-        threading.Thread(target=_keep_onto, args=(A, float(os.environ.get("TRACEDB_ASK_SERVE_ONTO_S", 15))),
-                         daemon=True).start()
-    srv = AskServer(path, store_url, env=env, stores=stores)
-    print(f"ask-serve: listening on {path} (workers={len(stores)})", file=sys.stderr, flush=True)
-    try:
+        os.environ.setdefault("TRACEDB_SYNC_TTL", "0")
+        from . import ask as A, index  # noqa: F401
+        if warm:  # pay the first ask's loads before taking questions
+            A._load_onto()
+        srv = AskServer(path, store_url, env=env, stores=stores)
+        if warm:
+            threading.Thread(target=_keep_onto, args=(A, float(os.environ.get("TRACEDB_ASK_SERVE_ONTO_S", 15))),
+                             daemon=True).start()
+        print(f"ask-serve: listening on {path} (workers={len(stores)})", file=sys.stderr, flush=True)
         srv.serve_forever(poll_interval=1.0)
     finally:
-        srv.server_close()
+        if srv is not None:
+            srv.server_close()
         _close_stores(stores)
     return 0
