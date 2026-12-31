@@ -167,6 +167,70 @@ def test_ontology_settings_refuse_and_client_only_knobs_do_not(server, monkeypat
     assert server.calls == []
 
 
+def test_ontology_dir_aliases_and_symlinks_match_while_different_dirs_refuse(sockdir, tmp_path, monkeypatch):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "other").mkdir()
+    real = _onto_dir(tmp_path / "real")
+    other = _onto_dir(tmp_path / "other")
+    home = tmp_path / "home"
+    home.mkdir()
+    link = home / "ontology"
+    os.symlink(real, link)
+    path = os.path.join(sockdir, "ask.sock")
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(real))
+    monkeypatch.setenv("ONTOLOGY_DIR", str(real))
+    calls = []
+    monkeypatch.setattr(A, "ask", lambda st, q, limit=8, page=True: calls.append(q) or
+                        {"question": q, "query": q, "hits": [], "timing": {"total": 0}})
+    with open(os.devnull, "w") as log:
+        srv = S.AskServer(path, "mem://s", "STORE", log=log)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            # Symlinked ONTOLAGNI_DIR -> same real ontology: served
+            monkeypatch.setenv("ONTOLAGNI_DIR", str(link))
+            assert S.ask_via_server("mem://s", "sym", 8, True, True) is not None
+            # Trailing slash -> same real ontology: served
+            monkeypatch.setenv("ONTOLAGNI_DIR", str(real) + os.sep)
+            assert S.ask_via_server("mem://s", "slash", 8, True, True) is not None
+            # ONTOLAGNI_DIR unset, ONTOLOGY_DIR points to same ontology: served
+            monkeypatch.delenv("ONTOLAGNI_DIR")
+            assert S.ask_via_server("mem://s", "fallback-env", 8, True, True) is not None
+            # Both unset, ~/ontology symlink resolves to same ontology: served
+            monkeypatch.delenv("ONTOLOGY_DIR")
+            assert S.ask_via_server("mem://s", "fallback-home", 8, True, True) is not None
+            # Different real ontology directory: refused
+            monkeypatch.setenv("ONTOLAGNI_DIR", str(other))
+            assert S.ask_via_server("mem://s", "other", 8, True, True) is None
+            # No ontology available on client while server has one: refused
+            monkeypatch.setenv("ONTOLAGNI_DIR", str(tmp_path / "missing"))
+            monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+            assert S.ask_via_server("mem://s", "missing", 8, True, True) is None
+        finally:
+            srv.shutdown(); srv.server_close()
+            t.join(5)
+    assert calls == ["sym", "slash", "fallback-env", "fallback-home"]
+
+
+def test_ontology_dir_relative_paths_and_none_vs_present_refuse(tmp_path, monkeypatch):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    _onto_dir(tmp_path / "a")
+    _onto_dir(tmp_path / "b")
+    monkeypatch.delenv("ONTOLOGY_DIR", raising=False)
+    monkeypatch.setenv("ONTOLAGNI_DIR", "onto")
+    monkeypatch.chdir(tmp_path / "a")
+    sa = S.settings()
+    monkeypatch.chdir(tmp_path / "b")
+    sb = S.settings()
+    assert sa["ONTOLAGNI_DIR"] != sb["ONTOLAGNI_DIR"]
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(tmp_path / "missing"))
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    assert "ONTOLAGNI_DIR" not in S.settings()
+
+
 def test_ask_host_and_socket_never_refuse(sockdir, monkeypatch):
     path = os.path.join(sockdir, "ask.sock")
     monkeypatch.setenv("TRACEDB_ASK_SOCK", os.path.join(sockdir, "elsewhere.sock"))

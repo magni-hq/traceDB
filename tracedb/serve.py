@@ -16,6 +16,7 @@ MAX_REQ = 1 << 20
 # settings that change an answer: the client is served only when its values match the server's
 KEYS_PREFIX = ("TRACEDB_", "ONTOLAGNI_", "ONTOLOGY_")
 KEYS_SKIP = {"TRACEDB_ASK_HOST", "TRACEDB_ASK_SOCK", "TRACEDB_ASK_SOCK_TIMEOUT"}
+ONTO_DIR_KEYS = {"ONTOLAGNI_DIR", "ONTOLOGY_DIR"}
 
 
 def sock_path() -> str | None:
@@ -26,8 +27,21 @@ def sock_path() -> str | None:
     return p or os.path.join(root, "tracedb", "ask.sock")
 
 
+def _effective_onto_dir() -> str | None:
+    """Canonical ontology directory `ask._onto_dir()` will load, or None."""
+    for d in (os.environ.get("ONTOLAGNI_DIR"), os.environ.get("ONTOLOGY_DIR"), os.path.expanduser("~/ontology")):
+        if d and os.path.exists(os.path.join(d, "ontology.jsonl")):
+            return os.path.realpath(d)
+    return None
+
+
 def settings() -> dict:
-    return {k: v for k, v in os.environ.items() if k.startswith(KEYS_PREFIX) and k not in KEYS_SKIP}
+    out = {k: v for k, v in os.environ.items()
+           if k.startswith(KEYS_PREFIX) and k not in KEYS_SKIP and k not in ONTO_DIR_KEYS}
+    onto = _effective_onto_dir()
+    if onto is not None:
+        out["ONTOLAGNI_DIR"] = onto
+    return out
 
 
 def code_sig() -> tuple:
