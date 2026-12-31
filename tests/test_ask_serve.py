@@ -634,3 +634,125 @@ def test_page_excerpt_tab_indented_continuation():
         assert A.page_excerpt(item + b"\n- sibling") == item.decode()
         loose = b"x"*5980 + b"\n" + marker + b"first\n\n\tsecond paragraph crossing the budget"
         assert A.page_excerpt(loose + b"\n- sibling") == loose.decode()
+
+
+def test_non_ask_env_keys_never_refuse(server, monkeypatch):
+    non_ask = {
+        "ONTOLOGY_DESTS": "s3://bucket/onto",
+        "TRACEDB_INGEST_LOCK": "/tmp/ingest.lock",
+        "TRACEDB_INGEST_LOCK_WAIT": "60",
+        "TRACEDB_STORE": "mem://other-env-only",
+        "TRACEDB_ASK_SERVE_ONTO_S": "30",
+        "TRACEDB_REDACT_TERMS": "/tmp/terms.txt",
+        "TRACEDB_REDACT_TERMS_SHA": "deadbeef",
+        "TRACEDB_REDACT_PATTERNS": "/tmp/patterns.txt",
+        "TRACEDB_REDACT_ALIAS": "alias-",
+    }
+    for k, v in non_ask.items():
+        monkeypatch.setenv(k, v)
+        assert k not in S.settings()
+    assert S.ask_via_server("mem://s", "non-ask", 8, True, False) is not None
+    assert [c[1] for c in server.calls] == ["non-ask"]
+    monkeypatch.setenv("TRACEDB_ASK_FACTS", "0")
+    assert S.ask_via_server("mem://s", "refused", 8, True, False) is None
+    assert [c[1] for c in server.calls] == ["non-ask"]
+
+
+def test_ops_settings_canonicalized_across_env_and_file(sockdir, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("TRACEDB_ENV_FILE", raising=False)
+    monkeypatch.delenv("TRACEDB_OPS_HOST", raising=False)
+    monkeypatch.delenv("TRACEDB_OPS_LANES_DIR", raising=False)
+    env_file = tmp_path / ".config" / "tracedb" / "env"
+    env_file.parent.mkdir(parents=True)
+    env_file.write_text(
+        "TRACEDB_OPS_HOST=old-box\n"
+        "export   TRACEDB_OPS_HOST=\"box-a\"\n"
+        "TRACEDB_OPS_HOST\n"
+        "TRACEDB_OPS_LANES_DIR='~/lanes'\n",
+        encoding="utf-8",
+    )
+    # Server sourced the env file into its process environment.
+    monkeypatch.setenv("TRACEDB_OPS_HOST", "box-a")
+    monkeypatch.setenv("TRACEDB_OPS_LANES_DIR", "~/lanes")
+    server_env = S.settings()
+    assert server_env["TRACEDB_OPS_HOST"] == "box-a"
+    assert server_env["TRACEDB_OPS_LANES_DIR"] == "~/lanes"
+
+    path = os.path.join(sockdir, "ops.sock")
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", path)
+    calls = []
+    monkeypatch.setattr(A, "ask", lambda st, q, limit=8, page=True: (
+        calls.append(q) or {"question": q, "query": q, "hits": [], "timing": {"total": 0}}
+    ))
+    with open(os.devnull, "w") as log:
+        srv = S.AskServer(path, "mem://s", object(), log=log, env=server_env)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            # Client did not source the env file: values from ~/.config/tracedb/env match server.
+            monkeypatch.delenv("TRACEDB_OPS_HOST")
+            monkeypatch.delenv("TRACEDB_OPS_LANES_DIR")
+            assert S.ask_via_server("mem://s", "from-file", 8, True, False) is not None
+            # Custom TRACEDB_ENV_FILE with matching ops values is not falsely refused.
+            same_ef = tmp_path / "same.env"
+            same_ef.write_text("TRACEDB_OPS_HOST=box-a\nTRACEDB_OPS_LANES_DIR=~/lanes\n", encoding="utf-8")
+            monkeypatch.setenv("TRACEDB_ENV_FILE", str(same_ef))
+            assert "TRACEDB_ENV_FILE" not in S.settings()
+            assert S.ask_via_server("mem://s", "from-custom-file", 8, True, False) is not None
+            # Custom TRACEDB_ENV_FILE with different ops host still refuses.
+            diff_ef = tmp_path / "diff.env"
+            diff_ef.write_text("TRACEDB_OPS_HOST=box-b\nTRACEDB_OPS_LANES_DIR=~/lanes\n", encoding="utf-8")
+            monkeypatch.setenv("TRACEDB_ENV_FILE", str(diff_ef))
+            assert S.ask_via_server("mem://s", "from-diff-file", 8, True, False) is None
+            monkeypatch.delenv("TRACEDB_ENV_FILE")
+            # Leading/trailing whitespace matches ask._setting() normalization.
+            monkeypatch.setenv("TRACEDB_OPS_HOST", "  box-a  ")
+            assert S.ask_via_server("mem://s", "trimmed", 8, True, False) is not None
+            # Explicit empty env overrides env file and must refuse.
+            monkeypatch.setenv("TRACEDB_OPS_HOST", "")
+            assert "TRACEDB_OPS_HOST" not in S.settings()
+            assert S.ask_via_server("mem://s", "empty-override", 8, True, False) is None
+            # Different host must refuse.
+            monkeypatch.setenv("TRACEDB_OPS_HOST", "box-b")
+            assert S.ask_via_server("mem://s", "other-host", 8, True, False) is None
+        finally:
+            srv.shutdown()
+            t.join(2)
+            srv.server_close()
+    assert calls == ["from-file", "from-custom-file", "trimmed"]
+
+
+def test_ops_env_file_parsing_matches_ask_setting(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("TRACEDB_OPS_HOST", raising=False)
+    monkeypatch.delenv("TRACEDB_OPS_LANES_DIR", raising=False)
+    # Missing default env file returns no ops keys.
+    monkeypatch.delenv("TRACEDB_ENV_FILE", raising=False)
+    assert "TRACEDB_OPS_HOST" not in S.settings()
+    assert A._setting("TRACEDB_OPS_HOST") == ""
+
+    # Invalid UTF-8 env file degrades cleanly like ask._setting().
+    bad = tmp_path / "bad.env"
+    bad.write_bytes(b"\xff\xfeTRACEDB_OPS_HOST=x\n")
+    monkeypatch.setenv("TRACEDB_ENV_FILE", str(bad))
+    assert "TRACEDB_OPS_HOST" not in S.settings()
+    assert A._setting("TRACEDB_OPS_HOST") == ""
+
+    # Quote, whitespace, and '=' edge cases: empty "", len-1 ", one-sided quotes, _..._, value with =.
+    cases = [
+        ('TRACEDB_OPS_HOST=""\n', "", ""),
+        ('TRACEDB_OPS_HOST="\n', '"', ""),
+        ("TRACEDB_OPS_HOST='box\n", "'box", ""),
+        ("TRACEDB_OPS_HOST=box'\n", "box'", ""),
+        ("TRACEDB_OPS_HOST=_box_\n", "_box_", ""),
+        ('  export   TRACEDB_OPS_HOST=  "box-1"  \nTRACEDB_OPS_LANES_DIR=a=b\n', "box-1", "a=b"),
+        ("TRACEDB_OPS_HOST='box-2'\nexport TRACEDB_OPS_LANES_DIR=\"/dir/two\"\n", "box-2", "/dir/two"),
+    ]
+    ef = tmp_path / "custom.env"
+    monkeypatch.setenv("TRACEDB_ENV_FILE", str(ef))
+    for text, expected_host, expected_dir in cases:
+        ef.write_text(text, encoding="utf-8")
+        got = S.settings()
+        assert got.get("TRACEDB_OPS_HOST", "") == expected_host == A._setting("TRACEDB_OPS_HOST")
+        assert got.get("TRACEDB_OPS_LANES_DIR", "") == expected_dir == A._setting("TRACEDB_OPS_LANES_DIR")

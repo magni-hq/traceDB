@@ -15,7 +15,19 @@ import json, os, socket, socketserver, sys, threading, time
 MAX_REQ = 1 << 20
 # settings that change an answer: the client is served only when its values match the server's
 KEYS_PREFIX = ("TRACEDB_", "ONTOLAGNI_", "ONTOLOGY_")
-KEYS_SKIP = {"TRACEDB_ASK_HOST", "TRACEDB_ASK_SOCK", "TRACEDB_ASK_SOCK_TIMEOUT"}
+KEYS_SKIP = {
+    "TRACEDB_ASK_HOST",
+    "TRACEDB_ASK_SOCK",
+    "TRACEDB_ASK_SOCK_TIMEOUT",
+    "TRACEDB_ASK_SERVE_ONTO_S",
+    "TRACEDB_ENV_FILE",
+    "TRACEDB_INGEST_LOCK",
+    "TRACEDB_INGEST_LOCK_WAIT",
+    "TRACEDB_STORE",
+    "ONTOLOGY_DESTS",
+}
+KEYS_SKIP_PREFIX = ("TRACEDB_REDACT_",)
+CANON_KEYS = ("TRACEDB_OPS_HOST", "TRACEDB_OPS_LANES_DIR")
 
 
 def sock_path() -> str | None:
@@ -26,8 +38,43 @@ def sock_path() -> str | None:
     return p or os.path.join(root, "tracedb", "ask.sock")
 
 
+def _read_env_file() -> dict[str, str]:
+    f = os.environ.get("TRACEDB_ENV_FILE") or os.path.expanduser("~/.config/tracedb/env")
+    try:
+        with open(f, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {}
+    vals: dict[str, str] = {}
+    for line in lines:
+        s = line.lstrip().removeprefix("export ").lstrip()
+        k, eq, val = s.partition("=")
+        if eq:
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] in ("'", '"'):
+                val = val[1:-1]
+            vals[k] = val
+    return vals
+
+
 def settings() -> dict:
-    return {k: v for k, v in os.environ.items() if k.startswith(KEYS_PREFIX) and k not in KEYS_SKIP}
+    out = {
+        k: v
+        for k, v in os.environ.items()
+        if k.startswith(KEYS_PREFIX)
+        and k not in KEYS_SKIP
+        and not k.startswith(KEYS_SKIP_PREFIX)
+        and k not in CANON_KEYS
+    }
+    file_vals = _read_env_file()
+    for k in CANON_KEYS:
+        v = os.environ.get(k)
+        if v is None:
+            v = file_vals.get(k)
+        v = (v or "").strip()
+        if v:
+            out[k] = v
+    return out
 
 
 def code_sig() -> tuple:
