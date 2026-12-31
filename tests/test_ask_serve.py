@@ -217,17 +217,25 @@ def test_ontology_dir_aliases_and_symlinks_match_while_different_dirs_refuse(soc
 def test_ontology_dir_relative_paths_and_none_vs_present_refuse(tmp_path, monkeypatch):
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
-    _onto_dir(tmp_path / "a")
+    onto_a = _onto_dir(tmp_path / "a")
     _onto_dir(tmp_path / "b")
+    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
     monkeypatch.delenv("ONTOLOGY_DIR", raising=False)
     monkeypatch.setenv("ONTOLAGNI_DIR", "onto")
     monkeypatch.chdir(tmp_path / "a")
     sa = S.settings()
+    assert S._effective_onto_dir() == os.path.realpath(str(onto_a))
     monkeypatch.chdir(tmp_path / "b")
     sb = S.settings()
     assert sa["ONTOLAGNI_DIR"] != sb["ONTOLAGNI_DIR"]
+    # ONTOLOGY_DIR fallback works even when ONTOLAGNI_DIR is unset and ~/ontology is absent
+    monkeypatch.delenv("ONTOLAGNI_DIR")
+    monkeypatch.setenv("ONTOLOGY_DIR", str(onto_a))
+    assert S._effective_onto_dir() == os.path.realpath(str(onto_a))
+    assert S.settings()["ONTOLAGNI_DIR"] == os.path.realpath(str(onto_a))
+    monkeypatch.delenv("ONTOLOGY_DIR")
     monkeypatch.setenv("ONTOLAGNI_DIR", str(tmp_path / "missing"))
-    monkeypatch.setenv("HOME", str(tmp_path / "empty-home"))
+    assert S._effective_onto_dir() is None
     assert "ONTOLAGNI_DIR" not in S.settings()
 
 

@@ -39,7 +39,7 @@ def settings() -> dict:
     out = {k: v for k, v in os.environ.items()
            if k.startswith(KEYS_PREFIX) and k not in KEYS_SKIP and k not in ONTO_DIR_KEYS}
     onto = _effective_onto_dir()
-    if onto is not None:
+    if onto:
         out["ONTOLAGNI_DIR"] = onto
     return out
 
