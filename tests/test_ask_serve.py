@@ -271,6 +271,144 @@ def test_ontology_dir_precedence_matches_ask_onto_dir(tmp_path, monkeypatch):
     assert S.settings()["ONTOLAGNI_DIR"] == os.path.realpath(str(onto_c))
 
 
+def test_server_rechecks_ontology_alias_and_fallback_drift(tmp_path, sockdir, monkeypatch):
+    """Retargeting an alias, creating a higher-precedence dir after fallback, or removing it must refuse pinned clients."""
+    import types
+    from pathlib import Path
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    onto_a = _onto_dir(tmp_path / "a")
+    onto_b = _onto_dir(tmp_path / "b")
+    for p, tag in ((onto_a, "A"), (onto_b, "B")):
+        (p / "ontology.jsonl").write_text(json.dumps({"id": tag}) + "\n")
+        (p / "meta.json").write_text("{}\n")
+    # Make A and B share identical mtime/size to verify _onto_key distinguishes realpaths.
+    st_a = os.stat(onto_a / "ontology.jsonl")
+    for name in ("ontology.jsonl", "meta.json"):
+        os.utime(onto_b / name, ns=(st_a.st_atime_ns, st_a.st_mtime_ns))
+
+    seen_dirs = []
+
+    class FakeOnto:
+        def __init__(self, d):
+            seen_dirs.append(d)
+            row = json.loads((Path(d) / "ontology.jsonl").read_text())
+            self.nodes = {row["id"]: row}
+            self.df = {}
+
+        def find(self, *args, **kwargs):
+            return list(self.nodes.values())
+
+    fake_pkg = types.ModuleType("ontolagni")
+    fake_q = types.SimpleNamespace(Onto=FakeOnto, __file__=A.__file__)
+    monkeypatch.setitem(sys.modules, "ontolagni", fake_pkg)
+    monkeypatch.setitem(sys.modules, "ontolagni.query", fake_q)
+    monkeypatch.setattr(A, "also", lambda *a: None)
+    monkeypatch.setattr(A, "facts_numbers", lambda *a: None)
+    monkeypatch.setattr(A, "facts_claims", lambda *a: None)
+    monkeypatch.setattr(A, "_ONTO", {})
+
+    def _ask_as(pinned_dir):
+        req_settings = {k: v for k, v in S.settings().items() if k != "ONTOLAGNI_DIR"}
+        if pinned_dir is not None:
+            req_settings["ONTOLAGNI_DIR"] = os.path.realpath(str(pinned_dir))
+        req = {"store": "mem://s", "text": "q", "limit": 8, "page": True, "json": True, "settings": req_settings}
+        return srv.answer(req)
+
+    # 1. Symlink alias A -> B, then removed (and fallback also removed -> None)
+    alias = tmp_path / "active"
+    os.symlink(onto_a, alias)
+    home = tmp_path / "empty_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(alias))
+    monkeypatch.setenv("ONTOLOGY_DIR", str(onto_a))
+    assert A._onto_key(str(alias)) == A._onto_key(str(onto_a)) != A._onto_key(str(onto_b))
+
+    path = os.path.join(sockdir, "alias.sock")
+    log_path = os.path.join(sockdir, "alias.log")
+    with open(log_path, "w+") as log:
+        srv = S.AskServer(path, "mem://s", None, log=log)
+        try:
+            r1 = _ask_as(onto_a)
+            assert json.loads(r1["out"])["hits"][0]["id"] == "A"
+            assert seen_dirs[-1] == os.path.realpath(str(onto_a))
+            assert not hasattr(A._ONTO_EXPECT, "expected")
+
+            # Atomically retarget alias -> B: client pinned to A must be refused; client pinned to B gets B.
+            nxt = tmp_path / "active_next"
+            os.symlink(onto_b, nxt)
+            os.replace(nxt, alias)
+            r_refused = _ask_as(onto_a)
+            assert r_refused == {"error": "settings differ"}
+            r_b = _ask_as(onto_b)
+            assert json.loads(r_b["out"])["hits"][0]["id"] == "B"
+            assert seen_dirs[-1] == os.path.realpath(str(onto_b))
+
+            # Remove alias and fallback ontology.jsonl: effective onto becomes None; client pinned to B is refused.
+            os.unlink(alias)
+            (onto_a / "ontology.jsonl").unlink()
+            assert _ask_as(onto_b) == {"error": "settings differ"}
+            assert "out" in _ask_as(None)
+        finally:
+            srv.server_close()
+    assert "settings differ: ONTOLAGNI_DIR" in Path(log_path).read_text()
+
+    # 2. Fallback: ONTOLAGNI_DIR absent at startup (uses ONTOLOGY_DIR=A), then ONTOLAGNI_DIR appears pointing to B.
+    (onto_a / "ontology.jsonl").write_text(json.dumps({"id": "A"}) + "\n")
+    fallback_alias = tmp_path / "late_primary"
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(fallback_alias))
+    monkeypatch.setenv("ONTOLOGY_DIR", str(onto_a))
+    path2 = os.path.join(sockdir, "fallback.sock")
+    with open(os.devnull, "w") as log:
+        srv = S.AskServer(path2, "mem://s", None, log=log)
+        try:
+            assert json.loads(_ask_as(onto_a)["out"])["hits"][0]["id"] == "A"
+            os.symlink(onto_b, fallback_alias)
+            assert _ask_as(onto_a) == {"error": "settings differ"}
+            assert json.loads(_ask_as(onto_b)["out"])["hits"][0]["id"] == "B"
+        finally:
+            srv.server_close()
+
+
+def test_server_refuses_toctou_onto_drift_during_ask(tmp_path, sockdir, monkeypatch):
+    """If the effective ontology dir drifts between admission and _load_onto(), AskServer refuses and cleans up."""
+    from pathlib import Path
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    onto_a = _onto_dir(tmp_path / "a")
+    onto_b = _onto_dir(tmp_path / "b")
+    alias = tmp_path / "active"
+    os.symlink(onto_a, alias)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ONTOLAGNI_DIR", "active")
+    monkeypatch.delenv("ONTOLOGY_DIR", raising=False)
+    assert S._onto_candidates()[0] == os.path.abspath(str(alias))
+
+    def ask_with_midflight_retarget(st, q, limit=8, page=True):
+        nxt = tmp_path / "swap"
+        os.symlink(onto_b, nxt)
+        os.replace(nxt, alias)
+        A._load_onto()
+        raise AssertionError("should have raised OntoDirDrift")
+
+    monkeypatch.setattr(A, "ask", ask_with_midflight_retarget)
+    path = os.path.join(sockdir, "toctou.sock")
+    log_path = os.path.join(sockdir, "toctou.log")
+    with open(log_path, "w+") as log:
+        srv = S.AskServer(path, "mem://s", None, log=log)
+        try:
+            req_settings = {**S.settings(), "ONTOLAGNI_DIR": os.path.realpath(str(onto_a))}
+            req = {"store": "mem://s", "text": "q", "limit": 8, "page": True, "json": True,
+                   "settings": req_settings}
+            assert srv.answer(req) == {"error": "settings differ"}
+            assert not hasattr(A._ONTO_EXPECT, "expected")
+        finally:
+            srv.server_close()
+    assert "settings differ: ONTOLAGNI_DIR" in Path(log_path).read_text()
+
+
 def test_ask_host_and_socket_never_refuse(sockdir, monkeypatch):
     path = os.path.join(sockdir, "ask.sock")
     monkeypatch.setenv("TRACEDB_ASK_SOCK", os.path.join(sockdir, "elsewhere.sock"))

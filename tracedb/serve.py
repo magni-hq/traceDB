@@ -27,10 +27,17 @@ def sock_path() -> str | None:
     return p or os.path.join(root, "tracedb", "ask.sock")
 
 
-def _effective_onto_dir() -> str | None:
+def _onto_candidates() -> tuple[str, ...]:
+    """Candidate ontology paths in `ask._onto_dir()` precedence order, anchored without resolving symlinks."""
+    return tuple(os.path.abspath(d) for d in
+                 (os.environ.get("ONTOLAGNI_DIR"), os.environ.get("ONTOLOGY_DIR"), os.path.expanduser("~/ontology"))
+                 if d)
+
+
+def _effective_onto_dir(candidates: tuple[str, ...] | None = None) -> str | None:
     """Canonical ontology directory `ask._onto_dir()` will load, or None."""
-    for d in (os.environ.get("ONTOLAGNI_DIR"), os.environ.get("ONTOLOGY_DIR"), os.path.expanduser("~/ontology")):
-        if d and os.path.exists(os.path.join(d, "ontology.jsonl")):
+    for d in (_onto_candidates() if candidates is None else candidates):
+        if os.path.exists(os.path.join(d, "ontology.jsonl")):
             return os.path.realpath(d)
     return None
 
@@ -114,6 +121,7 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     def __init__(self, path: str, store_url: str, st, log=sys.stderr, env: dict | None = None):
         self.store_url, self.st, self.log = store_url, st, log
         self.settings, self.sig = (settings() if env is None else env), code_sig()
+        self._onto_candidates = _onto_candidates() if env is None else None
         self.lock = threading.Lock()  # one ask at a time: the store's catalog and caches are shared
         self.path = path
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -125,15 +133,30 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         os.replace(tmp, path)  # atomic: a client never sees a missing socket while a new server takes over
         self.ino = os.stat(path).st_ino
 
+    def _current_settings(self) -> dict:
+        if self._onto_candidates is None:
+            return self.settings
+        s = dict(self.settings)
+        onto = _effective_onto_dir(self._onto_candidates)
+        if onto:
+            s["ONTOLAGNI_DIR"] = onto
+        else:
+            s.pop("ONTOLAGNI_DIR", None)
+        return s
+
+    def _refuse_settings(self, req_settings, cur: dict) -> dict:
+        diff = sorted(k for k in set(req_settings or {}) | set(cur)
+                      if (req_settings or {}).get(k) != cur.get(k))
+        print(f"ask-serve: refused, settings differ: {', '.join(diff)}", file=self.log, flush=True)
+        return {"error": "settings differ"}
+
     def answer(self, req: dict) -> dict:
         if req.get("store") != self.store_url:
             return {"error": "another store"}
-        if req.get("settings") != self.settings:
-            diff = sorted(k for k in set(req.get("settings") or {}) | set(self.settings)
-                          if (req.get("settings") or {}).get(k) != self.settings.get(k))
-            print(f"ask-serve: refused, settings differ: {', '.join(diff)}", file=self.log, flush=True)
-            return {"error": "settings differ"}
-        from .ask import ask, render
+        cur = self._current_settings()
+        if req.get("settings") != cur:
+            return self._refuse_settings(req.get("settings"), cur)
+        from . import ask as A
         t = time.time()
         # A stalled query must not hold every client behind it. Refuse
         # before starting work so the existing local fallback runs once.
@@ -141,11 +164,21 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             print("ask-serve: queue timeout", file=self.log, flush=True)
             return {"error": "busy"}
         try:
-            r = ask(self.st, str(req["text"]), int(req.get("limit", 8)), bool(req.get("page", True)))
+            cur = self._current_settings()
+            if req.get("settings") != cur:
+                return self._refuse_settings(req.get("settings"), cur)
+            A._ONTO_EXPECT.expected = cur.get("ONTOLAGNI_DIR")
+            try:
+                r = A.ask(self.st, str(req["text"]), int(req.get("limit", 8)), bool(req.get("page", True)))
+            except A.OntoDirDrift:
+                print("ask-serve: refused, settings differ: ONTOLAGNI_DIR", file=self.log, flush=True)
+                return {"error": "settings differ"}
+            finally:
+                del A._ONTO_EXPECT.expected
         finally:
             self.lock.release()
         print(f"ask-serve: {time.time() - t:.2f}s", file=self.log, flush=True)
-        return {"out": json.dumps(r) if req.get("json") else render(r)}
+        return {"out": json.dumps(r) if req.get("json") else A.render(r)}
 
     def code_changed(self) -> bool:
         return code_sig() != self.sig

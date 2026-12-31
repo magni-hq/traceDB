@@ -258,30 +258,38 @@ def _onto_dir() -> str | None:
 
 _ONTO: dict = {}  # a long-lived process (tracedb ask-serve) keeps the loaded ontology: {"key": ..., "onto": ...}
 _ONTO_LOCK = threading.Lock()
+_ONTO_EXPECT = threading.local()  # AskServer pins .expected (canonical realpath or None) across ask()
+
+
+class OntoDirDrift(RuntimeError):
+    """The effective ontology directory changed between server admission and load."""
 
 
 def _onto_key(d: str):
     """What a loaded ontology depends on: the files' size+mtime (ontology-sync rewrites them every ~5 min)."""
     try:
-        return (os.path.abspath(d),) + tuple((s.st_size, s.st_mtime_ns) for s in
-                                             (os.stat(os.path.join(d, f)) for f in ("ontology.jsonl", "meta.json")))
+        return (os.path.realpath(d),) + tuple((s.st_size, s.st_mtime_ns) for s in
+                                              (os.stat(os.path.join(d, f)) for f in ("ontology.jsonl", "meta.json")))
     except OSError:
         return None
 
 
 def _load_onto():
     d = _onto_dir()
-    if not d:
+    real = os.path.realpath(d) if d else None
+    if hasattr(_ONTO_EXPECT, "expected") and real != _ONTO_EXPECT.expected:
+        raise OntoDirDrift(f"expected {_ONTO_EXPECT.expected!r}, got {real!r}")
+    if not real:
         return None
     try:
         from ontolagni.query import Onto
     except ImportError:
         return None
-    key = _onto_key(d)
+    key = _onto_key(real)
     with _ONTO_LOCK:  # one load at a time; a repeat ask in the same process reuses it until the files change
         if key is not None and _ONTO.get("key") == key:
             return _ONTO["onto"]
-        onto = Onto(d)
+        onto = Onto(real)
         if key is not None:
             _ONTO.update(key=key, onto=onto)
         return onto
