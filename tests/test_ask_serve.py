@@ -1001,3 +1001,66 @@ def test_serve_closes_opened_stores_on_startup_failure(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="onto boom"):
         S.serve("mem://s", path=str(tmp_path / "warm.sock"), warm=True, workers=4)
     assert warm_closed == [0, 1, 2, 3]
+
+
+def test_serve_warm_starts_keep_onto_after_bind_and_cold_skips_it(sockdir, monkeypatch):
+    from importlib import import_module
+    store_mod = import_module(A.__package__ + ".store")
+    monkeypatch.setenv("TRACEDB_SYNC_TTL", "x")
+    monkeypatch.delenv("TRACEDB_SYNC_TTL")
+    monkeypatch.delenv("TRACEDB_ASK_SERVE_ONTO_S", raising=False)
+    monkeypatch.setattr(store_mod, "open_store", lambda url: types.SimpleNamespace(close=lambda: None))
+
+    events = []
+    started = []
+
+    class FakeThread:
+        def __init__(self, *, target, args=(), daemon=None):
+            self.target, self.args, self.daemon = target, args, daemon
+
+        def start(self):
+            events.append("keep_onto_start")
+            started.append((self.target, self.args, self.daemon))
+
+    class FakeServer:
+        def __init__(self, path, store_url, env=None, stores=None):
+            events.append("bind")
+
+        def serve_forever(self, poll_interval=1.0):
+            events.append("serve_forever")
+
+        def server_close(self):
+            events.append("server_close")
+
+    monkeypatch.setattr(S.threading, "Thread", FakeThread)
+    monkeypatch.setattr(S, "AskServer", FakeServer)
+    monkeypatch.setattr(A, "_load_onto", lambda: events.append("load_onto"))
+
+    assert S.serve("mem://s", path=os.path.join(sockdir, "warm.sock"), warm=True, workers=2) == 0
+    assert os.environ.get("TRACEDB_SYNC_TTL") == "0"
+    assert events == ["load_onto", "bind", "keep_onto_start", "serve_forever", "server_close"]
+    assert started == [(S._keep_onto, (A, 15.0), True)]
+
+    events.clear()
+    started.clear()
+    assert S.serve("mem://s", path=os.path.join(sockdir, "cold.sock"), warm=False, workers=2) == 0
+    assert events == ["bind", "serve_forever", "server_close"]
+    assert started == []
+
+    # Startup bind failure with warm=True does not spawn _keep_onto.
+    events.clear()
+    started.clear()
+    closed = []
+    monkeypatch.setattr(store_mod, "open_store", lambda url: types.SimpleNamespace(close=lambda: closed.append(1)))
+
+    class FailingServer:
+        def __init__(self, *a, **k):
+            events.append("bind_fail")
+            raise FileExistsError("not a dir")
+
+    monkeypatch.setattr(S, "AskServer", FailingServer)
+    with pytest.raises(FileExistsError):
+        S.serve("mem://s", path=os.path.join(sockdir, "fail.sock"), warm=True, workers=2)
+    assert events == ["load_onto", "bind_fail"]
+    assert started == []
+    assert len(closed) == 2

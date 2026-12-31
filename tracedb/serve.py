@@ -218,7 +218,7 @@ def serve(store_url: str, path: str | None = None, warm: bool = True, workers: i
         print(f"ask-serve: listening on {path} (workers={len(stores)})", file=sys.stderr, flush=True)
         srv.serve_forever(poll_interval=1.0)
     finally:
-        if srv is not None:
+        if srv:
             srv.server_close()
         _close_stores(stores)
     return 0
