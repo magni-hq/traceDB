@@ -739,7 +739,7 @@ def _open_gen(st: Store, key: str):
 
 
 def _download(st: Store, key: str, local: str) -> None:
-    tmp = f"{local}.{os.getpid()}.tmp"  # per process: a query and the prefetch timer never truncate each other's file
+    tmp = f"{local}.{os.getpid()}.{threading.get_ident()}.tmp"  # per process+thread: concurrent workers and prefetch never collide
     try:
         st.read_to_file(key, tmp)
         os.replace(tmp, local)

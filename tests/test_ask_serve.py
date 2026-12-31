@@ -775,12 +775,68 @@ def test_multi_slot_with_real_stores_in_shared_cache(tmp_path, sockdir, monkeypa
         assert "shared pool test" in r["page"]["text"]
 
 
+def test_multi_slot_concurrent_cold_index_download(tmp_path, sockdir, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from importlib import import_module
+    index_mod = import_module(A.__package__ + ".index")
+    store_mod = import_module(A.__package__ + ".store")
+    monkeypatch.setattr(index_mod, "open_store", store_mod.open_store)
+    monkeypatch.setenv("TRACEDB_INDEX_LAZY", "0")
+    for name in ("facts_numbers", "facts_claims", "also", "_load_onto"):
+        monkeypatch.setattr(A, name, lambda *args: None)
+    store_dir = str(tmp_path / "store")
+    seed = store_mod.open_store(store_dir, cache_dir=str(tmp_path / "seed"))
+    try:
+        seed.put([("ops/alpha/README.md", b"alpha beta shared pool cold index\n", {})])
+        seed.sync()
+        index_mod.build_index(seed, seed, jobs=1, work=str(tmp_path / "work"))
+    finally:
+        seed.close()
+    cache_dir = str(tmp_path / "cache")
+    stores = [store_mod.open_store(store_dir, cache_dir=cache_dir) for _ in range(4)]
+    for s in stores:
+        s.sync()
+    barrier = threading.Barrier(2)
+    seen_tmps = []
+    seen_mu = threading.Lock()
+    orig_read = store_mod.Store.read_to_file
+
+    def synced(self, key, out, *args, **kw):
+        result = orig_read(self, key, out, *args, **kw)
+        out_s = str(out)
+        if "idx-" in out_s:
+            with seen_mu:
+                seen_tmps.append((threading.get_ident(), out_s))
+            barrier.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(store_mod.Store, "read_to_file", synced)
+    srv = S.AskServer(os.path.join(sockdir, "cold.sock"), store_dir, stores[0], stores=stores)
+    req = {"store": store_dir, "settings": srv.settings, "text": "alpha", "json": True}
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            results = [json.loads(r["out"]) for r in pool.map(srv.answer, [req, req])]
+        assert len(results) == 2
+        assert all(r["hits"] and not r["timing"].get("search_error") for r in results)
+        assert len(seen_tmps) == 2
+        assert len({tid for tid, _ in seen_tmps}) == 2
+        assert len({p for _, p in seen_tmps}) == 2
+        pid = os.getpid()
+        for tid, p in seen_tmps:
+            assert p.endswith(f".{pid}.{tid}.tmp")
+    finally:
+        srv.server_close()
+        for s in stores:
+            s.close()
+
+
 def test_cli_ask_serve_workers_flag_and_store_cleanup(sockdir, monkeypatch):
     from importlib import import_module
     from io import StringIO
     from unittest.mock import Mock
     cli = import_module(A.__package__ + ".cli")
     store_mod = import_module(A.__package__ + ".store")
+    monkeypatch.setenv("TRACEDB_SYNC_TTL", "0")
     path = os.path.join(sockdir, "workers.sock")
     monkeypatch.setattr(S, "sock_path", lambda: path)
     monkeypatch.setattr(S, "_keep_onto", lambda *a, **k: None)
