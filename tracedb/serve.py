@@ -28,8 +28,8 @@ def sock_path() -> str | None:
 
 
 def _onto_candidates() -> tuple[str, ...]:
-    """Candidate ontology paths in `ask._onto_dir()` precedence order, anchored without resolving symlinks."""
-    return tuple(os.path.abspath(d) for d in
+    """Candidate ontology paths in `ask._onto_dir()` precedence order, anchored without resolving symlinks or `..`."""
+    return tuple(os.path.join(os.getcwd(), d) for d in
                  (os.environ.get("ONTOLAGNI_DIR"), os.environ.get("ONTOLOGY_DIR"), os.path.expanduser("~/ontology"))
                  if d)
 

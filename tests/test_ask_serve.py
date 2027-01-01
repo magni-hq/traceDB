@@ -239,6 +239,89 @@ def test_ontology_dir_relative_paths_and_none_vs_present_refuse(tmp_path, monkey
     assert "ONTOLAGNI_DIR" not in S.settings()
 
 
+def test_ontology_dir_symlink_dotdot_not_collapsed_and_refuses_parent(sockdir, tmp_path, monkeypatch):
+    """`p/link/..` where `p/link -> p/B/child` resolves to `p/B` (not `p`), refusing a server on `p`."""
+    from io import StringIO
+
+    p = tmp_path / "p"
+    p.mkdir()
+    (p / "ontology.jsonl").write_text('{"id": "P"}\n')
+    b = p / "B"
+    (b / "child").mkdir(parents=True)
+    (b / "ontology.jsonl").write_text('{"id": "B"}\n')
+    os.symlink(b / "child", p / "link")
+    os.symlink(b / "nonexistent_child", p / "dangling")
+    empty_home = tmp_path / "empty_home"
+    empty_home.mkdir()
+
+    monkeypatch.setenv("HOME", str(empty_home))
+    monkeypatch.delenv("ONTOLOGY_DIR", raising=False)
+
+    abs_dotdot = f"{p}/link/.."
+    monkeypatch.setenv("ONTOLAGNI_DIR", abs_dotdot)
+    assert S._onto_candidates()[0] == abs_dotdot
+    assert S._effective_onto_dir() == os.path.realpath(str(b)) == os.path.realpath(A._onto_dir())
+
+    # Non-existent intermediate and dangling symlink before `..` must not collapse to `p`.
+    for bad in (f"{p}/missing/..", f"{p}/dangling/.."):
+        monkeypatch.setenv("ONTOLAGNI_DIR", bad)
+        assert S._effective_onto_dir() is None
+        assert A._onto_dir() is None
+
+    # Relative `link/..` is anchored without normpath and still resolves to `p/B` even after chdir.
+    monkeypatch.chdir(p)
+    monkeypatch.setenv("ONTOLAGNI_DIR", "link/..")
+    assert S._onto_candidates()[0] == os.path.join(os.getcwd(), "link/..")
+    assert S._effective_onto_dir() == os.path.realpath(str(b)) == os.path.realpath(A._onto_dir())
+
+    calls = []
+    monkeypatch.setattr(A, "ask", lambda st, q, limit=8, page=True: calls.append(q) or
+                        {"question": q, "query": q, "hits": [], "timing": {"total": 0}})
+
+    # Server on `p`: client on `p/link/..` (absolute or relative) must be refused.
+    path_p = os.path.join(sockdir, "p.sock")
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", path_p)
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(p))
+    log_p = StringIO()
+    srv_p = S.AskServer(path_p, "mem://s", "STORE", log=log_p)
+    t_p = threading.Thread(target=srv_p.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    t_p.start()
+    try:
+        monkeypatch.setenv("ONTOLAGNI_DIR", abs_dotdot)
+        assert S.ask_via_server("mem://s", "abs-mismatch", 8, True, True) is None
+        monkeypatch.chdir(p)
+        monkeypatch.setenv("ONTOLAGNI_DIR", "link/..")
+        assert S.ask_via_server("mem://s", "rel-mismatch", 8, True, True) is None
+        assert calls == []
+    finally:
+        srv_p.shutdown(); srv_p.server_close()
+        t_p.join(5)
+    assert "ask-serve: refused, settings differ: ONTOLAGNI_DIR" in log_p.getvalue()
+
+    # Server started with relative `link/..` (resolving to `p/B`): refuses `p`, serves `p/B` and `p/link/..` even after chdir.
+    path_b = os.path.join(sockdir, "b.sock")
+    monkeypatch.setenv("TRACEDB_ASK_SOCK", path_b)
+    monkeypatch.chdir(p)
+    monkeypatch.setenv("ONTOLAGNI_DIR", "link/..")
+    with open(os.devnull, "w") as log_b:
+        srv_b = S.AskServer(path_b, "mem://s", "STORE", log=log_b)
+        monkeypatch.chdir(tmp_path)
+        assert srv_b._current_settings()["ONTOLAGNI_DIR"] == os.path.realpath(str(b))
+        t_b = threading.Thread(target=srv_b.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t_b.start()
+        try:
+            monkeypatch.setenv("ONTOLAGNI_DIR", str(p))
+            assert S.ask_via_server("mem://s", "parent-refused", 8, True, True) is None
+            monkeypatch.setenv("ONTOLAGNI_DIR", str(b))
+            assert S.ask_via_server("mem://s", "exact-b", 8, True, True) is not None
+            monkeypatch.setenv("ONTOLAGNI_DIR", abs_dotdot)
+            assert S.ask_via_server("mem://s", "dotdot-b", 8, True, True) is not None
+        finally:
+            srv_b.shutdown(); srv_b.server_close()
+            t_b.join(5)
+    assert calls == ["exact-b", "dotdot-b"]
+
+
 def test_ontology_dir_precedence_matches_ask_onto_dir(tmp_path, monkeypatch):
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
