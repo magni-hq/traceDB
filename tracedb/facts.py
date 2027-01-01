@@ -169,9 +169,16 @@ def _duckdb():
         raise RuntimeError("tracedb facts needs duckdb: pip install duckdb") from e
 
 
+def _duckdb_connect(duckdb, threads: int = 2):
+    try:
+        return duckdb.connect(config={"threads": threads, "async_threads": threads})
+    except duckdb.InvalidInputException:
+        return duckdb.connect(config={"threads": threads})
+
+
 def connect(root: Path, *, measurements_only=False):
     duckdb = _duckdb()
-    con = duckdb.connect(config={"threads": 2}) if measurements_only else duckdb.connect()
+    con = _duckdb_connect(duckdb, threads=2)
     for t in (["measurements"] if measurements_only else tables(root)):
         con.execute(f"CREATE VIEW \"{t}\" AS SELECT * FROM read_parquet('{root / t}/**/*.parquet', "
                     "hive_partitioning=false, union_by_name=true)")
@@ -179,7 +186,7 @@ def connect(root: Path, *, measurements_only=False):
 
 
 def _connect_measurements_files(paths: list[str]):
-    con = _duckdb().connect(config={"threads": 2})
+    con = _duckdb_connect(_duckdb(), threads=2)
     flist = ", ".join("'" + p.replace("'", "''") + "'" for p in paths)
     con.execute(f"CREATE VIEW measurements AS SELECT * FROM read_parquet([{flist}], "
                 "hive_partitioning=false, union_by_name=true)")
@@ -257,7 +264,7 @@ def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
             if not cand:
                 return None
             cand_paths = [str(root / idx["files"][i]) for i in sorted(cand)]
-            if all(os.path.isfile(p) for p in cand_paths):
+            if all("\x00" not in p and os.path.isfile(p) for p in cand_paths):
                 duckdb = _duckdb()
                 try:
                     con = _connect_measurements_files(cand_paths)
@@ -266,7 +273,7 @@ def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
                         if hasattr(con, "close"):
                             con.close()
                         con = None
-                except (OSError, duckdb.Error):
+                except (OSError, ValueError, duckdb.Error):
                     if con is not None and hasattr(con, "close"):
                         con.close()
                     con = None
@@ -318,7 +325,7 @@ def _numbers_key(shas: dict) -> tuple[str, list[str]] | None:
 def _read_numbers_index(idx_path: Path, key: str) -> dict | None:
     try:
         doc = json.loads(idx_path.read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return doc if isinstance(doc, dict) and doc.get("key") == key else None
 
@@ -327,7 +334,7 @@ def _build_numbers_index(root: Path, idx_path: Path, key: str, rel_files: list[s
     duckdb = _duckdb()
     try:
         lock_ctx = (root / ".numbers.lock").open("a")
-    except OSError:
+    except (OSError, ValueError):
         return None
     with lock_ctx as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -335,10 +342,11 @@ def _build_numbers_index(root: Path, idx_path: Path, key: str, rel_files: list[s
         if doc is not None:
             return doc
         paths = [str(root / k) for k in rel_files]
-        if not all(os.path.isfile(p) for p in paths):
-            return None
+        for p in paths:
+            if "\x00" in p or not os.path.isfile(p):
+                return None
         flist = ", ".join("'" + p.replace("'", "''") + "'" for p in paths)
-        con = duckdb.connect(config={"threads": 2})
+        con = _duckdb_connect(duckdb, threads=2)
         try:
             con.execute(f"CREATE VIEW measurements AS SELECT * FROM read_parquet([{flist}], "
                         "filename=true, hive_partitioning=false, union_by_name=true)")
@@ -346,7 +354,7 @@ def _build_numbers_index(root: Path, idx_path: Path, key: str, rel_files: list[s
             cols = ["chip_id", "model_family", "metric"] + ([MODEL_KEY] if has_model else [])
             expr = ", ".join(f"list(DISTINCT {c})" for c in cols)
             rows = con.execute(f"SELECT filename, {expr} FROM measurements GROUP BY filename").fetchall()
-        except (OSError, duckdb.Error):
+        except (OSError, ValueError, duckdb.Error):
             return None
         finally:
             if hasattr(con, "close"):
@@ -366,21 +374,24 @@ def _build_numbers_index(root: Path, idx_path: Path, key: str, rel_files: list[s
         try:
             tmp.write_text(json.dumps(doc, separators=(",", ":")))
             os.replace(tmp, idx_path)
-        except OSError:
+        except (OSError, ValueError):
             pass
         finally:
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                pass
         return doc
 
 
 def _numbers_index(root: Path) -> dict | None:
     """Per-file vocabulary index for measurements/ keyed by .shas.json; None when unmirrored."""
     state = root / ".shas.json"
-    if not state.is_file():
-        return None
     try:
+        if not state.is_file():
+            return None
         shas = json.loads(state.read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     spec = _numbers_key(shas) if isinstance(shas, dict) else None
     if spec is None:

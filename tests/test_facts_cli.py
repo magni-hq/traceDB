@@ -867,6 +867,7 @@ def test_numbers_index_prunes_files_and_rebuilds_on_mirror_change(reader_modules
     res = facts.numbers(mirror, "chip-b fam-b throughput")
     assert res is not None
     assert res["filters"] == {"chip_id": ["chip-b"], "model_family": ["fam-b"], "metric": ["out_tok_s"]}
+    assert "FROM measurements WHERE" in res["sql"]
     assert [dict(zip(res["columns"], x))["median"] for x in res["rows"]] == [420.0]
     assert len(opened) == 1 and len(opened[0]) == 1 and opened[0][0].endswith("measurements/p2.parquet")
 
@@ -881,6 +882,7 @@ def test_numbers_index_prunes_files_and_rebuilds_on_mirror_change(reader_modules
     opened.clear()
     res2 = facts.numbers(mirror, "chip-c toy-c-7b ttft")
     assert res2 is not None
+    assert "FROM measurements WHERE" in res2["sql"]
     assert [dict(zip(res2["columns"], x))["median"] for x in res2["rows"]] == [33.0]
     assert len(opened) == 1 and len(opened[0]) == 1 and opened[0][0].endswith("measurements/p3.parquet")
 
@@ -909,4 +911,135 @@ def test_numbers_index_fallback_when_corrupt_or_missing_column(reader_modules, s
     # Candidate file missing a GROUP column (isl) falls back to full union_by_name scan cleanly.
     res2 = facts.numbers(mirror, "chip-b fam-b throughput")
     assert res2 is not None and [dict(zip(res2["columns"], x))["median"] for x in res2["rows"]] == [250.0]
+
+
+def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypatch):
+    import builtins
+    import os
+    from pathlib import Path
+    _, _, _, facts = reader_modules
+
+    # _duckdb() and _duckdb_connect() normal + fallback paths
+    ddb = facts._duckdb()
+    with facts._duckdb_connect(ddb, threads=2) as con:
+        assert con.execute("SELECT current_setting('threads')").fetchone() == (2,)
+
+    seen_cfgs = []
+    real_connect = ddb.connect
+
+    def fake_connect(*, config):
+        seen_cfgs.append(dict(config))
+        if "async_threads" in config:
+            raise ddb.InvalidInputException("unknown async_threads")
+        return real_connect(config=config)
+
+    monkeypatch.setattr(ddb, "connect", fake_connect)
+    with facts._duckdb_connect(ddb, threads=2) as con:
+        assert con.execute("SELECT current_setting('threads')").fetchone() == (2,)
+    assert seen_cfgs == [{"threads": 2, "async_threads": 2}, {"threads": 2}]
+    monkeypatch.undo()
+
+    real_import = builtins.__import__
+
+    def no_duckdb(name, *a, **kw):
+        if name == "duckdb":
+            raise ImportError("missing duckdb")
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setattr(builtins, "__import__", no_duckdb)
+    with pytest.raises(RuntimeError, match="needs duckdb"):
+        facts._duckdb()
+    monkeypatch.undo()
+
+    # _numbers_key()
+    assert facts._numbers_key({"other/a.parquet": "1", "measurements/a.json": "2"}) is None
+    key, files = facts._numbers_key({
+        "measurements/b.parquet": "sha-b",
+        "measurements/a.parquet": "sha-a",
+        "levers/l.parquet": "sha-l",
+    })
+    assert key.startswith("v1:")
+    assert files == ["measurements/a.parquet", "measurements/b.parquet"]
+
+    # _read_numbers_index() handles missing, corrupt, deep-nested RecursionError, NUL path, wrong key, valid doc
+    idx_path = tmp_path / ".numbers.json"
+    assert facts._read_numbers_index(idx_path, key) is None
+    idx_path.write_text("{bad")
+    assert facts._read_numbers_index(idx_path, key) is None
+    idx_path.write_text("[" * 200000)
+    assert facts._read_numbers_index(idx_path, key) is None
+    assert facts._read_numbers_index(Path(str(tmp_path) + "/bad\x00.json"), key) is None
+    idx_path.write_text(json.dumps({"key": "other", "has_model": False, "files": []}))
+    assert facts._read_numbers_index(idx_path, key) is None
+    good = {"key": key, "has_model": True, "files": ["measurements/a.parquet"]}
+    idx_path.write_text(json.dumps(good))
+    loaded = facts._read_numbers_index(idx_path, key)
+    assert loaded is not None and loaded["key"] == key and loaded["has_model"] is True and loaded["files"] == ["measurements/a.parquet"]
+
+    # _pick_filters()
+    vocab = {
+        "chip_id": {"a100-40gb", "a100-80gb", "h100"},
+        "model_family": {"qwen3", "llama-3"},
+        "metric": {"out_tok_s", "ttft_ms"},
+        "model_key": {"qwen3-8b", "llama-3-8b"},
+    }
+    assert facts._pick_filters(["how", "fast", "index"], vocab) is None
+    p1 = facts._pick_filters(["a100", "qwen3-8b"], vocab)
+    assert p1 == {
+        "chip_id": ["a100-40gb", "a100-80gb"],
+        "model_family": [],
+        "metric": ["out_tok_s", "ttft_ms"],
+        "model_key": ["qwen3-8b"],
+    }
+    p2 = facts._pick_filters(["llama-3", "throughput"], vocab)
+    assert p2["model_family"] == ["llama-3"] and p2["model_key"] == [] and p2["metric"] == ["out_tok_s"]
+
+    # _build_numbers_index() error / guard / happy paths
+    mroot = tmp_path / "mirror"
+    (mroot / "measurements").mkdir(parents=True)
+    p_ok = mroot / "measurements" / "a.parquet"
+    row = dict(metric="ttft_ms", chip_id="h100", model_family="qwen3", model="org/qwen3-8b",
+               engine="vllm", n_gpu=1, isl=128, osl=16, concurrency=1, value=10.0, ts="2026-01-01")
+    p_ok.write_bytes(_parquet([row]))
+    midx = mroot / ".numbers.json"
+
+    # NUL root -> ValueError caught -> None; missing dir -> OSError caught -> None
+    assert facts._build_numbers_index(Path(str(mroot) + "\x00bad"), midx, "k1", ["measurements/a.parquet"]) is None
+    assert facts._build_numbers_index(tmp_path / "no-such-dir", midx, "k1", ["measurements/a.parquet"]) is None
+    # Missing file and NUL file path each return None independently
+    assert facts._build_numbers_index(mroot, midx, "k1", ["measurements/missing.parquet"]) is None
+    assert facts._build_numbers_index(mroot, midx, "k1", ["measurements/bad\x00.parquet"]) is None
+    # Corrupt parquet triggers duckdb.Error -> None
+    (mroot / "measurements" / "bad.parquet").write_bytes(b"not a parquet")
+    assert facts._build_numbers_index(mroot, midx, "k1", ["measurements/bad.parquet"]) is None
+    (mroot / "measurements" / "bad.parquet").unlink()
+
+    # Happy path builds index with key, has_model, files; second call returns existing under lock
+    built = facts._build_numbers_index(mroot, midx, "k1", ["measurements/a.parquet"])
+    assert built is not None and built["key"] == "k1" and built["has_model"] is True
+    assert built["files"] == ["measurements/a.parquet"] and built["chip_id"] == {"h100": [0]}
+    assert facts._build_numbers_index(mroot, midx, "k1", ["measurements/missing.parquet"]) == built
+
+    # Atomic replace OSError still returns the built doc without leaking tmp file
+    def fail_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    built2 = facts._build_numbers_index(mroot, midx, "k2", ["measurements/a.parquet"])
+    assert built2 is not None and built2["key"] == "k2" and built2["files"] == ["measurements/a.parquet"]
+    monkeypatch.undo()
+
+    # _numbers_index() handles missing, NUL root, RecursionError, non-dict, empty, valid + in-memory cache
+    facts._NUMBERS_INDEX_CACHE.clear()
+    assert facts._numbers_index(tmp_path / "empty") is None
+    assert facts._numbers_index(Path(str(mroot) + "\x00bad")) is None
+    (mroot / ".shas.json").write_text("[" * 200000)
+    assert facts._numbers_index(mroot) is None
+    (mroot / ".shas.json").write_text(json.dumps(["not", "a", "dict"]))
+    assert facts._numbers_index(mroot) is None
+    (mroot / ".shas.json").write_text(json.dumps({"measurements/a.parquet": "sha-a"}))
+    got = facts._numbers_index(mroot)
+    assert got is not None and got["has_model"] is True and got["files"] == ["measurements/a.parquet"]
+    # Second call served from _NUMBERS_INDEX_CACHE
+    assert facts._numbers_index(mroot) is got
 
