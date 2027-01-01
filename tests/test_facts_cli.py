@@ -817,3 +817,96 @@ def test_mirror_uses_existing_blocks_without_populating_cache(reader_modules, st
     count = st.stats["requests"]
     st.read_many(cold)
     assert st.stats["requests"] == count
+
+
+def test_numbers_index_prunes_files_and_rebuilds_on_mirror_change(reader_modules, store, monkeypatch):
+    from pathlib import Path
+    _, _, _, facts = reader_modules
+    _, st = store
+    base = dict(engine="e", n_gpu=1, isl=1024, osl=128, concurrency=1, ts="2026-01-01")
+    st.put([
+        ("facts/measurements/p1.parquet", _parquet([
+            base | {"metric": "ttft_ms", "chip_id": "chip-a", "model_family": "fam-a",
+                    "model": "org/toy-a-8b", "value": 12.0},
+        ]), {}),
+        ("facts/measurements/p2.parquet", _parquet([
+            base | {"metric": "out_tok_s", "chip_id": "chip-b", "model_family": "fam-b",
+                    "model": "org/toy-b-32b", "value": 420.0},
+        ]), {}),
+    ])
+    mirror = Path(facts.sync(st)["root"])
+    facts._NUMBERS_INDEX_CACHE.clear()
+    (mirror / ".numbers.json").unlink(missing_ok=True)
+
+    # First numeric query builds the per-file index on disk.
+    r0 = facts.numbers(mirror, "speculative draft speedup")
+    assert r0 is None
+    assert (mirror / ".numbers.json").is_file()
+
+    # Subsequent non-matching or disjoint queries never invoke DuckDB at all.
+    opened = []
+    real_connect_files = facts._connect_measurements_files
+    real_connect = facts.connect
+
+    def spy_files(paths):
+        opened.append(list(paths))
+        return real_connect_files(paths)
+
+    def spy_connect(*a, **kw):
+        opened.append(["FULL"])
+        return real_connect(*a, **kw)
+
+    monkeypatch.setattr(facts, "_connect_measurements_files", spy_files)
+    monkeypatch.setattr(facts, "connect", spy_connect)
+
+    assert facts.numbers(mirror, "speculative draft speedup") is None
+    assert facts.numbers(mirror, "chip-b fam-a ttft") is None   # chip in p2, family in p1 -> empty intersection
+    assert opened == []
+
+    # Matching query only opens the single candidate parquet file.
+    res = facts.numbers(mirror, "chip-b fam-b throughput")
+    assert res is not None
+    assert res["filters"] == {"chip_id": ["chip-b"], "model_family": ["fam-b"], "metric": ["out_tok_s"]}
+    assert [dict(zip(res["columns"], x))["median"] for x in res["rows"]] == [420.0]
+    assert len(opened) == 1 and len(opened[0]) == 1 and opened[0][0].endswith("measurements/p2.parquet")
+
+    # Adding a new parquet and syncing updates .shas.json, rebuilding the index automatically.
+    st.put([
+        ("facts/measurements/p3.parquet", _parquet([
+            base | {"metric": "ttft_ms", "chip_id": "chip-c", "model_family": "fam-c",
+                    "model": "org/toy-c-7b", "value": 33.0},
+        ]), {}),
+    ])
+    facts.sync(st)
+    opened.clear()
+    res2 = facts.numbers(mirror, "chip-c toy-c-7b ttft")
+    assert res2 is not None
+    assert [dict(zip(res2["columns"], x))["median"] for x in res2["rows"]] == [33.0]
+    assert len(opened) == 1 and len(opened[0]) == 1 and opened[0][0].endswith("measurements/p3.parquet")
+
+
+def test_numbers_index_fallback_when_corrupt_or_missing_column(reader_modules, store):
+    from pathlib import Path
+    _, _, _, facts = reader_modules
+    _, st = store
+    base = dict(engine="e", n_gpu=1, isl=1024, osl=128, concurrency=1, ts="2026-01-01")
+    st.put([
+        ("facts/measurements/with_model.parquet", _parquet([
+            base | {"metric": "ttft_ms", "chip_id": "chip-a", "model_family": "fam-a",
+                    "model": "org/toy-a-8b", "value": 15.0},
+        ]), {}),
+        ("facts/measurements/no_isl.parquet", _parquet([
+            {"metric": "out_tok_s", "chip_id": "chip-b", "model_family": "fam-b",
+             "engine": "e", "n_gpu": 1, "osl": 128, "concurrency": 1, "ts": "2026-01-01", "value": 250.0},
+        ]), {}),
+    ])
+    mirror = Path(facts.sync(st)["root"])
+    facts._NUMBERS_INDEX_CACHE.clear()
+    (mirror / ".numbers.json").write_text("{corrupt json")
+    # Corrupt .numbers.json is rebuilt transparently.
+    res = facts.numbers(mirror, "chip-a toy-a-8b ttft")
+    assert res is not None and [dict(zip(res["columns"], x))["median"] for x in res["rows"]] == [15.0]
+    # Candidate file missing a GROUP column (isl) falls back to full union_by_name scan cleanly.
+    res2 = facts.numbers(mirror, "chip-b fam-b throughput")
+    assert res2 is not None and [dict(zip(res2["columns"], x))["median"] for x in res2["rows"]] == [250.0]
+
