@@ -1002,12 +1002,19 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
     monkeypatch.undo()
 
     # _numbers_key()
-    assert facts._numbers_key({"other/a.parquet": "1", "measurements/a.json": "2"}) is None
+    assert facts._numbers_key({
+        "other/a.parquet": "1",
+        "measurements/a.json": "2",
+        "measurements_extra/x.parquet": "3",
+        "measurements/x_parquet": "4",
+    }) is None
     import hashlib
     key, files = facts._numbers_key({
         "measurements/b.parquet": "sha-b",
         "measurements/a.parquet": "sha-a",
         "levers/l.parquet": "sha-l",
+        "measurements_extra/x.parquet": "sha-x",
+        "measurements/x_parquet": "sha-y",
     })
     assert key == hashlib.sha256(json.dumps([
         ["measurements/a.parquet", "sha-a"],
@@ -1015,7 +1022,7 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
     ]).encode()).hexdigest()
     assert files == ["measurements/a.parquet", "measurements/b.parquet"]
 
-    # _read_numbers_index() handles missing, corrupt, deep-nested RecursionError, NUL path, wrong key, valid doc
+    # _read_numbers_index() handles missing, corrupt, deep-nested RecursionError, NUL path, missing/wrong key, valid doc
     idx_path = tmp_path / ".numbers.json"
     assert facts._read_numbers_index(idx_path, key) is None
     idx_path.write_text("{bad")
@@ -1025,8 +1032,12 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
     assert facts._read_numbers_index(Path(str(tmp_path) + "/bad\x00.json"), key) is None
     idx_path.write_text("[1, 2]")
     assert facts._read_numbers_index(idx_path, key) is None
-    idx_path.write_text(json.dumps({"key": "other", "has_model": False, "files": []}))
+    idx_path.write_text(json.dumps({}))
     assert facts._read_numbers_index(idx_path, key) is None
+    assert key.upper() != key
+    for bad_key in ("other", key.upper(), f" {key} ", key[:-1], key + "x"):
+        idx_path.write_text(json.dumps({"key": bad_key, "has_model": False, "files": []}))
+        assert facts._read_numbers_index(idx_path, key) is None
     good = {"key": key, "has_model": True, "files": ["measurements/a.parquet"]}
     idx_path.write_text(json.dumps(good))
     loaded = facts._read_numbers_index(idx_path, key)
@@ -1117,6 +1128,14 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
     assert str(mroot.resolve()) in facts._NUMBERS_INDEX_CACHE
     # Second call served from _NUMBERS_INDEX_CACHE
     assert facts._numbers_index(mroot) is got
+    # Stale cache entries with mismatched/normalized/affix keys must miss and reload
+    cache_id = str(mroot.resolve())
+    k0 = got["key"]
+    assert k0.upper() != k0
+    for bad_k in ("other", k0.upper(), f" {k0} ", k0[:-1], k0 + "0"):
+        facts._NUMBERS_INDEX_CACHE[cache_id] = (bad_k, {"stale": bad_k})
+        fresh = facts._numbers_index(mroot)
+        assert fresh is not None and "stale" not in fresh and fresh["key"] == k0
     # Clearing memory cache reads existing .numbers.json from disk without invoking _build_numbers_index
     facts._NUMBERS_INDEX_CACHE.clear()
     monkeypatch.setattr(facts, "_build_numbers_index",
