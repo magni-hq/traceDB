@@ -121,7 +121,7 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     def __init__(self, path: str, store_url: str, st, log=sys.stderr, env: dict | None = None):
         self.store_url, self.st, self.log = store_url, st, log
         self.settings, self.sig = (settings() if env is None else env), code_sig()
-        self._onto_candidates = _onto_candidates() if env is None else None
+        self._onto_candidates = _onto_candidates()
         self.lock = threading.Lock()  # one ask at a time: the store's catalog and caches are shared
         self.path = path
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -134,8 +134,6 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.ino = os.stat(path).st_ino
 
     def _current_settings(self) -> dict:
-        if self._onto_candidates is None:
-            return self.settings
         s = dict(self.settings)
         onto = _effective_onto_dir(self._onto_candidates)
         if onto:
@@ -145,17 +143,18 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         return s
 
     def _refuse_settings(self, req_settings, cur: dict) -> dict:
-        diff = sorted(k for k in set(req_settings or {}) | set(cur)
-                      if (req_settings or {}).get(k) != cur.get(k))
+        req = req_settings or {}
+        diff = sorted(k for k in set(req) | set(cur) if req.get(k) != cur.get(k))
         print(f"ask-serve: refused, settings differ: {', '.join(diff)}", file=self.log, flush=True)
         return {"error": "settings differ"}
 
     def answer(self, req: dict) -> dict:
         if req.get("store") != self.store_url:
             return {"error": "another store"}
+        req_settings = req.get("settings")
         cur = self._current_settings()
-        if req.get("settings") != cur:
-            return self._refuse_settings(req.get("settings"), cur)
+        if req_settings != cur:
+            return self._refuse_settings(req_settings, cur)
         from . import ask as A
         t = time.time()
         # A stalled query must not hold every client behind it. Refuse
@@ -165,8 +164,8 @@ class AskServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             return {"error": "busy"}
         try:
             cur = self._current_settings()
-            if req.get("settings") != cur:
-                return self._refuse_settings(req.get("settings"), cur)
+            if req_settings != cur:
+                return self._refuse_settings(req_settings, cur)
             A._ONTO_EXPECT.expected = cur.get("ONTOLAGNI_DIR")
             try:
                 r = A.ask(self.st, str(req["text"]), int(req.get("limit", 8)), bool(req.get("page", True)))

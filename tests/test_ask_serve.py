@@ -374,7 +374,8 @@ def test_server_rechecks_ontology_alias_and_fallback_drift(tmp_path, sockdir, mo
 
 def test_server_refuses_toctou_onto_drift_during_ask(tmp_path, sockdir, monkeypatch):
     """If the effective ontology dir drifts between admission and _load_onto(), AskServer refuses and cleans up."""
-    from pathlib import Path
+    from io import StringIO
+    from unittest.mock import Mock
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
     onto_a = _onto_dir(tmp_path / "a")
@@ -385,6 +386,8 @@ def test_server_refuses_toctou_onto_drift_during_ask(tmp_path, sockdir, monkeypa
     monkeypatch.setenv("ONTOLAGNI_DIR", "active")
     monkeypatch.delenv("ONTOLOGY_DIR", raising=False)
     assert S._onto_candidates()[0] == os.path.abspath(str(alias))
+    # Explicit empty candidates tuple must not fall back to environment candidates.
+    assert S._effective_onto_dir(()) is None
 
     def ask_with_midflight_retarget(st, q, limit=8, page=True):
         nxt = tmp_path / "swap"
@@ -395,18 +398,111 @@ def test_server_refuses_toctou_onto_drift_during_ask(tmp_path, sockdir, monkeypa
 
     monkeypatch.setattr(A, "ask", ask_with_midflight_retarget)
     path = os.path.join(sockdir, "toctou.sock")
-    log_path = os.path.join(sockdir, "toctou.log")
-    with open(log_path, "w+") as log:
-        srv = S.AskServer(path, "mem://s", None, log=log)
-        try:
-            req_settings = {**S.settings(), "ONTOLAGNI_DIR": os.path.realpath(str(onto_a))}
-            req = {"store": "mem://s", "text": "q", "limit": 8, "page": True, "json": True,
-                   "settings": req_settings}
-            assert srv.answer(req) == {"error": "settings differ"}
-            assert not hasattr(A._ONTO_EXPECT, "expected")
-        finally:
-            srv.server_close()
-    assert "settings differ: ONTOLAGNI_DIR" in Path(log_path).read_text()
+    log = StringIO()
+    monkeypatch.setattr(log, "flush", Mock(wraps=log.flush))
+    srv = S.AskServer(path, "mem://s", None, log=log)
+    try:
+        req_settings = {**S.settings(), "ONTOLAGNI_DIR": os.path.realpath(str(onto_a))}
+        req = {"store": "mem://s", "text": "q", "limit": 8, "page": True, "json": True,
+               "settings": req_settings}
+        assert srv.answer(req) == {"error": "settings differ"}
+        assert not hasattr(A._ONTO_EXPECT, "expected")
+    finally:
+        srv.server_close()
+    assert log.getvalue() == "ask-serve: refused, settings differ: ONTOLAGNI_DIR\n"
+    log.flush.assert_called_once_with()
+
+
+def test_current_and_refuse_settings_and_lock_wait_drift(tmp_path, sockdir, monkeypatch):
+    """Direct coverage of _current_settings(), _refuse_settings(), missing settings, lock-wait drift, and answer defaults."""
+    from io import StringIO
+    from unittest.mock import Mock
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    onto_a = _onto_dir(tmp_path / "a")
+    onto_b = _onto_dir(tmp_path / "b")
+    alias = tmp_path / "active"
+    os.symlink(onto_a, alias)
+    home = tmp_path / "empty_home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("ONTOLAGNI_DIR", str(alias))
+    monkeypatch.delenv("ONTOLOGY_DIR", raising=False)
+
+    # Even when constructed with explicit env= (as serve() does), _current_settings() tracks alias drift.
+    env = S.settings()
+    path = os.path.join(sockdir, "direct.sock")
+    log = StringIO()
+    monkeypatch.setattr(log, "flush", Mock(wraps=log.flush))
+    srv = S.AskServer(path, "mem://s", "STORE", log=log, env=env)
+    try:
+        assert srv._current_settings()["ONTOLAGNI_DIR"] == os.path.realpath(str(onto_a))
+        # Direct _refuse_settings() checks: None req_settings, disjoint keys, shared unchanged key, flush=True.
+        assert srv._refuse_settings(None, {"ONTOLAGNI_DIR": "/a"}) == {"error": "settings differ"}
+        assert srv._refuse_settings(
+            {"TRACEDB_Z": "1", "TRACEDB_A": "2", "TRACEDB_SAME": "ok"},
+            {"ONTOLAGNI_DIR": "/a", "TRACEDB_SAME": "ok"},
+        ) == {"error": "settings differ"}
+        assert log.getvalue().splitlines() == [
+            "ask-serve: refused, settings differ: ONTOLAGNI_DIR",
+            "ask-serve: refused, settings differ: ONTOLAGNI_DIR, TRACEDB_A, TRACEDB_Z",
+        ]
+        assert log.flush.call_count == 2
+
+        # Missing "settings" key on request must refuse cleanly via req.get("settings") without KeyError.
+        log.seek(0); log.truncate(0)
+        assert srv.answer({"store": "mem://s", "text": "q"}) == {"error": "settings differ"}
+        assert "ONTOLAGNI_DIR" in log.getvalue()
+
+        # Answer defaults (limit=8, page=True), explicit limit=0, and page vs json flag independence.
+        seen = []
+        monkeypatch.setattr(A, "ask", lambda st, q, limit=8, page=True: seen.append((st, q, limit, page)) or
+                            {"question": q, "query": q, "hits": [], "timing": {"total": 0}})
+        cur = srv._current_settings()
+        r_def = srv.answer({"store": "mem://s", "settings": cur, "text": "defaults"})
+        assert r_def == {"out": A.render({"question": "defaults", "query": "defaults", "hits": [], "timing": {"total": 0}})}
+        r_zero = srv.answer({"store": "mem://s", "settings": cur, "text": "zero", "limit": 0, "page": False, "json": True})
+        assert json.loads(r_zero["out"])["question"] == "zero"
+        r_render = srv.answer({"store": "mem://s", "settings": cur, "text": "ren", "limit": 2, "page": True, "json": False})
+        assert r_render == {"out": A.render({"question": "ren", "query": "ren", "hits": [], "timing": {"total": 0}})}
+        assert seen == [
+            ("STORE", "defaults", 8, True),
+            ("STORE", "zero", 0, False),
+            ("STORE", "ren", 2, True),
+        ]
+
+        # Drift occurring while waiting on self.lock must be caught by the post-lock re-check before A.ask runs.
+        seen.clear()
+        log.seek(0); log.truncate(0)
+        real_lock = srv.lock
+
+        class DriftingLock:
+            def acquire(self, timeout=None):
+                nxt = tmp_path / "swap_lock"
+                os.symlink(onto_b, nxt)
+                os.replace(nxt, alias)
+                return real_lock.acquire(timeout=timeout)
+
+            def release(self):
+                return real_lock.release()
+
+        monkeypatch.setattr(srv, "lock", DriftingLock())
+        assert srv.answer({"store": "mem://s", "settings": cur, "text": "stale", "limit": 4, "page": False, "json": True}) == {
+            "error": "settings differ"
+        }
+        assert seen == []
+        assert "ask-serve: refused, settings differ: ONTOLAGNI_DIR" in log.getvalue()
+
+        # Removing the ontology dir removes ONTOLAGNI_DIR from _current_settings() without mutating self.settings,
+        # and also works cleanly when self.settings never had ONTOLAGNI_DIR.
+        os.unlink(alias)
+        assert "ONTOLAGNI_DIR" not in srv._current_settings()
+        assert srv.settings["ONTOLAGNI_DIR"] == os.path.realpath(str(onto_a))
+        srv.settings.pop("ONTOLAGNI_DIR", None)
+        assert "ONTOLAGNI_DIR" not in srv._current_settings()
+    finally:
+        srv.server_close()
 
 
 def test_ask_host_and_socket_never_refuse(sockdir, monkeypatch):
