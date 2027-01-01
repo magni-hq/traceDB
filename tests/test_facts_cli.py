@@ -848,9 +848,10 @@ def test_numbers_index_prunes_files_and_rebuilds_on_mirror_change(reader_modules
     real_connect_files = facts._connect_measurements_files
     real_connect = facts.connect
 
-    def spy_files(paths):
-        opened.append(list(paths))
-        return real_connect_files(paths)
+    def spy_files(paths, *, filename=False):
+        if not filename:
+            opened.append(list(paths))
+        return real_connect_files(paths, filename=filename)
 
     def spy_connect(*a, **kw):
         opened.append(["FULL"])
@@ -863,8 +864,8 @@ def test_numbers_index_prunes_files_and_rebuilds_on_mirror_change(reader_modules
     assert facts.numbers(mirror, "chip-b fam-a ttft") is None   # chip in p2, family in p1 -> empty intersection
     assert opened == []
 
-    # Matching query only opens the single candidate parquet file.
-    res = facts.numbers(mirror, "chip-b fam-b throughput")
+    # Matching query (also accepting a str root) only opens the single candidate parquet file.
+    res = facts.numbers(str(mirror), "chip-b fam-b throughput")
     assert res is not None
     assert res["filters"] == {"chip_id": ["chip-b"], "model_family": ["fam-b"], "metric": ["out_tok_s"]}
     assert "FROM measurements WHERE" in res["sql"]
@@ -887,7 +888,7 @@ def test_numbers_index_prunes_files_and_rebuilds_on_mirror_change(reader_modules
     assert len(opened) == 1 and len(opened[0]) == 1 and opened[0][0].endswith("measurements/p3.parquet")
 
 
-def test_numbers_index_fallback_when_corrupt_or_missing_column(reader_modules, store):
+def test_numbers_index_fallback_when_corrupt_or_missing_column(reader_modules, store, monkeypatch):
     from pathlib import Path
     _, _, _, facts = reader_modules
     _, st = store
@@ -897,9 +898,12 @@ def test_numbers_index_fallback_when_corrupt_or_missing_column(reader_modules, s
             base | {"metric": "ttft_ms", "chip_id": "chip-a", "model_family": "fam-a",
                     "model": "org/toy-a-8b", "value": 15.0},
         ]), {}),
-        ("facts/measurements/no_isl.parquet", _parquet([
+        ("facts/measurements/no_conc.parquet", _parquet([
             {"metric": "out_tok_s", "chip_id": "chip-b", "model_family": "fam-b",
-             "engine": "e", "n_gpu": 1, "osl": 128, "concurrency": 1, "ts": "2026-01-01", "value": 250.0},
+             "engine": "e", "n_gpu": 1, "isl": 1024, "osl": 128, "ts": "2026-01-01", "value": 250.0},
+        ]), {}),
+        ("facts/measurements/chip_c.parquet", _parquet([
+            base | {"metric": "out_tok_s", "chip_id": "chip-c", "model_family": "fam-c", "value": 310.0},
         ]), {}),
     ])
     mirror = Path(facts.sync(st)["root"])
@@ -908,9 +912,55 @@ def test_numbers_index_fallback_when_corrupt_or_missing_column(reader_modules, s
     # Corrupt .numbers.json is rebuilt transparently.
     res = facts.numbers(mirror, "chip-a toy-a-8b ttft")
     assert res is not None and [dict(zip(res["columns"], x))["median"] for x in res["rows"]] == [15.0]
-    # Candidate file missing a GROUP column (isl) falls back to full union_by_name scan cleanly.
+
+    # Track connection closures across candidate rejection, fallback, and normal execution.
+    closed = []
+    real_connect_files = facts._connect_measurements_files
+    real_connect = facts.connect
+
+    class CloseSpy:
+        def __init__(self, inner, tag):
+            self._inner = inner
+            self._tag = tag
+            self.table = inner.table
+            self.execute = inner.execute
+
+        def close(self):
+            closed.append(self._tag)
+            return self._inner.close()
+
+    monkeypatch.setattr(facts, "_connect_measurements_files",
+                        lambda paths, filename=False: CloseSpy(real_connect_files(paths, filename=filename), "cand"))
+    monkeypatch.setattr(facts, "connect",
+                        lambda *a, **kw: CloseSpy(real_connect(*a, **kw), "full"))
+
+    # Candidate file missing the last GROUP column (concurrency) closes cand, pops only this root's cache, and falls back.
+    facts._NUMBERS_INDEX_CACHE["other-root"] = ("k", {})
     res2 = facts.numbers(mirror, "chip-b fam-b throughput")
     assert res2 is not None and [dict(zip(res2["columns"], x))["median"] for x in res2["rows"]] == [250.0]
+    assert closed == ["cand", "full"]
+    assert str(mirror.resolve()) not in facts._NUMBERS_INDEX_CACHE
+    assert "other-root" in facts._NUMBERS_INDEX_CACHE
+
+    # Candidate file missing the first GROUP column (metric) after index build also falls back cleanly.
+    closed.clear()
+    assert facts.numbers(mirror, "chip-c fam-c throughput") is not None
+    assert closed == ["cand"]
+    closed.clear()
+    (mirror / "measurements/chip_c.parquet").write_bytes(_parquet([
+        base | {"chip_id": "chip-c", "model_family": "fam-c", "value": 310.0},
+    ]))
+    assert facts.numbers(mirror, "chip-c fam-c throughput") is None
+    assert closed == ["cand", "full"]
+
+    # Missing candidate parquet triggers duckdb.Error and falls back to full scan.
+    closed.clear()
+    assert facts.numbers(mirror, "chip-a toy-a-8b ttft") is not None
+    (mirror / "measurements/with_model.parquet").unlink()
+    closed.clear()
+    assert facts.numbers(mirror, "chip-a toy-a-8b ttft") is None
+    assert closed == ["full"]
+    facts._NUMBERS_INDEX_CACHE.pop("other-root", None)
 
 
 def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypatch):
@@ -921,7 +971,7 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
 
     # _duckdb() and _duckdb_connect() normal + fallback paths
     ddb = facts._duckdb()
-    with facts._duckdb_connect(ddb, threads=2) as con:
+    with facts._duckdb_connect(ddb) as con:
         assert con.execute("SELECT current_setting('threads')").fetchone() == (2,)
 
     seen_cfgs = []
@@ -934,7 +984,7 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
         return real_connect(config=config)
 
     monkeypatch.setattr(ddb, "connect", fake_connect)
-    with facts._duckdb_connect(ddb, threads=2) as con:
+    with facts._duckdb_connect(ddb) as con:
         assert con.execute("SELECT current_setting('threads')").fetchone() == (2,)
     assert seen_cfgs == [{"threads": 2, "async_threads": 2}, {"threads": 2}]
     monkeypatch.undo()
@@ -953,12 +1003,16 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
 
     # _numbers_key()
     assert facts._numbers_key({"other/a.parquet": "1", "measurements/a.json": "2"}) is None
+    import hashlib
     key, files = facts._numbers_key({
         "measurements/b.parquet": "sha-b",
         "measurements/a.parquet": "sha-a",
         "levers/l.parquet": "sha-l",
     })
-    assert key.startswith("v1:")
+    assert key == hashlib.sha256(json.dumps([
+        ["measurements/a.parquet", "sha-a"],
+        ["measurements/b.parquet", "sha-b"],
+    ]).encode()).hexdigest()
     assert files == ["measurements/a.parquet", "measurements/b.parquet"]
 
     # _read_numbers_index() handles missing, corrupt, deep-nested RecursionError, NUL path, wrong key, valid doc
@@ -969,6 +1023,8 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
     idx_path.write_text("[" * 200000)
     assert facts._read_numbers_index(idx_path, key) is None
     assert facts._read_numbers_index(Path(str(tmp_path) + "/bad\x00.json"), key) is None
+    idx_path.write_text("[1, 2]")
+    assert facts._read_numbers_index(idx_path, key) is None
     idx_path.write_text(json.dumps({"key": "other", "has_model": False, "files": []}))
     assert facts._read_numbers_index(idx_path, key) is None
     good = {"key": key, "has_model": True, "files": ["measurements/a.parquet"]}
@@ -1003,6 +1059,12 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
     p_ok.write_bytes(_parquet([row]))
     midx = mroot / ".numbers.json"
 
+    # _connect_measurements_files default filename=False omits filename column; filename=True includes it
+    with facts._connect_measurements_files([str(p_ok)]) as con_nofn:
+        assert "filename" not in con_nofn.table("measurements").columns
+    with facts._connect_measurements_files([str(p_ok)], filename=True) as con_fn:
+        assert "filename" in con_fn.table("measurements").columns
+
     # NUL root -> ValueError caught -> None; missing dir -> OSError caught -> None
     assert facts._build_numbers_index(Path(str(mroot) + "\x00bad"), midx, "k1", ["measurements/a.parquet"]) is None
     assert facts._build_numbers_index(tmp_path / "no-such-dir", midx, "k1", ["measurements/a.parquet"]) is None
@@ -1014,11 +1076,22 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
     assert facts._build_numbers_index(mroot, midx, "k1", ["measurements/bad.parquet"]) is None
     (mroot / "measurements" / "bad.parquet").unlink()
 
-    # Happy path builds index with key, has_model, files; second call returns existing under lock
+    # Happy path acquires exclusive flock and builds index; second call returns existing under lock
+    import fcntl
+    flocks = []
+    real_flock = fcntl.flock
+
+    def spy_flock(fd, op):
+        flocks.append(op)
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", spy_flock)
     built = facts._build_numbers_index(mroot, midx, "k1", ["measurements/a.parquet"])
+    assert flocks == [fcntl.LOCK_EX]
     assert built is not None and built["key"] == "k1" and built["has_model"] is True
     assert built["files"] == ["measurements/a.parquet"] and built["chip_id"] == {"h100": [0]}
     assert facts._build_numbers_index(mroot, midx, "k1", ["measurements/missing.parquet"]) == built
+    monkeypatch.undo()
 
     # Atomic replace OSError still returns the built doc without leaking tmp file
     def fail_replace(src, dst):
@@ -1027,6 +1100,7 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
     monkeypatch.setattr(os, "replace", fail_replace)
     built2 = facts._build_numbers_index(mroot, midx, "k2", ["measurements/a.parquet"])
     assert built2 is not None and built2["key"] == "k2" and built2["files"] == ["measurements/a.parquet"]
+    assert not (mroot / ".numbers.tmp").exists()
     monkeypatch.undo()
 
     # _numbers_index() handles missing, NUL root, RecursionError, non-dict, empty, valid + in-memory cache
@@ -1040,6 +1114,117 @@ def test_numbers_index_helpers_and_edge_cases(reader_modules, tmp_path, monkeypa
     (mroot / ".shas.json").write_text(json.dumps({"measurements/a.parquet": "sha-a"}))
     got = facts._numbers_index(mroot)
     assert got is not None and got["has_model"] is True and got["files"] == ["measurements/a.parquet"]
+    assert str(mroot.resolve()) in facts._NUMBERS_INDEX_CACHE
     # Second call served from _NUMBERS_INDEX_CACHE
     assert facts._numbers_index(mroot) is got
+    # Clearing memory cache reads existing .numbers.json from disk without invoking _build_numbers_index
+    facts._NUMBERS_INDEX_CACHE.clear()
+    monkeypatch.setattr(facts, "_build_numbers_index",
+                        lambda *a, **kw: pytest.fail("should read existing index without rebuilding"))
+    got_disk = facts._numbers_index(mroot)
+    assert got_disk is not None and got_disk["key"] == got["key"]
+    monkeypatch.undo()
+    # A second mirror root with the same .shas.json key uses its own cache entry (no collision)
+    mroot2 = tmp_path / "mirror2"
+    (mroot2 / "measurements").mkdir(parents=True)
+    (mroot2 / "measurements" / "a.parquet").write_bytes(_parquet([row | {"chip_id": "b200"}]))
+    (mroot2 / ".shas.json").write_text(json.dumps({"measurements/a.parquet": "sha-a"}))
+    got2 = facts._numbers_index(mroot2)
+    assert got2 is not None and got2["chip_id"] == {"b200": [0]}
+    assert facts._numbers_index(mroot)["chip_id"] == {"h100": [0]}
+
+
+def test_numbers_fallback_model_guard_and_unmirrored(reader_modules, tmp_path):
+    from pathlib import Path
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    _, _, _, facts = reader_modules
+
+    base = dict(engine="vllm", n_gpu=1, isl=128, osl=16, concurrency=1, ts="2026-01-01")
+
+    # 1) Candidate shard drops `model` column after index build while another shard keeps `model`:
+    #    cand check must require "model" when model_key is picked, fall back to full connect, and succeed (not return None).
+    m1 = tmp_path / "m_model_fb"
+    (m1 / "measurements").mkdir(parents=True)
+    (m1 / "measurements" / "a.parquet").write_bytes(_parquet([
+        base | {"metric": "ttft_ms", "chip_id": "chip-m", "model_family": "fam-m", "model": "org/toy-m-8b", "value": 15.0},
+    ]))
+    (m1 / "measurements" / "b.parquet").write_bytes(_parquet([
+        base | {"metric": "ttft_ms", "chip_id": "chip-z", "model_family": "fam-z", "model": "org/other-8b", "value": 99.0},
+    ]))
+    (m1 / ".shas.json").write_text(json.dumps({
+        "measurements/a.parquet": "sha-a",
+        "measurements/b.parquet": "sha-b",
+    }))
+    facts._NUMBERS_INDEX_CACHE.clear()
+    assert facts.numbers(m1, "chip-m toy-m-8b ttft") is not None
+    # Rewrite a.parquet without model column, and put a matching row in b.parquet (which has model column).
+    (m1 / "measurements" / "a.parquet").write_bytes(_parquet([
+        base | {"metric": "ttft_ms", "chip_id": "chip-m", "model_family": "fam-m", "value": 15.0},
+    ]))
+    (m1 / "measurements" / "b.parquet").write_bytes(_parquet([
+        base | {"metric": "ttft_ms", "chip_id": "chip-m", "model_family": "fam-m", "model": "org/toy-m-8b", "value": 22.0},
+    ]))
+    res_m = facts.numbers(m1, "chip-m toy-m-8b ttft")
+    assert res_m is not None and [dict(zip(res_m["columns"], r))["median"] for r in res_m["rows"]] == [22.0]
+
+    # 2) Mirror with NO `model` column anywhere: candidate shard missing concurrency falls back to full connect
+    #    without model_key in pick and must still succeed (must not return None just because "model" is absent).
+    m2 = tmp_path / "m_nomodel_fb"
+    (m2 / "measurements").mkdir(parents=True)
+    (m2 / "measurements" / "full.parquet").write_bytes(_parquet([
+        base | {"metric": "out_tok_s", "chip_id": "chip-x", "model_family": "fam-x", "value": 100.0},
+    ]))
+    (m2 / "measurements" / "no_conc.parquet").write_bytes(_parquet([
+        {"metric": "out_tok_s", "chip_id": "chip-y", "model_family": "fam-y",
+         "engine": "vllm", "n_gpu": 1, "isl": 128, "osl": 16, "ts": "2026-01-01", "value": 250.0},
+    ]))
+    (m2 / ".shas.json").write_text(json.dumps({
+        "measurements/full.parquet": "sha-f",
+        "measurements/no_conc.parquet": "sha-n",
+    }))
+    facts._NUMBERS_INDEX_CACHE.clear()
+    res_nm = facts.numbers(m2, "chip-y fam-y throughput")
+    assert res_nm is not None and [dict(zip(res_nm["columns"], r))["median"] for r in res_nm["rows"]] == [250.0]
+
+    # 3) Unmirrored root (no .shas.json): exercises full else-branch with measurements_only=True,
+    #    all vocab fields (first and last), model_key, non-matching question, and empty table (None items).
+    uroot = tmp_path / "unmirrored"
+    (uroot / "measurements").mkdir(parents=True)
+    (uroot / "measurements" / "m.parquet").write_bytes(_parquet([
+        base | {"metric": "ttft_ms", "chip_id": "chip-1", "model_family": "fam-1", "model": "org/mod-1-a", "value": 11.0},
+        base | {"metric": "out_tok_s", "chip_id": "chip-2", "model_family": "fam-2", "model": "org/mod-2-b", "value": 222.0},
+    ]))
+    # Corrupt unrelated table proves measurements_only=True is honored.
+    (uroot / "other_broken").mkdir(parents=True)
+    (uroot / "other_broken" / "bad.parquet").write_bytes(b"not a parquet")
+
+    assert facts.numbers(uroot, "how fast is the index") is None
+    r1 = facts.numbers(uroot, "chip-1 ttft")
+    assert r1 is not None and [dict(zip(r1["columns"], r))["median"] for r in r1["rows"]] == [11.0]
+    r2 = facts.numbers(uroot, "chip-2 throughput")
+    assert r2 is not None and [dict(zip(r2["columns"], r))["median"] for r in r2["rows"]] == [222.0]
+    r3 = facts.numbers(uroot, "mod-1-a ttft")
+    assert r3 is not None and [dict(zip(r3["columns"], r))["median"] for r in r3["rows"]] == [11.0]
+    r4 = facts.numbers(uroot, "mod-2-b throughput")
+    assert r4 is not None and [dict(zip(r4["columns"], r))["median"] for r in r4["rows"]] == [222.0]
+
+    # Empty measurements parquet in unmirrored root -> list(DISTINCT ...) returns NULL -> items or () -> None.
+    eroot = tmp_path / "unmirrored_empty"
+    (eroot / "measurements").mkdir(parents=True)
+    empty_tbl = pa.table({
+        "metric": pa.array([], type=pa.string()),
+        "chip_id": pa.array([], type=pa.string()),
+        "model_family": pa.array([], type=pa.string()),
+        "model": pa.array([], type=pa.string()),
+        "engine": pa.array([], type=pa.string()),
+        "n_gpu": pa.array([], type=pa.int64()),
+        "isl": pa.array([], type=pa.int64()),
+        "osl": pa.array([], type=pa.int64()),
+        "concurrency": pa.array([], type=pa.int64()),
+        "ts": pa.array([], type=pa.string()),
+        "value": pa.array([], type=pa.float64()),
+    })
+    pq.write_table(empty_tbl, eroot / "measurements" / "empty.parquet")
+    assert facts.numbers(eroot, "chip-1 ttft") is None
 

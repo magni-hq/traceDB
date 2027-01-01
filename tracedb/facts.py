@@ -169,27 +169,29 @@ def _duckdb():
         raise RuntimeError("tracedb facts needs duckdb: pip install duckdb") from e
 
 
-def _duckdb_connect(duckdb, threads: int = 2):
+def _duckdb_connect(duckdb):
+    cfg = {"threads": 2}
     try:
-        return duckdb.connect(config={"threads": threads, "async_threads": threads})
+        return duckdb.connect(config=cfg | {"async_threads": 2})
     except duckdb.InvalidInputException:
-        return duckdb.connect(config={"threads": threads})
+        return duckdb.connect(config=cfg)
 
 
 def connect(root: Path, *, measurements_only=False):
     duckdb = _duckdb()
-    con = _duckdb_connect(duckdb, threads=2)
+    con = _duckdb_connect(duckdb)
     for t in (["measurements"] if measurements_only else tables(root)):
         con.execute(f"CREATE VIEW \"{t}\" AS SELECT * FROM read_parquet('{root / t}/**/*.parquet', "
                     "hive_partitioning=false, union_by_name=true)")
     return con
 
 
-def _connect_measurements_files(paths: list[str]):
-    con = _duckdb_connect(_duckdb(), threads=2)
+def _connect_measurements_files(paths: list[str], filename=False):
+    con = _duckdb_connect(_duckdb())
     flist = ", ".join("'" + p.replace("'", "''") + "'" for p in paths)
+    extra = "filename=true, " if filename else ""
     con.execute(f"CREATE VIEW measurements AS SELECT * FROM read_parquet([{flist}], "
-                "hive_partitioning=false, union_by_name=true)")
+                f"{extra}hive_partitioning=false, union_by_name=true)")
     return con
 
 
@@ -246,12 +248,12 @@ def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
     idx = _numbers_index(root)
     con = None
     try:
-        if idx is not None:
+        if idx:
             vocab = {c: set(idx[c]) for c in ("chip_id", "model_family", "metric")}
-            if idx["has_model"] and any("-" in t for t in w):
+            if idx["has_model"]:
                 vocab["model_key"] = set(idx["model_key"])
             pick = _pick_filters(w, vocab)
-            if pick is None:
+            if not pick:
                 return None
             cand = set(range(len(idx["files"])))
             for c, vals in pick.items():
@@ -264,23 +266,22 @@ def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
             if not cand:
                 return None
             cand_paths = [str(root / idx["files"][i]) for i in sorted(cand)]
-            if all("\x00" not in p and os.path.isfile(p) for p in cand_paths):
-                duckdb = _duckdb()
-                try:
-                    con = _connect_measurements_files(cand_paths)
-                    need_cols = set(GROUP) | {"value", "ts"} | ({"model"} if pick.get("model_key") else set())
-                    if not need_cols.issubset(con.table("measurements").columns):
-                        if hasattr(con, "close"):
-                            con.close()
-                        con = None
-                except (OSError, ValueError, duckdb.Error):
-                    if con is not None and hasattr(con, "close"):
-                        con.close()
-                    con = None
-            if con is None:
+            need = set(GROUP) | {"value", "ts"} | ({"model"} if pick.get("model_key") else set())
+            duckdb = _duckdb()
+            try:
+                cand_con = _connect_measurements_files(cand_paths)
+                if need.issubset(cand_con.table("measurements").columns):
+                    con = cand_con
+                else:
+                    cand_con.close()
+            except duckdb.Error:
+                pass
+            if not con:
                 with _NUMBERS_CACHE_LOCK:
                     _NUMBERS_INDEX_CACHE.pop(str(root.resolve()), None)
                 con = connect(root, measurements_only=True)
+                if pick.get("model_key") and "model" not in con.table("measurements").columns:
+                    return None
         else:
             con = connect(root, measurements_only=True)
             # One scan for independent vocabularies. Only hyphenated terms can select a model key.
@@ -291,7 +292,7 @@ def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
             values = con.execute(f"SELECT {expr} FROM measurements").fetchone()
             vocab = {name: set(items or ()) - {None} for (name, _), items in zip(fields, values)}
             pick = _pick_filters(w, vocab)
-            if pick is None:
+            if not pick:
                 return None
         where = " AND ".join(["value IS NOT NULL"] + [
             f"{MODEL_KEY if c == 'model_key' else c} IN ({', '.join(chr(39) + v.replace(chr(39), chr(39) * 2) + chr(39) for v in vals)})"
@@ -305,8 +306,9 @@ def numbers(root: Path, question: str, limit: int = 12) -> dict | None:
         rows = cur.fetchall()
         return {"filters": {c: v for c, v in pick.items() if v}, "sql": sql, "columns": cols, "rows": rows} if rows else None
     finally:
-        if con is not None and hasattr(con, "close"):
-            con.close()
+        close = getattr(con, "close", None)
+        if close:
+            close()
 
 
 _NUMBERS_INDEX_CACHE: dict[str, tuple[str, dict]] = {}
@@ -318,8 +320,7 @@ def _numbers_key(shas: dict) -> tuple[str, list[str]] | None:
                    if k.startswith("measurements/") and k.endswith(".parquet"))
     if not items:
         return None
-    key = "v1:" + hashlib.sha256(json.dumps(items).encode()).hexdigest()
-    return key, [k for k, _ in items]
+    return hashlib.sha256(json.dumps(items).encode()).hexdigest(), [k for k, _ in items]
 
 
 def _read_numbers_index(idx_path: Path, key: str) -> dict | None:
@@ -339,26 +340,17 @@ def _build_numbers_index(root: Path, idx_path: Path, key: str, rel_files: list[s
     with lock_ctx as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         doc = _read_numbers_index(idx_path, key)
-        if doc is not None:
+        if doc:
             return doc
         paths = [str(root / k) for k in rel_files]
-        for p in paths:
-            if "\x00" in p or not os.path.isfile(p):
-                return None
-        flist = ", ".join("'" + p.replace("'", "''") + "'" for p in paths)
-        con = _duckdb_connect(duckdb, threads=2)
         try:
-            con.execute(f"CREATE VIEW measurements AS SELECT * FROM read_parquet([{flist}], "
-                        "filename=true, hive_partitioning=false, union_by_name=true)")
-            has_model = "model" in con.table("measurements").columns
-            cols = ["chip_id", "model_family", "metric"] + ([MODEL_KEY] if has_model else [])
-            expr = ", ".join(f"list(DISTINCT {c})" for c in cols)
-            rows = con.execute(f"SELECT filename, {expr} FROM measurements GROUP BY filename").fetchall()
-        except (OSError, ValueError, duckdb.Error):
+            with _connect_measurements_files(paths, filename=True) as con:
+                has_model = "model" in con.table("measurements").columns
+                cols = ["chip_id", "model_family", "metric"] + ([MODEL_KEY] if has_model else [])
+                expr = ", ".join(f"list(DISTINCT {c})" for c in cols)
+                rows = con.execute(f"SELECT filename, {expr} FROM measurements GROUP BY filename").fetchall()
+        except duckdb.Error:
             return None
-        finally:
-            if hasattr(con, "close"):
-                con.close()
         p2i = {p: i for i, p in enumerate(paths)}
         names = ["chip_id", "model_family", "metric"] + (["model_key"] if has_model else [])
         postings: dict[str, dict[str, list[int]]] = {c: {} for c in names}
@@ -366,35 +358,29 @@ def _build_numbers_index(root: Path, idx_path: Path, key: str, rel_files: list[s
             fi = p2i[row[0]]
             for name, vals in zip(names, row[1:]):
                 bucket = postings[name]
-                for v in vals or ():
-                    if v is not None:
+                for v in vals:
+                    if v:
                         bucket.setdefault(v, []).append(fi)
         doc = {"key": key, "has_model": has_model, "files": rel_files, **postings}
-        tmp = root / f".numbers.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp = root / ".numbers.tmp"
         try:
-            tmp.write_text(json.dumps(doc, separators=(",", ":")))
+            tmp.write_text(json.dumps(doc))
             os.replace(tmp, idx_path)
-        except (OSError, ValueError):
+        except OSError:
             pass
         finally:
-            try:
-                tmp.unlink(missing_ok=True)
-            except (OSError, ValueError):
-                pass
+            tmp.unlink(missing_ok=True)
         return doc
 
 
 def _numbers_index(root: Path) -> dict | None:
     """Per-file vocabulary index for measurements/ keyed by .shas.json; None when unmirrored."""
-    state = root / ".shas.json"
     try:
-        if not state.is_file():
-            return None
-        shas = json.loads(state.read_text())
+        shas = json.loads((root / ".shas.json").read_text())
     except (OSError, ValueError, RecursionError):
         return None
     spec = _numbers_key(shas) if isinstance(shas, dict) else None
-    if spec is None:
+    if not spec:
         return None
     key, rel_files = spec
     cache_id = str(root.resolve())
@@ -403,10 +389,8 @@ def _numbers_index(root: Path) -> dict | None:
         if hit and hit[0] == key:
             return hit[1]
     idx_path = root / ".numbers.json"
-    doc = _read_numbers_index(idx_path, key)
-    if doc is None:
-        doc = _build_numbers_index(root, idx_path, key, rel_files)
-    if doc is not None:
+    doc = _read_numbers_index(idx_path, key) or _build_numbers_index(root, idx_path, key, rel_files)
+    if doc:
         with _NUMBERS_CACHE_LOCK:
             _NUMBERS_INDEX_CACHE[cache_id] = (key, doc)
     return doc
@@ -417,8 +401,8 @@ def _pick_filters(w: list[str], vocab: dict[str, set[str]]) -> dict[str, list[st
             for c in ("chip_id", "model_family")}  # "a100" names a100-40gb and a100-80gb
     pick["metric"] = sorted(({v for v in vocab["metric"] if v.lower() in w} |  # metrics match exactly
                              {METRIC_WORDS[t] for t in w if t in METRIC_WORDS}) & vocab["metric"])
-    if "model_key" in vocab:
-        keys = vocab["model_key"]
+    keys = vocab.get("model_key")
+    if keys:
         fam = {v.lower() for v in pick["model_family"]}  # a family word stays a family filter
         pick["model_key"] = sorted({k for k in keys for t in w if "-" in t and t not in fam
                                     and (t == k or k.startswith((t + "-", t + " ", t + "@")))})
